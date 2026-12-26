@@ -6,13 +6,17 @@ use bytes::Bytes;
 use h2::client::SendRequest;
 use std::{
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tipiti_protocol::config::UpstreamUrl;
-use tokio::sync::Mutex;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::Mutex,
+    time::Instant,
+};
 
 const MESSAGE_TYPE: &str = "application/dns-message";
 
@@ -38,9 +42,11 @@ struct Connection {
     activity: Arc<Activity>,
 }
 
+type Current = Mutex<Option<Connection>>;
+
 #[derive(Default)]
 pub struct Shared {
-    current: Mutex<Option<Connection>>,
+    current: Arc<Current>,
     /// What every request to this upstream has in common.
     template: OnceLock<Box<http::Request<()>>>,
 }
@@ -76,11 +82,20 @@ fn template(url: &UpstreamUrl) -> Result<http::Request<()>, TransportError> {
         .map_err(|e| TransportError::new("request", e))
 }
 
-async fn connect(connector: &Connector) -> Result<Connection, TransportError> {
+async fn connect(connector: &Connector, current: Weak<Current>) -> Result<Connection, TransportError> {
     let stream = connector.tls(&[b"h2"]).await?;
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(TransportError("server does not support HTTP/2".into()));
     }
+    start(stream, current).await
+}
+
+/// Runs a connection, and takes it out of `current` when it has closed. Until
+/// then, the handle keeps up to 100 KiB.
+async fn start(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    current: Weak<Current>,
+) -> Result<Connection, TransportError> {
     let (sender, mut connection) = h2::client::Builder::new()
         .enable_push(false)
         .initial_window_size(MAX_MESSAGE as u32)
@@ -116,6 +131,11 @@ async fn connect(connector: &Connector) -> Result<Connection, TransportError> {
         };
         tokio::select! { _ = &mut connection => {}, () = idle => {} }
         shared.closed.store(true, Ordering::Release);
+        // Weak, because an upstream that is gone must not wait for this task.
+        if let Some(current) = current.upgrade() {
+            // Another query may have replaced it already.
+            current.lock().await.take_if(|c| Arc::ptr_eq(&c.activity, &shared));
+        }
     });
     Ok(Connection { sender, activity })
 }
@@ -131,7 +151,9 @@ pub async fn exchange(
             match current.as_ref().filter(|c| !c.activity.closed.load(Ordering::Acquire)) {
                 Some(connection) => (connection.clone(), true),
                 None => {
-                    let connection = Box::pin(connector.measured(connect(connector))).await?;
+                    let connection =
+                        Box::pin(connector.measured(connect(connector, Arc::downgrade(&shared.current))))
+                            .await?;
                     *current = Some(connection.clone());
                     (connection, false)
                 }
@@ -196,6 +218,45 @@ async fn request(
 mod tests {
     use super::*;
     use crate::transport::Resources;
+
+    /// A connection to a server that never answers.
+    async fn silent_connection(current: &Arc<Current>) -> Connection {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let mut server = h2::server::handshake(far).await.unwrap();
+            while let Some(Ok(_)) = server.accept().await {}
+        });
+        start(near, Arc::downgrade(current)).await.unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_connection_is_dropped_but_not_its_successor() {
+        let current = Arc::new(Current::default());
+        let first = silent_connection(&current).await;
+        *current.lock().await = Some(first);
+        tokio::time::sleep(IDLE / 2).await;
+        assert!(current.lock().await.is_some(), "dropped after {:?} | expected: {IDLE:?}", IDLE / 2);
+        tokio::time::sleep(IDLE).await;
+        assert!(current.lock().await.is_none(), "kept for longer than {IDLE:?} without a query");
+
+        let old = silent_connection(&current).await;
+        tokio::time::sleep(IDLE / 2).await;
+        *current.lock().await = Some(silent_connection(&current).await);
+        tokio::time::sleep(IDLE * 3 / 4).await;
+        assert!(old.activity.closed.load(Ordering::Acquire), "the old one is closed");
+        assert!(current.lock().await.is_some(), "the end of the old connection dropped the new one");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_removed_upstream_closes_its_connection_at_once() {
+        let current = Arc::new(Current::default());
+        let connection = silent_connection(&current).await;
+        let activity = connection.activity.clone();
+        *current.lock().await = Some(connection);
+        drop(current);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(activity.closed.load(Ordering::Acquire), "still open one second later");
+    }
 
     #[test]
     fn requests_name_the_upstream_and_their_own_length() {
