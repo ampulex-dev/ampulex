@@ -14,3 +14,10 @@ port = 5353
 [panel]
 bind = ["localhost"]
 
+# Small enough for a router with little memory.
+[limits]
+dns_cache = "2MiB"
+lists = "8MiB"
+log_memory = "512KiB"
+tcp_connections = 64
+inflight = 512
