@@ -6,14 +6,16 @@ use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig
 use rustls::RootCertStore;
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 use tokio::{sync::Mutex, time::timeout};
+
+type Current = Mutex<Option<(Endpoint, Connection)>>;
 
 #[derive(Default)]
 pub struct Shared {
     /// The endpoint owns the socket, so it lives as long as its connection.
-    current: Mutex<Option<(Endpoint, Connection)>>,
+    current: Arc<Current>,
 }
 
 impl Shared {
@@ -69,6 +71,17 @@ async fn connect(connector: &Connector) -> Result<(Endpoint, Connection), Transp
     Err(last_error)
 }
 
+/// Frees the buffers of a closed connection; they would stay until the next
+/// query. Holds no handle to the connection itself, because that would keep
+/// the connection of a removed upstream open.
+async fn drop_when_closed(endpoint: Endpoint, current: Weak<Current>) {
+    endpoint.wait_idle().await;
+    if let Some(current) = current.upgrade() {
+        // Another query may have replaced it already.
+        current.lock().await.take_if(|(_, connection)| connection.close_reason().is_some());
+    }
+}
+
 pub async fn exchange(
     connector: &Connector,
     shared: &Shared,
@@ -81,6 +94,7 @@ pub async fn exchange(
                 Some((_, connection)) => (connection.clone(), true),
                 None => {
                     let (endpoint, connection) = Box::pin(connector.measured(connect(connector))).await?;
+                    tokio::spawn(drop_when_closed(endpoint.clone(), Arc::downgrade(&shared.current)));
                     *current = Some((endpoint, connection.clone()));
                     (connection, false)
                 }
@@ -108,5 +122,73 @@ async fn request(connection: &Connection, query: &Query) -> Result<Vec<u8>, Tran
             Ok(body.to_vec())
         }
         _ => Err(TransportError("answer has the wrong length".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A server that accepts every connection, and its address.
+    fn fake_server(certified: &rcgen::CertifiedKey<rcgen::KeyPair>) -> (Endpoint, SocketAddr) {
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certified.cert.der().clone()], key.into())
+            .unwrap();
+        tls.alpn_protocols = vec![b"doq".to_vec()];
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        let server = Endpoint::server(config, (Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let address = server.local_addr().unwrap();
+        (server, address)
+    }
+
+    /// Connects, and returns both ends.
+    async fn connected(server: &Endpoint, connector: &Connector) -> ((Endpoint, Connection), Connection) {
+        let accept = async { server.accept().await.unwrap().await.unwrap() };
+        let (near, far) = tokio::join!(connect(connector), accept);
+        (near.unwrap(), far)
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_is_dropped_but_not_its_successor() {
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let certified = rcgen::generate_simple_self_signed(vec!["dns.test".to_owned()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certified.cert.der().clone()).unwrap();
+        let resources = super::super::Resources::new(vec![], roots);
+        let (server, address) = fake_server(&certified);
+        let url = format!("quic://dns.test:{}", address.port()).parse().unwrap();
+        let connector = Connector::new(url, vec![address.ip()], &resources);
+        let current = Arc::new(Current::default());
+
+        let ((endpoint, connection), far) = connected(&server, &connector).await;
+        let watcher = tokio::spawn(drop_when_closed(endpoint.clone(), Arc::downgrade(&current)));
+        *current.lock().await = Some((endpoint, connection));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(current.lock().await.is_some(), "dropped while it was open");
+        far.close(0u8.into(), b"");
+        timeout(PATIENCE, watcher).await.expect("the connection closes").unwrap();
+        assert!(current.lock().await.is_none(), "kept after the server closed it");
+
+        let ((endpoint, _old), far) = connected(&server, &connector).await;
+        let watcher = tokio::spawn(drop_when_closed(endpoint, Arc::downgrade(&current)));
+        let (successor, _far) = connected(&server, &connector).await;
+        *current.lock().await = Some(successor);
+        far.close(0u8.into(), b"");
+        timeout(PATIENCE, watcher).await.expect("the old connection closes").unwrap();
+        assert!(current.lock().await.is_some(), "the end of the old connection dropped the new one");
+
+        // The upstream is removed from the settings.
+        let (endpoint, connection) = current.lock().await.take().unwrap();
+        let watcher = tokio::spawn(drop_when_closed(endpoint.clone(), Arc::downgrade(&current)));
+        *current.lock().await = Some((endpoint, connection));
+        drop(current);
+        timeout(PATIENCE, watcher).await.expect("a removed upstream closes its connection").unwrap();
     }
 }
