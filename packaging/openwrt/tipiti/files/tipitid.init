@@ -9,7 +9,7 @@ start_service() {
 	procd_open_instance
 	# /var is in memory, so lists and logs do not wear out the flash. Lists
 	# are downloaded again after a reboot. The password stays in /etc.
-	procd_set_param command /usr/bin/tipitid --data /etc/tipiti/data --cache /var/lib/tipiti --profile minimal
+	procd_set_param command /usr/bin/tipitid --data /etc/tipiti/data --cache /var/lib/tipiti
 	# An upgrade only calls "start", and procd restarts a running service only
 	# when a parameter changed. This one changes with the program.
 	procd_set_param env TIPITI_BUILD="$(md5sum < /usr/bin/tipitid)"

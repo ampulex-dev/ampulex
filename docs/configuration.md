@@ -225,7 +225,8 @@ Other lists are still updated.
 DNS never waits for the disk log. If the disk is so slow that more than 1 MiB of entries waits for it (or a quarter of
 `limits.log_disk`, if that is less), new entries are not written to it, and Tipiti prints how many.
 
-`tipitid --profile minimal|standard|full` chooses initial limits on the first start.
+`tipitid --profile minimal|standard|full` chooses initial limits on the first start. It changes nothing when there
+is a configuration file already. The one of the OpenWrt package contains the minimal limits.
 
 ## Panel access
 

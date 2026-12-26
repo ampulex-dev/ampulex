@@ -390,4 +390,12 @@ dns_cache = "2MiB"
         let b = Document::parse(format!("{COMMENTED}# more\n")).unwrap();
         assert_ne!(a.revision(), b.revision());
     }
+
+    /// A profile chooses limits only when there is no file, and the package has one.
+    #[test]
+    fn the_openwrt_package_has_the_minimal_limits() {
+        let text = include_str!("../../../packaging/openwrt/tipiti/files/tipiti.toml");
+        let packaged = parse(text).unwrap();
+        assert_eq!(packaged.limits, Config::for_profile(Profile::Minimal).limits);
+    }
 }
