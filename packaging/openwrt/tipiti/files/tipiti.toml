@@ -5,7 +5,7 @@
 #   uci commit dhcp && /etc/init.d/dnsmasq restart
 #
 # Tipiti then sees only the router as client. For rules per device, give
-# Tipiti port 53 and move dnsmasq: uci set dhcp.@dnsmasq[0].port='54'
+# Tipiti port 53 and move dnsmasq, see "OpenWrt" in docs/configuration.md.
 
 [dns]
 bind = ["localhost"]

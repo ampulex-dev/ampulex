@@ -25,9 +25,13 @@ docker run -d --name tipiti --restart unless-stopped \
 docker logs tipiti
 ```
 
+If port 53 is already in use, as on Ubuntu and Fedora, where systemd-resolved listens on 127.0.0.53, publish it on the
+address of the server only: `-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp`.
+
 **Windows**, in a terminal: `tipitid.exe`. Configuration and data are in `C:\ProgramData\Tipiti`.
 
-**OpenWrt**: the package in [`packaging/openwrt`](packaging/openwrt/tipiti) contains DNS, lists, API and command line.
+**OpenWrt**: the package in [`packaging/openwrt`](packaging/openwrt/tipiti) contains DNS, lists, API and command line. By
+default dnsmasq keeps port 53. For policies per device, [give Tipiti that port](docs/configuration.md#openwrt).
 
 The daemon prints an address with a one-time token. Open it, choose a password, and point your router's DHCP settings or a
 device at the server's address. The panel's certificate is self-signed, so browsers warn once.
