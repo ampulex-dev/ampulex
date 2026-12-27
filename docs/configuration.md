@@ -245,3 +245,6 @@ A forgotten password: `echo 'new password' | sudo tipitid set-password`, then re
 | same | `--cache`, `TIPITI_CACHE` | Another place for lists and logs, such as a RAM disk |
 | `/var/lib/tipiti-proxy` | `--proxy-data`, `TIPITI_PROXY_DATA` | Certificate authority, compiled URL rules |
 | `/usr/share/tipiti/panel` | `--panel`, `TIPITI_PANEL` | Panel files for builds without an embedded panel |
+
+Only the account that runs Tipiti can enter the data directories, on Windows also administrators and the system. Tipiti sets
+this at every start, so use directories that nothing else needs.
