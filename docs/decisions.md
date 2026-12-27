@@ -23,6 +23,9 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 - **SERVFAIL** gives way to an expired answer, as when no upstream can be reached. First, the upstreams that sent it are
   asked again without validation, because many do not say why they fail. If one then has an answer, its validation failed,
   and the expired answer stays unused.
+- **A clock that is behind** does not stop encrypted upstreams or list downloads. Routers and small boards start with an old
+  date after a power cut, and correcting it needs DNS. Authorities do not issue certificates for the future, so Tipiti checks
+  a chain that is not valid yet at the time from which it is. Expired certificates and wrong names still fail.
 - **Encrypted Client Hello** keys are removed from DNS answers for devices at level `connection` or `inspect`; otherwise the
   proxy could not see the server name. Devices at level `dns` keep them.
 - **Certificates for inspected hosts use P-256**, because the proxy signs every handshake with that key and P-384 needs
