@@ -100,7 +100,7 @@ fn run(mut arguments: Vec<String>) -> Result<String, String> {
             let mut document = client.call("GET", "/config", None)?;
             let target = setting(&mut document["config"], path)?;
             *target = parse_value(target, text);
-            client.call("PUT", "/config", Some(&document))?
+            client.call("PUT", "/config", Some(&document)).map_err(|e| explain_set(path, text, &e))?
         }
         _ => return Err(format!("unknown command: {:?}; see tipiti --help", words.join(" "))),
     };
@@ -149,6 +149,14 @@ fn parse_value(current: &Value, text: &str) -> Value {
         return text.into();
     }
     serde_json::from_str(text).unwrap_or_else(|_| text.into())
+}
+
+/// The daemon reads the whole configuration as JSON, so it reports a value of
+/// the wrong type by its place in a text that the user never saw.
+fn explain_set(path: &str, text: &str, error: &str) -> String {
+    let Some(reason) = error.strip_prefix("invalid JSON: ") else { return error.into() };
+    let reason = reason.split_once(" at line ").map_or(reason, |(reason, _)| reason);
+    format!("cannot set {path} to {text:?}: {reason}")
 }
 
 fn text(value: &Value) -> String {
@@ -213,8 +221,11 @@ fn show_lists(lists: &Value) -> String {
     items(lists).fold(String::new(), |out, list| {
         let state = match (list["error"].as_str(), list["enabled"] == true) {
             (_, false) => "disabled".into(),
-            (Some(error), _) => format!("ERROR: {error}"),
-            (None, _) => format!("{} domains, {} rules skipped", list["domains"], list["skipped"]),
+            (Some(error), _) if list["updated"] == 0 => format!("ERROR: {error}"),
+            (error, _) => {
+                let warning = error.map(|e| format!("; last update FAILED: {e}")).unwrap_or_default();
+                format!("{} domains, {} rules skipped{warning}", list["domains"], list["skipped"])
+            }
         };
         out + &format!("{:<24} {state}\n", text(&list["id"]))
     })
@@ -259,6 +270,29 @@ mod tests {
             shown.contains("paused for 30") && shown.contains("25.0%") && shown.contains("warning: careful"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn a_list_that_was_not_updated_still_counts() {
+        let list = |updated: u64| {
+            json!([{ "id": "ads", "enabled": true, "domains": 7, "skipped": 2, "updated": updated,
+                "error": "HTTP status 404 Not Found" }])
+        };
+        let old = show_lists(&list(1_798_000_000));
+        assert!(old.contains("7 domains") && old.contains("last update FAILED: HTTP status 404"), "{old}");
+        let never = show_lists(&list(0));
+        assert!(never.contains("ERROR: HTTP status 404") && !never.contains("domains"), "{never}");
+    }
+
+    #[test]
+    fn a_refused_value_is_reported_with_its_setting() {
+        let error = "invalid JSON: invalid value: integer `99999`, expected u16 at line 1 column 634";
+        assert_eq!(
+            explain_set("dns.port", "99999", error),
+            "cannot set dns.port to \"99999\": invalid value: integer `99999`, expected u16"
+        );
+        let other = "dns.bind: cannot listen on 10.0.0.9:53";
+        assert_eq!(explain_set("dns.bind", "[]", other), other, "messages that name the setting");
     }
 
     #[test]
