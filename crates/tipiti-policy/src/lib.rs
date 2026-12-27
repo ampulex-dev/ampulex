@@ -22,7 +22,10 @@ fn suffix_set<'a>(domains: impl IntoIterator<Item = &'a str>) -> DomainSet {
     let mut compiler = Compiler::new(0, vec![CUSTOM_LIST.into()]);
     for domain in domains {
         let domain = domain.strip_suffix('.').unwrap_or(domain);
-        compiler.add_rule(0, Rule { domain, scope: Scope::Suffix, allow: false, important: false });
+        compiler.add_rule(
+            0,
+            Rule { domain, scope: Scope::Suffix, allow: false, important: false, cancels: false },
+        );
     }
     compiler.build().unwrap_or_default()
 }

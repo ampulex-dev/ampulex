@@ -17,6 +17,8 @@ pub struct Rule<'a> {
     pub scope: Scope,
     pub allow: bool,
     pub important: bool,
+    /// Removes the same rule from its list instead of adding one (`$badfilter`).
+    pub cancels: bool,
 }
 
 impl Rule<'_> {
@@ -66,7 +68,7 @@ fn is_domain(text: &str) -> bool {
 
 /// Has to grow when [`parse_line`] reads any line in another way, because sets
 /// compiled earlier then no longer have the rules of their lists.
-pub const PARSER_REVISION: u32 = 1;
+pub const PARSER_REVISION: u32 = 2;
 
 /// Reports the domain rules of one line. Returns `false` when the line is a
 /// rule that domain filtering cannot express, so callers can count it.
@@ -76,7 +78,7 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     if let Some(domain) = line.strip_prefix("||").and_then(|rest| rest.strip_suffix('^'))
         && is_domain(domain)
     {
-        emit(Rule { domain, scope: Scope::Suffix, allow: false, important: false });
+        emit(Rule { domain, scope: Scope::Suffix, allow: false, important: false, cancels: false });
         return true;
     }
     let line = line.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{feff}');
@@ -98,7 +100,7 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
             if !is_domain(domain) || !matches!(target, "" | "#" | "0.0.0.0" | "::" | "127.0.0.1") {
                 return false;
             }
-            emit(Rule { domain, scope: Scope::Suffix, allow: false, important: false });
+            emit(Rule { domain, scope: Scope::Suffix, allow: false, important: false, cancels: false });
             return true;
         }
     }
@@ -118,7 +120,7 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
                 continue;
             }
             if is_domain(domain) {
-                emit(Rule { domain, scope: Scope::Exact, allow: false, important: false });
+                emit(Rule { domain, scope: Scope::Exact, allow: false, important: false, cancels: false });
             } else {
                 valid = false;
             }
@@ -136,7 +138,7 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     if !domain.contains('.') || !is_domain(domain) {
         return false;
     }
-    emit(Rule { domain, scope, allow: false, important: false });
+    emit(Rule { domain, scope, allow: false, important: false, cancels: false });
     true
 }
 
@@ -166,10 +168,11 @@ fn parse_adblock<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
         None => (false, line),
     };
     let (pattern, options) = body.split_once('$').unwrap_or((body, ""));
-    let mut important = false;
+    let (mut important, mut cancels) = (false, false);
     for option in options.split(',').filter(|o| !o.is_empty()) {
         match option {
             "important" => important = true,
+            "badfilter" => cancels = true,
             "all" | "document" | "doc" => {}
             // Options such as `third-party` depend on the request, which DNS cannot see.
             _ => return false,
@@ -195,7 +198,7 @@ fn parse_adblock<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     if !is_domain(domain) {
         return false;
     }
-    emit(Rule { domain, scope, allow, important });
+    emit(Rule { domain, scope, allow, important, cancels });
     true
 }
 
@@ -292,6 +295,22 @@ mod tests {
         ] {
             assert_eq!(parse(line), (true, expected.iter().map(|s| s.to_string()).collect()), "{line:?}");
         }
+    }
+
+    #[test]
+    fn badfilter_cancels_the_rule_without_it() {
+        for (line, same_rule) in [
+            ("||a.com^$badfilter", "||a.com^"),
+            ("||a.com^$important,badfilter", "||a.com^$important"),
+            ("@@|a.com^$badfilter,important", "@@|a.com^$important"),
+        ] {
+            let mut received = Vec::new();
+            assert!(parse_line(line, |rule| received.push(rule)), "{line:?} was not understood");
+            parse_line(same_rule, |rule| {
+                assert_eq!(received, [Rule { cancels: true, ..rule }], "{line:?}");
+            });
+        }
+        assert_eq!(parse("||a.com^$third-party,badfilter"), (false, vec![]), "a rule that DNS never had");
     }
 
     #[test]

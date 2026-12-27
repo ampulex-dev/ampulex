@@ -16,7 +16,10 @@ static INTACT: LazyLock<Vec<u8>> = LazyLock::new(|| {
     for n in 0..240u8 {
         let domain = format!("n{}.example", n / 2);
         let scope = [Scope::Suffix, Scope::Exact, Scope::Subdomains][usize::from(n % 3)];
-        compiler.add_rule(n % 2, Rule { domain: &domain, scope, allow: n % 5 == 0, important: n % 7 == 0 });
+        compiler.add_rule(
+            n % 2,
+            Rule { domain: &domain, scope, allow: n % 5 == 0, important: n % 7 == 0, cancels: n % 11 == 0 },
+        );
     }
     let path = std::env::temp_dir().join(format!("tipiti-fuzz-{}.bin", std::process::id()));
     compiler.write(&path).expect("the file can be written");
