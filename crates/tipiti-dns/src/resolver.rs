@@ -33,6 +33,9 @@ use tokio::{sync::watch, time::timeout};
 /// Names that ask whether this network filters DNS. Answering "no such name"
 /// keeps the browser or system on this resolver.
 const CANARIES: [&str; 3] = ["use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com"];
+/// Clients ask here for the encrypted endpoints of their resolver (RFC 9462).
+/// Those of an upstream would lead them past this one.
+const RESOLVER_INFO: &str = "resolver.arpa";
 const LOCAL_TTL: u32 = 300;
 
 /// Policy and rules always change together, because rules index the policies.
@@ -564,6 +567,9 @@ impl Resolver {
         }
         if settings.canaries && CANARIES.contains(&name) {
             return local(rcode::NXDOMAIN, LocalData::Empty, LOCAL_TTL);
+        }
+        if suffixes(name).any(|suffix| suffix == RESOLVER_INFO) && settings.route(name).is_none() {
+            return local(rcode::NOERROR, LocalData::Empty, LOCAL_TTL);
         }
         if settings.block_ipv6 && query.qtype == qtype::AAAA {
             return local(rcode::NOERROR, LocalData::Empty, LOCAL_TTL);
@@ -1218,6 +1224,18 @@ mod tests {
         }
         assert_eq!(bench.main.received() + bench.router.received(), 0);
         assert_eq!(bench.address("localhost").await, "127.0.0.1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clients_do_not_discover_the_resolver_of_an_upstream() {
+        let bench = bench(|_| {});
+        for name in ["_dns.resolver.arpa", "resolver.arpa", "_DNS.Resolver.ARPA"] {
+            let answer = bench.ask(name, qtype::SVCB).await;
+            assert_eq!((answer.code, bench.last_outcome()), (rcode::NOERROR, Outcome::Local), "{name}");
+        }
+        assert_eq!(bench.main.received(), 0, "queries that reached the upstream");
+        bench.ask("notresolver.arpa", qtype::SVCB).await;
+        assert_eq!(bench.main.received(), 1, "queries for another name");
     }
 
     #[tokio::test(start_paused = true)]
