@@ -1,5 +1,6 @@
 use crate::{
-    parse::{PARSER_REVISION, Rule, is_domain_rule, parse_line},
+    parse::{PARSER_REVISION, Rule, Scope, is_domain_rule, parse_line},
+    pattern::{MAX_PATTERNS, MAX_SIZE, RECORD, Record, is_pattern, literal_end},
     set::{
         CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, KEY_BITS, Keys, LAST_KEY, MAGIC, PRECEDENCE,
         SECTIONS, VERSION, bucket, combo_size, directory_size, name_hash, rest_size, scope_key,
@@ -7,7 +8,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt, fs,
     io::{self, BufRead, Seek, SeekFrom, Write},
     iter::Peekable,
@@ -70,7 +71,25 @@ pub struct Compiler {
     /// List, section and key of rules to remove once their list is complete,
     /// because they may come after the line that cancels them.
     cancelled: Vec<(u8, usize, u64)>,
+    patterns: Patterns,
+    cancelled_patterns: Vec<(u8, PatternKey)>,
     kept: Option<Kept>,
+}
+
+/// Rules with a `*` inside, and their lists as bits.
+type Patterns = BTreeMap<PatternKey, u64>;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PatternKey {
+    /// Hash of the literal end, by which a lookup finds the pattern.
+    end: u64,
+    section: usize,
+    is_exact: bool,
+    text: Box<[u8]>,
+}
+
+fn size_of_patterns(patterns: &Patterns) -> u64 {
+    patterns.keys().map(|pattern| (RECORD + pattern.text.len()) as u64).sum()
 }
 
 /// Rules of an earlier set.
@@ -102,7 +121,16 @@ impl Compiler {
     /// `lists` are the ids behind each bit; at most 64.
     pub fn new(seed: u64, lists: Vec<String>) -> Self {
         assert!(lists.len() <= 64, "invalid list count: {} | expected: at most 64", lists.len());
-        Self { seed, limit: u64::MAX, lists, runs: Default::default(), cancelled: Vec::new(), kept: None }
+        Self {
+            seed,
+            limit: u64::MAX,
+            lists,
+            runs: Default::default(),
+            cancelled: Vec::new(),
+            patterns: Patterns::new(),
+            cancelled_patterns: Vec::new(),
+            kept: None,
+        }
     }
 
     pub fn limit(mut self, bytes: u64) -> Self {
@@ -127,6 +155,14 @@ impl Compiler {
             old_bits.filter_map(|(_, new)| *new).fold(0, |lists, new| lists | 1 << new)
         };
         self.seed = set.seed();
+        for record in set.patterns() {
+            let lists = moved(record.lists);
+            if lists != 0 {
+                let is_exact = record.scope == Scope::Exact;
+                let (end, section, text) = (record.key, record.section, record.text.into());
+                self.patterns.insert(PatternKey { end, section, is_exact, text }, lists);
+            }
+        }
         self.kept = Some(Kept { masks: set.combos().map(moved).collect(), set });
         true
     }
@@ -140,11 +176,15 @@ impl Compiler {
         let known = self.runs.iter().flatten().map(|run| run.keys.len()).sum::<usize>()
             + self.kept.as_ref().map_or(0, |kept| kept.set.len());
         let combos = self.kept.as_ref().map_or(0, |kept| kept.masks.len());
+        let new_rules = rules;
         let rules = rules.saturating_add(known as u64);
         // Every new list can at most double the groups of lists.
         let has_few_combos = (MAX_COMBOS / 4).checked_shr(lists).is_some_and(|most| combos < most);
         // A directory takes at most a byte for each key, and usually a quarter.
         let size = rules.saturating_mul(MAX_ENTRY + 1).saturating_add(TABLES);
+        // Any of the new rules may be a pattern, up to the most that a list can have.
+        let new_patterns = new_rules.min(u64::from(lists) * MAX_PATTERNS as u64) * MAX_SIZE as u64;
+        let size = size.saturating_add(new_patterns + size_of_patterns(&self.patterns));
         has_few_combos && size <= self.limit.min(u32::MAX.into())
     }
 
@@ -153,9 +193,24 @@ impl Compiler {
         let Some(name) = name.get_mut(..rule.domain.len()) else { return };
         name.copy_from_slice(rule.domain.as_bytes());
         name.make_ascii_lowercase();
-        let Some(hash) = name_hash(name, self.seed) else { return };
         let section = PRECEDENCE.iter().position(|p| *p == (rule.allow, rule.important));
         let section = section.unwrap_or(SECTIONS - 1);
+        if let Some(text) = std::str::from_utf8(name).ok().filter(|name| is_pattern(name)) {
+            let Some(end) = name_hash(literal_end(text).as_bytes(), self.seed) else { return };
+            let key = PatternKey {
+                end,
+                section,
+                is_exact: rule.scope == Scope::Exact,
+                text: text.as_bytes().into(),
+            };
+            if rule.cancels {
+                self.cancelled_patterns.push((list, key));
+            } else {
+                *self.patterns.entry(key).or_default() |= 1 << list;
+            }
+            return;
+        }
+        let Some(hash) = name_hash(name, self.seed) else { return };
         let key = scope_key(hash, rule.scope);
         if rule.cancels {
             self.cancelled.push((list, section, key));
@@ -173,6 +228,12 @@ impl Compiler {
     fn apply_cancelled(&mut self) {
         let mut cancelled = std::mem::take(&mut self.cancelled);
         cancelled.sort_unstable();
+        for (list, pattern) in std::mem::take(&mut self.cancelled_patterns) {
+            if let Some(lists) = self.patterns.get_mut(&pattern) {
+                *lists &= !(1 << list);
+            }
+        }
+        self.patterns.retain(|_, lists| *lists != 0);
         for (section, runs) in self.runs.iter_mut().enumerate() {
             for run in runs {
                 let is_affected = cancelled.iter().any(|(list, of, _)| (*list, *of) == (run.list, section));
@@ -214,14 +275,16 @@ impl Compiler {
         let combo_size = combo_size(combos.masks.len());
         let sections = counts.map(|count| SectionPlan::new(count, combo_size));
         let sections_size: u64 = sections.iter().map(|section| section.size).sum();
-        let needed = (HEADER_LEN + combos.masks.len() * 8 + names.len()) as u64 + sections_size;
+        let needed = (HEADER_LEN + combos.masks.len() * 8 + names.len()) as u64
+            + sections_size
+            + size_of_patterns(&self.patterns);
         // A directory counts entries with 32 bits, and a smaller file has fewer.
         let limit = self.limit.min(u32::MAX.into());
         if needed > limit {
             return Err(CompileError::TooLarge { needed, limit });
         }
-        let (runs, kept) = (self.runs, self.kept);
-        Ok(Plan { seed: self.seed, lists: self.lists.len(), names, runs, kept, sections, combos })
+        let (runs, patterns, kept) = (self.runs, self.patterns, self.kept);
+        Ok(Plan { seed: self.seed, lists: self.lists.len(), names, runs, patterns, kept, sections, combos })
     }
 
     /// Builds the set in memory; meant for short custom rule sets.
@@ -242,6 +305,7 @@ pub struct Plan {
     lists: usize,
     names: String,
     runs: [Vec<Run>; SECTIONS],
+    patterns: Patterns,
     kept: Option<Kept>,
     sections: [SectionPlan; SECTIONS],
     combos: Combos,
@@ -286,7 +350,7 @@ impl Plan {
         let entries: u64 = self.sections.iter().map(|section| section.size).sum();
         let tables = HEADER_LEN + self.combos.masks.len() * 8 + self.names.len();
         let keys: usize = self.runs.iter().flatten().map(|run| run.keys.len() * size_of::<u64>()).sum();
-        (entries + tables as u64).saturating_sub(keys as u64)
+        (entries + tables as u64 + size_of_patterns(&self.patterns)).saturating_sub(keys as u64)
     }
 
     /// Writes the set next to `path`, then renames it into place. Readers of
@@ -339,6 +403,8 @@ impl Plan {
         push(at)?;
         push(at + combo_count * 8)?;
         push(self.names.len() as u64)?;
+        push(self.patterns.len() as u64)?;
+        push(at + combo_count * 8 + self.names.len() as u64)?;
         for number in 0..SECTIONS {
             if self.sections[number].count > 0 {
                 self.write_section(number, &mut body)?;
@@ -348,6 +414,14 @@ impl Plan {
             body.write_all(&mask.to_le_bytes())?;
         }
         body.write_all(self.names.as_bytes())?;
+        let mut text_at = 0;
+        for (pattern, lists) in &self.patterns {
+            let scope = if pattern.is_exact { Scope::Exact } else { Scope::Suffix };
+            let (key, section, text) = (pattern.end, pattern.section, &*pattern.text);
+            body.write_all(&Record { key, lists: *lists, section, scope, text }.header(text_at))?;
+            text_at += text.len() as u32;
+        }
+        self.patterns.keys().try_for_each(|pattern| body.write_all(&pattern.text))?;
         let checksum = body.into_inner().map_err(io::IntoInnerError::into_error)?.checksum.digest();
         out.seek(SeekFrom::Start(CHECKSUM_AT as u64))?;
         out.write_all(&checksum.to_le_bytes())
@@ -573,7 +647,7 @@ pub fn inspect_list(reader: impl BufRead) -> io::Result<Inspection> {
                 }
                 // Most lines are `||name^`, and their name was checked already.
                 let is_name = has_domains && text.starts_with("||") && text.ends_with('^');
-                let is_left_out = is_name && !text.starts_with("||*") || is_domain_rule(text);
+                let is_left_out = is_name && !text.contains('*') || is_domain_rule(text);
                 if !is_left_out && !is_comment(text) {
                     url_hash.update(text.as_bytes());
                     url_hash.update(b"\n");
@@ -611,7 +685,7 @@ fn read_rules(
     let mut count = ListCount::default();
     let mut line = Vec::new();
     let (mut is_page, mut has_other_rules) = (None, false);
-    let mut cancelled = 0;
+    let (mut cancelled, mut patterns) = (0, 0);
     loop {
         line.clear();
         if read_line(&mut reader, &mut line, |bytes| see(Piece::Excess(bytes)))? == 0 {
@@ -629,8 +703,10 @@ fn read_rules(
         let understood = line.len() < MAX_LINE
             && matches!(text, Cow::Borrowed(_))
             && parse_line(&text, |rule| {
+                let has_star = rule.domain.contains('*');
+                patterns += usize::from(has_star);
                 cancelled += usize::from(rule.cancels);
-                is_excess = rule.cancels && cancelled > MAX_CANCELLED;
+                is_excess = has_star && patterns > MAX_PATTERNS || rule.cancels && cancelled > MAX_CANCELLED;
                 if is_excess {
                     return;
                 }
@@ -692,7 +768,6 @@ fn read_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Scope;
     use std::collections::BTreeMap;
     use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -708,7 +783,7 @@ mod tests {
     }
 
     fn rule(set: &DomainSet, name: &str, enabled: u64) -> Option<String> {
-        set.lookup(name.as_bytes(), enabled).map(|hit| hit.rule(name))
+        set.lookup(name.as_bytes(), enabled).map(|hit| set.rule(&hit, name))
     }
 
     #[test]
@@ -786,6 +861,44 @@ mod tests {
         assert_eq!((count.domains, count.skipped), (0, 5));
         let set = compile(&[&format!("{cancelled}||a0.com^\n||a{MAX_CANCELLED}.com^\n")]);
         assert_eq!(set.len(), 1, "the rule that nothing could cancel any more");
+    }
+
+    #[test]
+    fn patterns_follow_the_same_precedence_and_name_their_rule() {
+        let set = compile(&[
+            "||api*.a.com^\n@@||api-ok*.a.com^\n||API-ok-not*.a.com^$important\n|x*.b.com^\n||c*.org^",
+            "||api*.a.com^\n||api1.a.com^\n||c*.org^\n||c*.org^$badfilter",
+        ]);
+        for (name, expected, lists) in [
+            ("api2.a.com", Some("||api*.a.com^"), 0b11),
+            ("x.api2.a.com", Some("||api*.a.com^"), 0b11),
+            ("api1.a.com", Some("||api1.a.com^"), 0b10),
+            ("api-ok1.a.com", Some("@@||api-ok*.a.com^"), 0b01),
+            ("api-ok-not.a.com", Some("||api-ok-not*.a.com^$important"), 0b01),
+            ("x1.b.com", Some("|x*.b.com^"), 0b01),
+            ("y.x1.b.com", None, 0),
+            ("cd.org", Some("||c*.org^"), 0b01),
+            ("a.com", None, 0),
+        ] {
+            assert_eq!(rule(&set, name, ALL).as_deref(), expected, "{name:?}");
+            assert_eq!(set.lookup(name.as_bytes(), ALL).map_or(0, |hit| hit.lists), lists, "{name:?}");
+        }
+        assert_eq!(rule(&set, "api1.a.com", 0b01).as_deref(), Some("||api*.a.com^"), "in the first list");
+        assert_eq!(set.lookup(b"cd.org", 0b10), None, "cancelled in the second list");
+        assert_eq!(set.len(), 6);
+    }
+
+    /// Every lookup of a name below their literal end has to try them all.
+    #[test]
+    fn a_list_can_have_only_so_many_patterns() {
+        let text: String =
+            (0..MAX_PATTERNS + 5).map(|n| format!("||a{n}-*.com^\n")).collect::<String>() + "||b.com^";
+        let count = inspect_list(text.as_bytes()).unwrap().count;
+        assert_eq!((count.domains, count.skipped), (MAX_PATTERNS as u64 + 1, 5));
+        let set = compile(&[&text]);
+        assert_eq!(set.len(), MAX_PATTERNS + 1);
+        assert!(rule(&set, &format!("a{}-x.com", MAX_PATTERNS - 1), ALL).is_some());
+        assert_eq!(rule(&set, &format!("a{MAX_PATTERNS}-x.com"), ALL), None);
     }
 
     #[test]
@@ -1037,7 +1150,7 @@ mod tests {
 
     #[test]
     fn a_set_that_surely_fits_does_fit() {
-        for (count, limit) in [(0, 80 << 10), (1, 80 << 10), (5_000, 200 << 10), (60_000, 2 << 20)] {
+        for (count, limit) in [(0, 80 << 10), (1, 80 << 10), (5_000, 440 << 10), (60_000, 2 << 20)] {
             let text: String = (0..count).map(|n| format!("||host{n}.example^\n")).collect();
             let mut compiler = Compiler::new(1, vec!["a".into(), "b".into()]).limit(limit);
             assert!(compiler.surely_fits(2, 2 * count), "{count} rules twice in {limit} bytes");
@@ -1047,6 +1160,15 @@ mod tests {
             assert!(compiler.surely_fits(0, 0), "{count} known rules in {limit} bytes");
             assert!(compiler.plan().is_ok_and(|plan| plan.can_be_kept()));
         }
+        // Patterns take far more room than other rules.
+        let long = |n| format!("||{n:04}{}*.example^\n", "a".repeat(83));
+        let text: String = (0..MAX_PATTERNS).map(long).collect();
+        let mut compiler = Compiler::new(1, vec!["a".into()]).limit(200 << 10);
+        assert!(compiler.surely_fits(1, MAX_PATTERNS as u64));
+        compiler.add_list(0, false, text.as_bytes()).unwrap();
+        assert!(!compiler.surely_fits(1, MAX_PATTERNS as u64), "as many patterns again");
+        let plan = compiler.plan().unwrap();
+        assert!(plan.extra_bytes() > 110 << 10, "{} bytes for patterns", plan.extra_bytes());
         let compiler = Compiler::new(1, Vec::new()).limit(1 << 20);
         assert!(!compiler.surely_fits(1, 200_000), "200,000 rules do not fit into 1 MiB");
         assert!(!compiler.surely_fits(1, u64::MAX));
@@ -1061,7 +1183,9 @@ mod tests {
 
     /// `count` random rules of every kind for up to `hosts` names.
     fn random_list(number: &mut impl FnMut() -> u64, count: usize, hosts: u64) -> String {
-        const FORMS: [(&str, &str); 6] = [
+        const FORMS: [(&str, &str); 8] = [
+            ("||*-", "^"),
+            ("@@||a*.", "^"),
             ("||", "^"),
             ("|", "^"),
             ("||*.", "^"),
@@ -1205,7 +1329,8 @@ mod tests {
         DomainSet::from_bytes(bytes.into())
     }
 
-    /// 100 blocked names in three groups of lists, in four buckets.
+    /// 100 blocked names in three groups of lists, in four buckets, and two
+    /// patterns.
     fn intact_file() -> Vec<u8> {
         let mut compiler = Compiler::new(3, vec!["a".into(), "b".into()]);
         for n in 0..100 {
@@ -1219,6 +1344,7 @@ mod tests {
             };
             (0..2).filter(|list| (n % 3 + 1) >> list & 1 == 1).for_each(|list| compiler.add_rule(list, rule));
         }
+        compiler.add_list(1, false, &b"||ho*1.example^\n||a*.b.example^"[..]).unwrap();
         compiler.plan().unwrap().into_bytes().unwrap()
     }
 
@@ -1226,9 +1352,12 @@ mod tests {
     fn hostile_files_are_rejected_for_the_right_reason() {
         const SECTION: usize = 32 + 3 * 24;
         const TAIL: usize = SECTION + 24;
+        const PATTERNS: usize = HEADER_LEN - 16;
         const DIRECTORY: usize = HEADER_LEN + 100 * 8;
         let bytes = intact_file();
-        assert_eq!(forge(&bytes, &[]).unwrap().len(), 100);
+        assert_eq!(forge(&bytes, &[]).unwrap().len(), 102);
+        let pattern =
+            usize::try_from(u64::from_le_bytes(*bytes[PATTERNS + 8..].first_chunk().unwrap())).unwrap();
         let max = &u64::MAX.to_le_bytes()[..];
         for (at, value, expected) in [
             (SECTION, max, "out of range"),
@@ -1243,6 +1372,13 @@ mod tests {
             (TAIL + 8, max, "out of range"),
             (TAIL + 16, max, "out of range"),
             (TAIL + 24, max, "out of range"),
+            (PATTERNS, max, "out of range|patterns"),
+            (PATTERNS, &3u64.to_le_bytes(), "patterns"),
+            (PATTERNS + 8, max, "out of range|patterns"),
+            (pattern, max, "patterns"),
+            (pattern + 16, max, "patterns"),
+            (pattern + 21, &[4], "patterns"),
+            (bytes.len() - 1, &[0xff], "patterns"),
             (HEADER_LEN + 7, &[3], "combo out of range"),
             (DIRECTORY, &[1], "directory out of order"),
             (DIRECTORY + 4, &[101], "directory out of order"),
@@ -1275,7 +1411,7 @@ mod tests {
             for n in 0..100 {
                 let name = format!("host{n}.example");
                 if let Some(hit) = set.lookup(name.as_bytes(), ALL) {
-                    hit.rule(&name);
+                    set.rule(&hit, &name);
                 }
             }
         }
@@ -1333,6 +1469,7 @@ mod tests {
             "  ||a.com^\r",
             "||a.com^|",
             "||*.a.com^",
+            "||a*.b.com^",
             "||*^",
             "||1.2.3.4^",
             "||a.com^$important",

@@ -287,8 +287,9 @@ impl PolicyEngine {
             return Verdict::Default;
         }
         let own = Source::Policy(client.policy);
-        if let Some(hit) = policy.allow.lookup(name, 1) {
-            return Verdict::Allowed(own, Hit { allow: true, ..hit });
+        if let Some(mut hit) = policy.allow.lookup(name, 1) {
+            hit.allow = true;
+            return Verdict::Allowed(own, hit);
         }
         if let Some(hit) = policy.block.lookup(name, 1) {
             return Verdict::Blocked(own, hit);
@@ -308,17 +309,20 @@ impl PolicyEngine {
             Verdict::Default => return None,
             Verdict::Allowed(source, hit) | Verdict::Blocked(source, hit) => (source, hit),
         };
-        let lists = match source {
+        let (set, lists) = match source {
             Source::Policy(index) => {
-                vec![format!("policy:{}", self.policies.get(index).map_or("", |p| p.name.as_str()))]
+                let name = self.policies.get(index).map_or("", |p| p.name.as_str());
+                // Policies have plain names, whose rules any set can describe.
+                (&rules.custom, vec![format!("policy:{name}")])
             }
-            Source::Custom => vec![CUSTOM_LIST.into()],
+            Source::Custom => (&rules.custom, vec![CUSTOM_LIST.into()]),
             Source::Lists => {
                 let ids = rules.compiled.lists().iter().enumerate();
-                ids.filter(|(bit, _)| hit.lists >> bit & 1 == 1).map(|(_, id)| id.clone()).collect()
+                let own = ids.filter(|(bit, _)| hit.lists >> bit & 1 == 1).map(|(_, id)| id.clone());
+                (&*rules.compiled, own.collect())
             }
         };
-        Some(Reason { lists, rule: hit.rule(name) })
+        Some(Reason { lists, rule: set.rule(&hit, name) })
     }
 
     /// Decides a proxied connection. `failed_before` means that this client

@@ -1,5 +1,7 @@
 //! Parsing of hosts files, plain domain lists, dnsmasq and Adblock syntax.
 
+use crate::pattern::is_pattern;
+
 /// Which names a domain rule covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scope {
@@ -12,7 +14,8 @@ pub enum Scope {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rule<'a> {
-    /// As written; compare case-insensitively.
+    /// As written; compare case-insensitively. A `*` that is not the whole
+    /// first label stands for any characters.
     pub domain: &'a str,
     pub scope: Scope,
     pub allow: bool,
@@ -52,7 +55,7 @@ const HOSTS_BOILERPLATE: [&str; 13] = [
 
 /// Labels of 1 to 63 letters, digits, `-` and `_`. One pass, because lists have
 /// hundreds of thousands of names.
-fn is_domain(text: &str) -> bool {
+pub(crate) fn is_domain(text: &str) -> bool {
     // An address is not a name, even though its characters are valid.
     let (mut label, mut is_address) = (0, true);
     for byte in text.bytes() {
@@ -68,7 +71,7 @@ fn is_domain(text: &str) -> bool {
 
 /// Has to grow when [`parse_line`] reads any line in another way, because sets
 /// compiled earlier then no longer have the rules of their lists.
-pub const PARSER_REVISION: u32 = 2;
+pub const PARSER_REVISION: u32 = 3;
 
 /// Reports the domain rules of one line. Returns `false` when the line is a
 /// rule that domain filtering cannot express, so callers can count it.
@@ -192,6 +195,10 @@ fn parse_adblock<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     let domain = domain.strip_suffix('|').unwrap_or(domain);
     // Without the separator, `||example.co` also matches `example.com`.
     let Some(domain) = domain.strip_suffix('^') else { return false };
+    if is_pattern(domain) && !domain.strip_prefix("*.").is_some_and(is_domain) {
+        emit(Rule { domain, scope, allow, important, cancels });
+        return true;
+    }
     let domain = match domain.strip_prefix("*.") {
         Some(rest) => {
             scope = Scope::Subdomains;
@@ -284,6 +291,9 @@ mod tests {
             ("@@|exact.example.com^|", vec!["@@|exact.example.com^"]),
             ("||*.sub.example.com^", vec!["||*.sub.example.com^"]),
             ("||zip^", vec!["||zip^"]),
+            ("||ad*.example.com^", vec!["||ad*.example.com^"]),
+            ("@@|ad.*.example.com^|", vec!["@@|ad.*.example.com^"]),
+            ("||*.ad*.example.com^$important", vec!["||*.ad*.example.com^$important"]),
             ("0.0.0.0 a.com b.com # note", vec!["|a.com^", "|b.com^"]),
             ("127.0.0.1\tlocalhost", vec![]),
             ("::1 ip6-localhost ip6-loopback", vec![]),
@@ -325,7 +335,9 @@ mod tests {
             "||example.com^$third-party",
             "||example.com/ads/*",
             "||example.com",
-            "||ad*.example.com^",
+            "||ad*^",
+            "||ad*.example.com",
+            "||ad*.example.com^$third-party",
             "/banner[0-9]+/",
             "example.com##.ad",
             "##.ad",

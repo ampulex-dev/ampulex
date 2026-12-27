@@ -31,7 +31,7 @@ fuzz_target!(|list: &[u8]| {
             if has_badfilter {
                 return;
             }
-            let mut name = rule.domain.to_ascii_lowercase();
+            let mut name = rule.domain.to_ascii_lowercase().replace('*', "x");
             if rule.scope == Scope::Subdomains {
                 name.insert_str(0, "a.");
             }

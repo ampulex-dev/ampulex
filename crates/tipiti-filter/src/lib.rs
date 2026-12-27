@@ -3,6 +3,7 @@
 
 mod compile;
 mod parse;
+mod pattern;
 mod set;
 #[cfg(feature = "url")]
 pub mod url;

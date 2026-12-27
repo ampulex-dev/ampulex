@@ -7,10 +7,11 @@
 //! magic[8] version:u32 list_count:u32 seed:u64 checksum:u64
 //! section[4]: { count:u64 bits:u64 at:u64 }
 //! combo_count:u64 masks_at:u64 names_at:u64 names_len:u64
+//! pattern_count:u64 patterns_at:u64
 //! for each section that is not empty, at `at`:
 //!     count entries: { rest of the hash: 3 to 7 bytes, combo index: 0 to 2 bytes }
 //!     directory: u32 for each bucket, and one more for the end
-//! combo masks: u64 | list ids, one per line
+//! combo masks: u64 | list ids, one per line | patterns, see `pattern.rs`
 //! ```
 //!
 //! The first `bits` bits of a hash choose its bucket, and the directory tells
@@ -23,15 +24,16 @@
 use crate::{
     compile::MAX_COMBOS,
     parse::{Rule, Scope},
+    pattern::{Record, Table, label_starts},
 };
 use memmap2::Mmap;
 use std::{fmt, fs::File, io, path::Path};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 pub(crate) const MAGIC: [u8; 8] = *b"TIPITISD";
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
 pub(crate) const SECTIONS: usize = 4;
-pub(crate) const HEADER_LEN: usize = 32 + SECTIONS * 24 + 32;
+pub(crate) const HEADER_LEN: usize = 32 + SECTIONS * 24 + 48;
 /// The checksum covers everything after itself.
 pub(crate) const CHECKSUM_AT: usize = 24;
 
@@ -122,12 +124,8 @@ pub struct Hit {
     pub lists: u64,
     /// Where the rule's domain starts inside the looked-up name.
     pub offset: u8,
-}
-
-impl Hit {
-    pub fn rule(&self, name: &str) -> String {
-        Rule::describe(name.get(self.offset.into()..).unwrap_or(name), self.scope, self.allow, self.important)
-    }
+    /// The number of the rule in its set if it has a `*` inside.
+    pattern: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -182,6 +180,7 @@ pub struct DomainSet {
     combo_count: usize,
     combo_masks_at: usize,
     lists: Vec<String>,
+    patterns: Table,
 }
 
 impl fmt::Debug for DomainSet {
@@ -251,6 +250,8 @@ impl DomainSet {
         else {
             return Err(invalid("tables out of range"));
         };
+        let patterns = Table::parse(&bytes, word(tail + 40)?, word(tail + 32)?, SECTIONS);
+        let patterns = patterns.ok_or(invalid("damaged patterns"))?;
         let combo_size = combo_size(combo_count);
         let mut sections = [Section::default(); SECTIONS];
         for (n, section) in sections.iter_mut().enumerate() {
@@ -287,6 +288,7 @@ impl DomainSet {
             combo_count,
             combo_masks_at,
             lists,
+            patterns,
             bytes,
         })
     }
@@ -329,8 +331,12 @@ impl DomainSet {
         self.sections[section].count
     }
 
+    pub(crate) fn patterns(&self) -> impl Iterator<Item = Record<'_>> {
+        (0..self.patterns.len()).filter_map(|index| self.patterns.get(&self.bytes, index))
+    }
+
     pub fn len(&self) -> usize {
-        self.sections.iter().map(|s| s.count).sum()
+        self.sections.iter().map(|s| s.count).sum::<usize>() + self.patterns.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -366,21 +372,41 @@ impl DomainSet {
             *slot = suffix;
             labels += 1;
         }
-        for (section, (allow, important)) in self.sections.iter().zip(PRECEDENCE) {
-            if section.count == 0 {
+        let pattern = self.patterns.lookup(&self.bytes, name, &hashes[..labels], enabled);
+        for (number, (section, (allow, important))) in self.sections.iter().zip(PRECEDENCE).enumerate() {
+            if section.count == 0 && pattern.is_none() {
                 continue;
             }
-            for (depth, &(hash, offset)) in hashes[..labels].iter().enumerate().rev() {
+            let suffixes = if section.count == 0 { &[] } else { &hashes[..labels] };
+            for (depth, &(hash, offset)) in suffixes.iter().enumerate().rev() {
                 let own = if depth + 1 == labels { Scope::Exact } else { Scope::Subdomains };
                 for scope in [own, Scope::Suffix] {
                     let lists = self.find(section, scope_key(hash, scope)) & enabled;
                     if lists != 0 {
-                        return Some(Hit { allow, important, scope, lists, offset });
+                        return Some(Hit { allow, important, scope, lists, offset, pattern: None });
                     }
                 }
             }
+            if let Some((index, record)) = pattern.filter(|(_, record)| record.section == number) {
+                let (scope, lists) = (record.scope, record.lists & enabled);
+                let pattern = Some(index as u32);
+                return Some(Hit { allow, important, scope, lists, offset: 0, pattern });
+            }
         }
         None
+    }
+
+    /// The text of the rule that decided about `name`.
+    pub fn rule(&self, hit: &Hit, name: &str) -> String {
+        let pattern = hit.pattern.and_then(|index| self.patterns.get(&self.bytes, index as usize));
+        // The number means another rule if the set was replaced meanwhile.
+        let bytes = name.as_bytes();
+        let pattern = pattern.filter(|record| record.matches(bytes, label_starts(bytes)));
+        let domain = match pattern.and_then(|record| std::str::from_utf8(record.text).ok()) {
+            Some(text) => text,
+            None => name.get(hit.offset.into()..).unwrap_or(name),
+        };
+        Rule::describe(domain, hit.scope, hit.allow, hit.important)
     }
 
     /// Lists containing the key; 0 when absent. Hashes are uniform, so a bucket
