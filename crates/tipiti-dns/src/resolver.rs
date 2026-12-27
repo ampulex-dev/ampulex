@@ -1,7 +1,7 @@
 //! The path of one query: access, local names, policy, cache, upstreams.
 
 use crate::{
-    cache::{Cache, Key, Question, STALE_AFTER, STALE_TTL},
+    cache::{Cache, Key, Question, RETRY_WAITING_AFTER, STALE_AFTER, STALE_TTL},
     health::mix,
     limiter::Limiter,
     transport::{Resources, random},
@@ -344,6 +344,9 @@ pub struct Resolver {
     waiting: AtomicU32,
     /// Whether [`BURST`] was reached since the last [`Resolver::take_burst`].
     had_burst: AtomicBool,
+    /// When the main pool and its fallback last failed to give any answer.
+    /// `None` after the next one.
+    outage: Mutex<Option<tokio::time::Instant>>,
     limiter: Limiter,
     /// Unix seconds until which blocking is paused; 0 when it is not.
     paused_until: AtomicU64,
@@ -382,6 +385,7 @@ impl Resolver {
             inflight: AtomicU32::new(0),
             waiting: AtomicU32::new(0),
             had_burst: AtomicBool::new(false),
+            outage: Mutex::default(),
             limiter: Limiter::default(),
             paused_until: AtomicU64::new(0),
             started: Instant::now(),
@@ -457,6 +461,13 @@ impl Resolver {
     /// outage of the upstreams. Says so once for each such time.
     pub fn take_burst(&self) -> bool {
         self.inflight() < BURST && self.had_burst.swap(false, Ordering::Relaxed)
+    }
+
+    /// Whether the upstreams were unreachable a moment ago, so that waiting for
+    /// them would only delay an expired answer.
+    fn is_outage(&self) -> bool {
+        let outage = self.outage.lock().unwrap_or_else(PoisonError::into_inner);
+        outage.is_some_and(|since| since.elapsed() < RETRY_WAITING_AFTER)
     }
 
     pub fn upstream_status(&self) -> Vec<tipiti_protocol::api::UpstreamStatus> {
@@ -613,6 +624,8 @@ impl Resolver {
         } else {
             self.fly(settings, &question, asked_upstream, asked.client, is_cached)
         };
+        // A flight that is dropped goes on and refreshes the answer.
+        let flight = flight.filter(|_| !is_cached || !self.is_outage());
         let Some(flight) = flight else {
             let local = settings.destination(resolved).is_none();
             if let Some(cached) = stale.filter(|_| !local) {
@@ -689,6 +702,12 @@ impl Resolver {
             let upstreams = &settings.upstreams;
             let result =
                 upstreams.resolve(pool, fallback, &query, client_hash, settings.limits, is_cached).await;
+            // Other pools may serve only a part of the network that is down.
+            if pool == 0 {
+                let is_unreachable = matches!(result, Err(ResolveError::Exhausted));
+                *guard.resolver.outage.lock().unwrap_or_else(PoisonError::into_inner) =
+                    is_unreachable.then(tokio::time::Instant::now);
+            }
             let result = match result {
                 Ok(resolved) => {
                     let Answer { ref message, code, has_cname, .. } = resolved.answer;
@@ -1127,6 +1146,34 @@ mod tests {
         assert_eq!(bench.ask("example.com", qtype::A).await.ttl, 297, "the slow refresh still landed");
         bench.main.set(Behavior::Refuse);
         assert_eq!(bench.ask("unknown.com", qtype::A).await.code, rcode::SERVFAIL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_answers_wait_only_once_in_an_outage() {
+        let bench = bench(|_| {});
+        for name in ["one.com", "two.com", "three.com"] {
+            bench.ask(name, qtype::A).await;
+        }
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        bench.main.set(Behavior::Silent);
+        let stale_after = async |name: &str| {
+            let started = tokio::time::Instant::now();
+            let answer = bench.ask(name, qtype::A).await;
+            assert_eq!((answer.ttl, bench.last_outcome()), (STALE_TTL, Outcome::Stale), "{name}");
+            started.elapsed()
+        };
+        assert!(stale_after("one.com").await >= STALE_AFTER, "nobody knows about the outage yet");
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(stale_after("two.com").await, Duration::ZERO, "right after the outage was noticed");
+
+        // The refresh in the background notices the end of the outage.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        bench.main.set(Behavior::Reply { after_ms: 10 });
+        assert_eq!(stale_after("three.com").await, Duration::ZERO);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(bench.ask("three.com", qtype::A).await.ttl > 200, "the refreshed answer");
+        bench.ask("one.com", qtype::A).await;
+        assert_eq!(bench.last_outcome(), Outcome::Forwarded, "a name that expired after the outage");
     }
 
     /// The proxy and list downloads look names up in the same cache.
