@@ -4,7 +4,7 @@ mod client;
 
 use client::Client;
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::ExitCode};
+use std::process::ExitCode;
 
 const USAGE: &str = "\
 tipiti - control the Tipiti daemon on this machine
@@ -40,19 +40,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn default_data() -> PathBuf {
-    if let Some(data) = std::env::var_os("TIPITI_DATA") {
-        return data.into();
-    }
-    if cfg!(windows) {
-        let base = std::env::var_os("ProgramData").map_or_else(|| "C:\\ProgramData".into(), PathBuf::from);
-        return base.join("Tipiti").join("data");
-    }
-    "/var/lib/tipiti".into()
-}
-
 fn run(mut arguments: Vec<String>) -> Result<String, String> {
-    let mut data = default_data();
+    let mut data = tipiti_protocol::paths::default_data();
     let mut raw = false;
     while let Some(first) = arguments.first().filter(|a| a.starts_with("--")).cloned() {
         arguments.remove(0);

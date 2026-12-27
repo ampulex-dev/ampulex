@@ -712,15 +712,14 @@ impl Backend for App {
 /// Default places for the configuration and the data directory.
 pub fn default_paths() -> Paths {
     let from_env = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    let (config, data) = if cfg!(windows) {
-        let base = from_env("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()).join("Tipiti");
-        (base.join("tipiti.toml"), base.join("data"))
+    let config = if cfg!(windows) {
+        from_env("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()).join("Tipiti").join("tipiti.toml")
     } else {
-        (Path::new("/etc/tipiti/tipiti.toml").into(), Path::new("/var/lib/tipiti").into())
+        "/etc/tipiti/tipiti.toml".into()
     };
     Paths {
         config: from_env("TIPITI_CONFIG").unwrap_or(config),
-        data: from_env("TIPITI_DATA").unwrap_or(data),
+        data: tipiti_protocol::paths::default_data(),
         panel: from_env("TIPITI_PANEL").or_else(|| cfg!(unix).then(|| "/usr/share/tipiti/panel".into())),
         proxy: from_env("TIPITI_PROXY_DATA"),
         cache: from_env("TIPITI_CACHE"),
