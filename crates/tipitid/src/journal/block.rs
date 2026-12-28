@@ -5,7 +5,12 @@
 //! such as client, type and outcome, is a [`Shape`], and entries have only its
 //! number. A text that the block has already is written as its place.
 
-use std::{io::BufRead, net::IpAddr, num::NonZeroU16};
+use std::{
+    io::BufRead,
+    net::IpAddr,
+    num::NonZeroU16,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tipiti_api::QueryFilter;
 use tipiti_dns::wire;
 use tipiti_protocol::api::{Outcome, QueryEntry, Reason};
@@ -162,6 +167,11 @@ pub(super) struct Shape {
 }
 
 impl Shape {
+    /// Whether it is a DNS query, which statistics over time count.
+    pub fn is_query(&self) -> bool {
+        matches!(self.kind, Kind::Dns(_))
+    }
+
     fn hash(&self) -> u32 {
         let places = [self.client, self.device, self.upstream, self.lists];
         let places = places.map(|place| place.map_or(0, |place| u32::from(place.get())));
@@ -591,37 +601,39 @@ impl Block {
         self.text(place?.get().into())
     }
 
-    fn to_api(&self, found: &Found<'_>) -> Option<QueryEntry> {
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    /// Passes an entry of this block to `use_it`, as it once came to the log.
+    pub fn with_entry<T>(&self, found: &Found<'_>, use_it: impl FnOnce(Entry<'_>) -> T) -> Option<T> {
+        let text = |bytes| String::from_utf8_lossy(bytes);
         let shape = self.shapes.get(found.shape)?;
         let domain = self.text(found.domain)?;
         let mut rest = found.rest;
         let mut reason = None;
         if let Some(lists) = self.shared(shape.lists) {
             let rule = match rest.number()? as usize {
-                0 => text(self.text(rest.skip_text()?)?),
+                0 => text(self.text(rest.skip_text()?)?).into_owned(),
                 number => {
                     let end = domain.get((number - 1) / RULE_BEGINNINGS.len()..)?;
                     format!("{}{}^", RULE_BEGINNINGS[(number - 1) % RULE_BEGINNINGS.len()], text(end))
                 }
             };
-            reason = Some(Reason { lists: list_names(lists).map(text).collect(), rule });
+            let lists = list_names(lists).map(|list| text(list).into_owned()).collect();
+            reason = Some(Reason { lists, rule });
         }
         let url = if shape.has_url { Some(text(self.text(rest.skip_text()?)?)) } else { None };
-        Some(QueryEntry {
-            id: found.id,
-            time: found.id / 1000,
-            client: ip_from_octets(self.shared(shape.client)?)?.to_string(),
-            device: self.shared(shape.device).map(text),
-            domain: text(domain),
-            kind: shape.kind.name(),
+        let device = self.shared(shape.device).map(text);
+        let upstream = self.shared(shape.upstream).map(text);
+        Some(use_it(Entry {
+            client: ip_from_octets(self.shared(shape.client)?)?,
+            device: device.as_deref(),
+            domain: &text(domain),
+            kind: shape.kind,
             outcome: shape.outcome,
-            code: shape.kind.code_name(shape.code),
+            code: shape.code,
             duration_us: found.duration_us,
-            upstream: self.shared(shape.upstream).map(text),
-            reason,
-            url,
-        })
+            upstream: upstream.as_deref(),
+            reason: reason.as_ref(),
+            url: url.as_deref(),
+        }))
     }
 
     /// Adds matching entries older than `before`, newest first, until there are
@@ -644,7 +656,7 @@ impl Block {
         while entries.len() < wanted.limit
             && let Some(newest) = found.pop()
         {
-            entries.extend(self.to_api(&newest));
+            entries.extend(self.with_entry(&newest, |entry| entry.to_api(newest.id)));
         }
     }
 }
@@ -657,6 +669,8 @@ pub(super) struct Wanted<'a> {
     /// An address as the log would show it, or the name of a device.
     client: &'a str,
     address: Option<IpAddr>,
+    /// Set when nobody waits for the result any more.
+    cancelled: Option<&'a AtomicBool>,
 }
 
 impl<'a> Wanted<'a> {
@@ -669,7 +683,17 @@ impl<'a> Wanted<'a> {
             client: &filter.client,
             // Only the usual form of an address matches, in memory and on disk.
             address: address.filter(|address: &IpAddr| address.to_string() == filter.client),
+            cancelled: None,
         }
+    }
+
+    pub fn unless(self, cancelled: &'a AtomicBool) -> Self {
+        Self { cancelled: Some(cancelled), ..self }
+    }
+
+    /// Whether to read no further block, with so many entries found.
+    pub fn is_done(&self, found: usize) -> bool {
+        found >= self.limit || self.cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     fn has_shape(&self, block: &Block, shape: &Shape) -> bool {
@@ -721,7 +745,8 @@ mod tests {
     }
 
     fn all(block: &Block) -> Vec<QueryEntry> {
-        block.entries().map(|found| block.to_api(&found).expect("a whole entry")).collect()
+        let to_api = |found: Found<'_>| block.with_entry(&found, |entry| entry.to_api(found.id));
+        block.entries().map(|found| to_api(found).expect("a whole entry")).collect()
     }
 
     #[test]

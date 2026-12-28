@@ -124,7 +124,7 @@ impl Window {
 
 /// Calls `visit` with the blocks that begin before the id `before`, last one
 /// first, until it returns `false`.
-fn blocks_backwards(
+pub(super) fn blocks_backwards(
     file: &mut (impl Read + Seek),
     before: u64,
     mut visit: impl FnMut(Block) -> bool,
@@ -188,7 +188,7 @@ pub(super) fn read(
 ) -> io::Result<()> {
     blocks_backwards(file, before, |block| {
         block.search(wanted, before, entries);
-        entries.len() < wanted.limit
+        !wanted.is_done(entries.len())
     })
 }
 

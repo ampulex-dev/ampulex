@@ -184,6 +184,8 @@ mod tests {
         assert_eq!(planned.panel, ["192.168.1.5:8053".parse().unwrap()]);
         config.panel.enabled = false;
         assert!(plan(&config, &addresses).panel.is_empty());
-        assert!(!follows_interfaces(&config) || config.panel.bind[0].starts_with("if:"));
+        assert!(follows_interfaces(&config), "expected: true for a bind to an interface");
+        config.panel.bind = vec!["localhost".into()];
+        assert!(!follows_interfaces(&config), "expected: false for fixed addresses and {config:?}");
     }
 }
