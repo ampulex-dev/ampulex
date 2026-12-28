@@ -1,6 +1,6 @@
 //! Parsing of hosts files, plain domain lists, dnsmasq and Adblock syntax.
 
-use crate::pattern::is_pattern;
+use crate::pattern::canonical;
 
 /// Which names a domain rule covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -10,12 +10,14 @@ pub enum Scope {
     Exact,
     /// Subdomains, but not the domain itself.
     Subdomains,
+    /// Names with this text in a certain place, see `pattern.rs`.
+    Pattern,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rule<'a> {
-    /// As written; compare case-insensitively. A `*` that is not the whole
-    /// first label stands for any characters.
+    /// As written; compare case-insensitively. With [`Scope::Pattern`], the
+    /// whole rule without its options.
     pub domain: &'a str,
     pub scope: Scope,
     pub allow: bool,
@@ -31,6 +33,7 @@ impl Rule<'_> {
             Scope::Suffix => format!("||{domain}^"),
             Scope::Exact => format!("|{domain}^"),
             Scope::Subdomains => format!("||*.{domain}^"),
+            Scope::Pattern => domain.to_owned(),
         };
         format!("{}{body}{}", if allow { "@@" } else { "" }, if important { "$important" } else { "" })
     }
@@ -71,7 +74,7 @@ pub(crate) fn is_domain(text: &str) -> bool {
 
 /// Has to grow when [`parse_line`] reads any line in another way, because sets
 /// compiled earlier then no longer have the rules of their lists.
-pub const PARSER_REVISION: u32 = 5;
+pub const PARSER_REVISION: u32 = 6;
 
 /// Reports the domain rules of one line. Returns `false` when the line is a
 /// rule that domain filtering cannot express, so callers can count it.
@@ -138,7 +141,13 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
         Some(domain) => (domain, Scope::Suffix),
         None => (word, Scope::Exact),
     };
-    if !domain.contains('.') || !is_domain(domain) {
+    // `-ads.a.com` and `.example.com^` are for parts of names. A name that ends
+    // with a dot is none, because it would match in the middle of others.
+    let is_name = domain.contains('.') && is_domain(domain) && !word.starts_with('-');
+    if !is_name && (word.starts_with(['-', '_', '.', ':']) || word.contains(['^', '*'])) {
+        return parse_adblock(word, emit);
+    }
+    if !is_name {
         return false;
     }
     emit(Rule { domain, scope, allow: false, important: false, cancels: false });
@@ -149,7 +158,7 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
 /// The core applies these to whole connections, so the URL engine leaves them
 /// out. Both use this function, so they agree on which rules those are.
 ///
-/// `-ad-banner.` and `-housead-` are URL patterns that only look like names.
+/// `-ad-banner.a.com` and `housead-` are URL patterns that only look like names.
 /// A word such as `localhost` counts as a name, although the core ignores it:
 /// as a pattern it would match in the middle of any URL.
 pub fn is_domain_rule(line: &str) -> bool {
@@ -162,7 +171,7 @@ pub fn is_domain_rule(line: &str) -> bool {
         return is_domain(domain);
     }
     let is_part_of_name = line.starts_with(['-', '_']) || line.ends_with(['-', '_']);
-    is_address(line) || is_domain(line) && (line.contains('.') || !is_part_of_name)
+    is_address(line) || is_domain(line) && !line.starts_with('-') && (line.contains('.') || !is_part_of_name)
 }
 
 /// Whether the answer that a rule asks for only blocks. The host is a page of
@@ -196,30 +205,23 @@ fn parse_adblock<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     if cancels && has_ignored {
         return false;
     }
-    let (mut scope, domain) = match pattern.strip_prefix("||") {
-        Some(rest) => (Scope::Suffix, rest),
-        None => match pattern.strip_prefix('|') {
-            Some(rest) => (Scope::Exact, rest),
-            None => (Scope::Exact, pattern),
-        },
+    let anchored = match pattern.strip_prefix("||") {
+        Some(rest) => Some((Scope::Suffix, rest)),
+        None => pattern.strip_prefix('|').map(|rest| (Scope::Exact, rest)),
     };
-    let domain = domain.strip_suffix('|').unwrap_or(domain);
     // Without the separator, `||example.co` also matches `example.com`.
-    let Some(domain) = domain.strip_suffix('^') else { return false };
-    if is_pattern(domain) && !domain.strip_prefix("*.").is_some_and(is_domain) {
-        emit(Rule { domain, scope, allow, important, cancels });
-        return true;
-    }
-    let domain = match domain.strip_prefix("*.") {
-        Some(rest) => {
-            scope = Scope::Subdomains;
-            rest
+    let name = anchored.and_then(|(scope, rest)| {
+        let name = rest.strip_suffix("^|").or(rest.strip_suffix(['^', '|']))?;
+        match name.strip_prefix("*.") {
+            Some(parent) if is_domain(parent) => Some((Scope::Subdomains, parent)),
+            _ => is_domain(name).then_some((scope, name)),
         }
-        None => domain,
+    });
+    let (scope, domain) = match name {
+        Some(name) => name,
+        None if canonical(pattern).is_some() => (Scope::Pattern, pattern),
+        None => return false,
     };
-    if !is_domain(domain) {
-        return false;
-    }
     emit(Rule { domain, scope, allow, important, cancels });
     true
 }
@@ -303,11 +305,22 @@ mod tests {
             ("||*.sub.example.com^", vec!["||*.sub.example.com^"]),
             ("||zip^", vec!["||zip^"]),
             ("||ad*.example.com^", vec!["||ad*.example.com^"]),
-            ("@@|ad.*.example.com^|", vec!["@@|ad.*.example.com^"]),
+            ("@@|ad.*.example.com^|", vec!["@@|ad.*.example.com^|"]),
             ("||*.ad*.example.com^$important", vec!["||*.ad*.example.com^$important"]),
             ("||a.com^$dnsrewrite=ad-block.dns.adguard.com", vec!["||a.com^"]),
             ("||a.com^$dnsrewrite=NXDOMAIN;;,important", vec!["||a.com^$important"]),
             ("|a.com^$dnsrewrite=0.0.0.0", vec!["|a.com^"]),
+            ("||metrics.", vec!["||metrics."]),
+            ("||a.example", vec!["||a.example"]),
+            ("@@||a.example^|", vec!["@@||a.example^"]),
+            ("||a.example|", vec!["||a.example^"]),
+            ("|load.gtm.$important", vec!["|load.gtm.$important"]),
+            ("-ads1.", vec!["-ads1."]),
+            ("-ads.a.com", vec!["-ads.a.com"]),
+            ("-ads-*.a.com^", vec!["-ads-*.a.com^"]),
+            (".a.com^", vec![".a.com^"]),
+            ("://mine.a.com^", vec!["://mine.a.com^"]),
+            ("@@-ads.a.com^|", vec!["@@-ads.a.com^|"]),
             ("0.0.0.0 a.com b.com # note", vec!["|a.com^", "|b.com^"]),
             ("127.0.0.1\tlocalhost", vec![]),
             ("::1 ip6-localhost ip6-loopback", vec![]),
@@ -355,16 +368,18 @@ mod tests {
             "||example.com^$dnsrewrite",
             "||example.com^$dnsrewrite=NXDOMAIN,badfilter",
             "@@||example.com^$dnsrewrite=NXDOMAIN",
-            "||example.com",
             "||ad*^",
-            "||ad*.example.com",
+            "||a.com/*",
+            "example.com.",
+            "a-banner.",
+            "@@example.com^$third-party",
             "||ad*.example.com^$third-party",
             "/banner[0-9]+/",
             "example.com##.ad",
             "##.ad",
             "#@#.ad",
-            "-ad-banner.",
             "two words",
+            "-ad-banner. 2",
             "||exämple.com^",
             "server=/lan/192.168.1.1",
             "||1.2.3.4^",

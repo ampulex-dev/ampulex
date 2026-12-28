@@ -1,6 +1,6 @@
 use crate::{
     parse::{PARSER_REVISION, Rule, Scope, is_domain_rule, parse_line},
-    pattern::{MAX_PATTERNS, MAX_SIZE, RECORD, Record, is_pattern, literal_end},
+    pattern::{MAX_PATTERNS, MAX_SIZE, RECORD, Record, canonical, key},
     set::{
         CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, KEY_BITS, Keys, LAST_KEY, MAGIC, PRECEDENCE,
         SECTIONS, VERSION, bucket, combo_size, directory_size, name_hash, rest_size, scope_key,
@@ -76,15 +76,15 @@ pub struct Compiler {
     kept: Option<Kept>,
 }
 
-/// Rules with a `*` inside, and their lists as bits.
+/// Rules for parts of names, and their lists as bits.
 type Patterns = BTreeMap<PatternKey, u64>;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PatternKey {
-    /// Hash of the literal end, by which a lookup finds the pattern.
-    end: u64,
+    /// The characters by which a lookup finds the pattern. Records have to be
+    /// in their order.
+    key: u32,
     section: usize,
-    is_exact: bool,
     text: Box<[u8]>,
 }
 
@@ -158,9 +158,8 @@ impl Compiler {
         for record in set.patterns() {
             let lists = moved(record.lists);
             if lists != 0 {
-                let is_exact = record.scope == Scope::Exact;
-                let (end, section, text) = (record.key, record.section, record.text.into());
-                self.patterns.insert(PatternKey { end, section, is_exact, text }, lists);
+                let (key, section, text) = (record.key, record.section, record.text.into());
+                self.patterns.insert(PatternKey { key, section, text }, lists);
             }
         }
         self.kept = Some(Kept { masks: set.combos().map(moved).collect(), set });
@@ -189,27 +188,23 @@ impl Compiler {
     }
 
     pub fn add_rule(&mut self, list: u8, rule: Rule<'_>) {
+        let section = PRECEDENCE.iter().position(|p| *p == (rule.allow, rule.important));
+        let section = section.unwrap_or(SECTIONS - 1);
+        if rule.scope == Scope::Pattern {
+            let Some(text) = canonical(rule.domain) else { return };
+            let Some(key) = key(text.as_bytes()) else { return };
+            let pattern = PatternKey { key, section, text: text.into_bytes().into() };
+            if rule.cancels {
+                self.cancelled_patterns.push((list, pattern));
+            } else {
+                *self.patterns.entry(pattern).or_default() |= 1 << list;
+            }
+            return;
+        }
         let mut name = [0u8; 253];
         let Some(name) = name.get_mut(..rule.domain.len()) else { return };
         name.copy_from_slice(rule.domain.as_bytes());
         name.make_ascii_lowercase();
-        let section = PRECEDENCE.iter().position(|p| *p == (rule.allow, rule.important));
-        let section = section.unwrap_or(SECTIONS - 1);
-        if let Some(text) = std::str::from_utf8(name).ok().filter(|name| is_pattern(name)) {
-            let Some(end) = name_hash(literal_end(text).as_bytes(), self.seed) else { return };
-            let key = PatternKey {
-                end,
-                section,
-                is_exact: rule.scope == Scope::Exact,
-                text: text.as_bytes().into(),
-            };
-            if rule.cancels {
-                self.cancelled_patterns.push((list, key));
-            } else {
-                *self.patterns.entry(key).or_default() |= 1 << list;
-            }
-            return;
-        }
         let Some(hash) = name_hash(name, self.seed) else { return };
         let key = scope_key(hash, rule.scope);
         if rule.cancels {
@@ -416,9 +411,8 @@ impl Plan {
         body.write_all(self.names.as_bytes())?;
         let mut text_at = 0;
         for (pattern, lists) in &self.patterns {
-            let scope = if pattern.is_exact { Scope::Exact } else { Scope::Suffix };
-            let (key, section, text) = (pattern.end, pattern.section, &*pattern.text);
-            body.write_all(&Record { key, lists: *lists, section, scope, text }.header(text_at))?;
+            let (key, section, text) = (pattern.key, pattern.section, &*pattern.text);
+            body.write_all(&Record { key, lists: *lists, section, text }.header(text_at))?;
             text_at += text.len() as u32;
         }
         self.patterns.keys().try_for_each(|pattern| body.write_all(&pattern.text))?;
@@ -640,14 +634,14 @@ pub fn inspect_list(reader: impl BufRead) -> io::Result<Inspection> {
         reader,
         |_| {},
         |piece| match piece {
-            Piece::Line { text, has_domains } => {
+            Piece::Line { text, has_domains, has_pattern } => {
                 if has_domains {
                     domain_hash.update(text.as_bytes());
                     domain_hash.update(b"\n");
                 }
                 // Most lines are `||name^`, and their name was checked already.
                 let is_name = has_domains && text.starts_with("||") && text.ends_with('^');
-                let is_left_out = is_name && !text.contains('*') || is_domain_rule(text);
+                let is_left_out = is_name && !has_pattern && !text.contains('*') || is_domain_rule(text);
                 if !is_left_out && !is_comment(text) {
                     url_hash.update(text.as_bytes());
                     url_hash.update(b"\n");
@@ -671,7 +665,7 @@ fn is_comment(line: &str) -> bool {
 
 enum Piece<'a> {
     /// A line, or its first [`MAX_LINE`] bytes, as the proxy reads it.
-    Line { text: &'a str, has_domains: bool },
+    Line { text: &'a str, has_domains: bool, has_pattern: bool },
     /// Some of the bytes after those, which come before their line.
     Excess(&'a [u8]),
 }
@@ -697,26 +691,27 @@ fn read_rules(
             is_page = is_page.or_else(|| starts_page(&line));
             has_other_rules = looks_like_rule(&line);
         }
-        let mut has_domains = false;
+        let (mut has_domains, mut has_pattern) = (false, false);
         let text = std::str::from_utf8(&line).map_or_else(|_| String::from_utf8_lossy(&line), Cow::Borrowed);
         let mut is_excess = false;
         let understood = line.len() < MAX_LINE
             && matches!(text, Cow::Borrowed(_))
             && parse_line(&text, |rule| {
-                let has_star = rule.domain.contains('*');
-                patterns += usize::from(has_star);
+                let is_pattern = rule.scope == Scope::Pattern;
+                patterns += usize::from(is_pattern);
                 cancelled += usize::from(rule.cancels);
-                is_excess = has_star && patterns > MAX_PATTERNS || rule.cancels && cancelled > MAX_CANCELLED;
+                is_excess =
+                    is_pattern && patterns > MAX_PATTERNS || rule.cancels && cancelled > MAX_CANCELLED;
                 if is_excess {
                     return;
                 }
                 emit(rule);
-                has_domains = true;
+                (has_domains, has_pattern) = (true, is_pattern);
                 count.domains += u64::from(!rule.cancels);
             })
             && !is_excess;
         count.skipped += u64::from(!understood);
-        see(Piece::Line { text: &text, has_domains });
+        see(Piece::Line { text: &text, has_domains, has_pattern });
     }
 }
 
@@ -1161,7 +1156,7 @@ mod tests {
             assert!(compiler.plan().is_ok_and(|plan| plan.can_be_kept()));
         }
         // Patterns take far more room than other rules.
-        let long = |n| format!("||{n:04}{}*.example^\n", "a".repeat(83));
+        let long = |n| format!("||{n:04}{}*.example^\n", "a".repeat(80));
         let text: String = (0..MAX_PATTERNS).map(long).collect();
         let mut compiler = Compiler::new(1, vec!["a".into()]).limit(200 << 10);
         assert!(compiler.surely_fits(1, MAX_PATTERNS as u64));
@@ -1377,7 +1372,7 @@ mod tests {
             (PATTERNS + 8, max, "out of range|patterns"),
             (pattern, max, "patterns"),
             (pattern + 16, max, "patterns"),
-            (pattern + 21, &[4], "patterns"),
+            (pattern + 17, &[4], "patterns"),
             (bytes.len() - 1, &[0xff], "patterns"),
             (HEADER_LEN + 7, &[3], "combo out of range"),
             (DIRECTORY, &[1], "directory out of order"),
@@ -1470,6 +1465,8 @@ mod tests {
             "||a.com^|",
             "||*.a.com^",
             "||a*.b.com^",
+            "||a..com^",
+            "-ads.a.com",
             "||*^",
             "||1.2.3.4^",
             "||a.com^$important",

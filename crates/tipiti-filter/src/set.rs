@@ -24,14 +24,14 @@
 use crate::{
     compile::MAX_COMBOS,
     parse::{Rule, Scope},
-    pattern::{Record, Table, label_starts},
+    pattern::{Name, Record, Table, written},
 };
 use memmap2::Mmap;
 use std::{fmt, fs::File, io, path::Path};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 pub(crate) const MAGIC: [u8; 8] = *b"TIPITISD";
-pub(crate) const VERSION: u32 = 4;
+pub(crate) const VERSION: u32 = 5;
 pub(crate) const SECTIONS: usize = 4;
 pub(crate) const HEADER_LEN: usize = 32 + SECTIONS * 24 + 48;
 /// The checksum covers everything after itself.
@@ -86,7 +86,8 @@ const SUBDOMAINS: u64 = 0xc2b2_ae3d_27d4_eb4f;
 
 pub(crate) fn scope_key(hash: u64, scope: Scope) -> u64 {
     let own = match scope {
-        Scope::Suffix => hash,
+        // Patterns are not in the sections that have keys.
+        Scope::Suffix | Scope::Pattern => hash,
         Scope::Exact => hash ^ EXACT,
         Scope::Subdomains => hash ^ SUBDOMAINS,
     };
@@ -124,7 +125,7 @@ pub struct Hit {
     pub lists: u64,
     /// Where the rule's domain starts inside the looked-up name.
     pub offset: u8,
-    /// The number of the rule in its set if it has a `*` inside.
+    /// The number of the rule in its set if its scope is a pattern.
     pattern: Option<u32>,
 }
 
@@ -372,7 +373,7 @@ impl DomainSet {
             *slot = suffix;
             labels += 1;
         }
-        let pattern = self.patterns.lookup(&self.bytes, name, &hashes[..labels], enabled);
+        let pattern = self.patterns.lookup(&self.bytes, name, enabled);
         for (number, (section, (allow, important))) in self.sections.iter().zip(PRECEDENCE).enumerate() {
             if section.count == 0 && pattern.is_none() {
                 continue;
@@ -388,7 +389,7 @@ impl DomainSet {
                 }
             }
             if let Some((index, record)) = pattern.filter(|(_, record)| record.section == number) {
-                let (scope, lists) = (record.scope, record.lists & enabled);
+                let (scope, lists) = (Scope::Pattern, record.lists & enabled);
                 let pattern = Some(index as u32);
                 return Some(Hit { allow, important, scope, lists, offset: 0, pattern });
             }
@@ -400,12 +401,9 @@ impl DomainSet {
     pub fn rule(&self, hit: &Hit, name: &str) -> String {
         let pattern = hit.pattern.and_then(|index| self.patterns.get(&self.bytes, index as usize));
         // The number means another rule if the set was replaced meanwhile.
-        let bytes = name.as_bytes();
-        let pattern = pattern.filter(|record| record.matches(bytes, label_starts(bytes)));
-        let domain = match pattern.and_then(|record| std::str::from_utf8(record.text).ok()) {
-            Some(text) => text,
-            None => name.get(hit.offset.into()..).unwrap_or(name),
-        };
+        let pattern = pattern.filter(|record| Name::new(name.as_bytes()).is_some_and(|n| n.has(record.text)));
+        let pattern = pattern.and_then(|record| std::str::from_utf8(record.text).ok()).map(written);
+        let domain = pattern.as_deref().or(name.get(hit.offset.into()..)).unwrap_or(name);
         Rule::describe(domain, hit.scope, hit.allow, hit.important)
     }
 
