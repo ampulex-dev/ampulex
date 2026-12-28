@@ -48,8 +48,11 @@ export async function connect(): Promise<Info> {
   return info;
 }
 
+/** Returns what the daemon could not do as asked. */
 export async function startSession(path: '/login' | '/setup' | '/password', body: unknown) {
-  csrf = (await post<Session>(path, body)).csrf;
+  const session = await post<Session>(path, body);
+  csrf = session.csrf;
+  return session.warning;
 }
 
 type Events = { query: QueryEntry; status: Status };

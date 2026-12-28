@@ -254,6 +254,21 @@ fn resolves_blocks_explains_and_pauses() {
 }
 
 #[test]
+fn a_health_check_is_not_a_query() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    let health = Command::new(env!("CARGO_BIN_EXE_tipitid"))
+        .args(["--config".into(), daemon.directory.join("tipiti.toml")])
+        .arg("health")
+        .output()
+        .unwrap();
+    assert!(health.status.success(), "{}", String::from_utf8_lossy(&health.stderr));
+    let status = daemon.api("GET", "/status", None).json();
+    assert_eq!(status["counters"]["queries"], 0, "{status}");
+    assert_eq!(daemon.api("GET", "/queries", None).json()["entries"], serde_json::json!([]));
+}
+
+#[test]
 fn an_event_stream_carries_what_was_asked_for() {
     let upstream = FakeUpstream::start();
     let daemon = Daemon::start(&upstream, "");

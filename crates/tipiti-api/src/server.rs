@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError, RwLock},
     time::Duration,
 };
-use tipiti_platform::activity::keep_alive;
+use tipiti_platform::listen::ReadyListener;
 use tipiti_protocol::{
     API_PREFIX,
     api::*,
@@ -50,6 +50,9 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 /// that the connection does not look idle.
 const QUIET_INTERVALS: u32 = 10;
 const COOKIE: &str = "tipiti_session";
+/// The session cookie over TLS. A browser does not let a plain page replace a
+/// `Secure` cookie, so a login over HTTP needs a name of its own.
+const SECURE_COOKIE: &str = "__Host-tipiti_session";
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
 connect-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -82,6 +85,8 @@ pub struct Panel<B> {
 struct Connection {
     client: IpAddr,
     secure: bool,
+    /// The client is on this machine.
+    here: bool,
 }
 
 impl<B: Backend> Panel<B> {
@@ -164,7 +169,7 @@ impl<B> Drop for ClientShare<B> {
 
 /// Serves the panel on one address until the task is aborted.
 pub fn serve<B: Backend>(panel: Arc<Panel<B>>, address: SocketAddr) -> io::Result<JoinHandle<()>> {
-    let listener = tipiti_platform::listen::tcp(address)?;
+    let listener = ReadyListener::open(address)?;
     Ok(tokio::spawn(async move {
         loop {
             let Ok((stream, peer)) = listener.accept().await else {
@@ -193,24 +198,21 @@ async fn serve_connection<B: Backend>(
     stream: TcpStream,
     client: IpAddr,
 ) -> io::Result<()> {
-    let _ = stream.set_nodelay(true);
-    keep_alive(&stream);
-    let from_here =
-        client.is_loopback() || stream.local_addr().is_ok_and(|local| canonical(local.ip()) == client);
+    let here = client.is_loopback() || stream.local_addr().is_ok_and(|local| canonical(local.ip()) == client);
     // One port serves both: a TLS connection always starts with byte 0x16.
     let mut first = [0];
     timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await??;
     if first[0] == 0x16 {
         let Some(acceptor) = access.acceptor.clone() else { return Ok(()) };
         let stream = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await??;
-        return serve_http(panel, stream, Connection { client, secure: true }, false).await;
+        return serve_http(panel, stream, Connection { client, secure: true, here }, false).await;
     }
     let plain = match access.tls {
         TlsMode::Off => true,
-        TlsMode::Auto => from_here,
+        TlsMode::Auto => here,
         TlsMode::Required => false,
     };
-    serve_http(panel, stream, Connection { client, secure: false }, !plain).await
+    serve_http(panel, stream, Connection { client, secure: false, here }, !plain).await
 }
 
 async fn serve_http<B: Backend>(
@@ -222,7 +224,7 @@ async fn serve_http<B: Backend>(
     pace::serve(stream, move |request| {
         let panel = panel.clone();
         async move {
-            if redirect {
+            if redirect && !is_local_command(&panel.auth, connection, request.headers()) {
                 redirect_to_https(&panel.access(), &request)
             } else {
                 handle(&panel, connection, request).await
@@ -261,6 +263,16 @@ fn failure(error: &ApiFailure) -> Response<Body> {
 
 fn text_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    text_header(headers, "authorization")?.strip_prefix("Bearer ")
+}
+
+/// The `tipiti` command does not speak TLS. Its token never leaves this
+/// machine, so it may use plain HTTP where browsers are redirected.
+fn is_local_command(auth: &Auth, connection: Connection, headers: &HeaderMap) -> bool {
+    connection.here && bearer_token(headers).is_some_and(|token| auth.is_local_token(token))
 }
 
 fn redirect_to_https(access: &Access, request: &Request<Incoming>) -> Response<Body> {
@@ -352,19 +364,24 @@ impl Identity {
 }
 
 fn identify(auth: &Auth, headers: &HeaderMap) -> Identity {
-    if let Some(token) = text_header(headers, "authorization").and_then(|v| v.strip_prefix("Bearer ")) {
+    if let Some(token) = bearer_token(headers) {
         return if auth.is_token(token) { Identity::Token(token.into()) } else { Identity::Nobody };
     }
-    let cookies =
-        headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';'));
-    for cookie in cookies {
-        if let Some((COOKIE, value)) = cookie.trim().split_once('=')
-            && let Some(csrf) = auth.session(value)
-        {
+    for value in session_cookies(headers) {
+        if let Some(csrf) = auth.session(value) {
             return Identity::Cookie { value: value.into(), csrf };
         }
     }
     Identity::Nobody
+}
+
+/// The values of the session cookies, those set over TLS first.
+fn session_cookies(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    [SECURE_COOKIE, COOKIE].into_iter().flat_map(move |wanted| {
+        let headers = headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok());
+        let pairs = headers.flat_map(|v| v.split(';')).filter_map(|cookie| cookie.trim().split_once('='));
+        pairs.filter_map(move |(name, value)| (name == wanted).then_some(value))
+    })
 }
 
 /// Whether a browser says that the request comes from another site.
@@ -435,11 +452,16 @@ fn auth_failure(error: AuthError) -> ApiFailure {
     }
 }
 
-fn session_response(session: NewSession, connection: Connection, lifetime: Duration) -> Response<Body> {
-    let mut response = json(StatusCode::OK, &Session { csrf: session.csrf });
-    let secure = if connection.secure { "; Secure" } else { "" };
+fn session_response(
+    session: NewSession,
+    connection: Connection,
+    lifetime: Duration,
+    warning: Option<String>,
+) -> Response<Body> {
+    let mut response = json(StatusCode::OK, &Session { csrf: session.csrf, warning });
+    let (name, secure) = if connection.secure { (SECURE_COOKIE, "; Secure") } else { (COOKIE, "") };
     let cookie = format!(
-        "{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure}",
+        "{name}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure}",
         session.cookie,
         lifetime.as_secs()
     );
@@ -456,15 +478,24 @@ async fn hashing<B: Backend, T: Send + 'static>(
 ) -> ApiResult<T> {
     let permit =
         panel.hashing.clone().acquire_owned().await.map_err(|_| ApiFailure::new(503, "shutting down"))?;
-    let auth = panel.auth.clone();
     // The permit moves along, because the work goes on when the client leaves.
-    let work = move || {
+    off_thread(&panel.auth, move |auth| {
         let _permit = permit;
-        work(&auth)
-    };
-    tokio::task::spawn_blocking(work)
+        work(auth)
+    })
+    .await
+}
+
+/// Runs work on the credentials that hashes or waits for the disk outside the
+/// async threads, which DNS may share.
+async fn off_thread<T: Send + 'static>(
+    auth: &Arc<Auth>,
+    work: impl FnOnce(&Auth) -> Result<T, AuthError> + Send + 'static,
+) -> ApiResult<T> {
+    let auth = auth.clone();
+    tokio::task::spawn_blocking(move || work(&auth))
         .await
-        .map_err(|_| ApiFailure::new(500, "password check failed"))?
+        .map_err(|_| ApiFailure::new(500, "cannot finish the change of credentials"))?
         .map_err(auth_failure)
 }
 
@@ -518,24 +549,29 @@ async fn api<B: Backend>(
             let session =
                 hashing(panel, move |auth| auth.setup(client, &setup.token, &setup.password, lifetime))
                     .await?;
-            if let Some(profile) = setup.profile {
-                backend.apply_profile(profile).await?;
-            }
-            session_response(session, connection, lifetime)
+            // The password is set and the setup token is gone, so a failure
+            // here must not keep the user out.
+            let warning = match setup.profile {
+                Some(profile) => backend.apply_profile(profile).await.err(),
+                None => None,
+            };
+            let warning = warning.map(|e| format!("the memory profile was not saved: {}", e.body.error));
+            session_response(session, connection, lifetime, warning)
         }
         RouteId::Login => {
             let login: LoginRequest = read(request, body).await?;
             let (client, lifetime) = (connection.client, access.session);
             let session = hashing(panel, move |auth| auth.login(client, &login.password, lifetime)).await?;
-            session_response(session, connection, lifetime)
+            session_response(session, connection, lifetime, None)
         }
         RouteId::Session => match identity {
-            Identity::Cookie { csrf, .. } => ok(Session { csrf }),
-            _ => ok(Session { csrf: String::new() }),
+            Identity::Cookie { csrf, .. } => ok(Session { csrf, warning: None }),
+            _ => ok(Session { csrf: String::new(), warning: None }),
         },
         RouteId::Logout => {
-            if let Identity::Cookie { value, .. } = identity {
-                auth.logout(&value);
+            if matches!(identity, Identity::Cookie { .. }) {
+                // Both cookies can be valid, and either would keep the panel open.
+                session_cookies(request.headers()).for_each(|value| auth.logout(value));
             }
             empty()
         }
@@ -543,12 +579,10 @@ async fn api<B: Backend>(
             let change: PasswordRequest = read(request, body).await?;
             let (client, lifetime) = (connection.client, access.session);
             let session = hashing(panel, move |auth| {
-                auth.login(client, &change.current, lifetime)?;
-                auth.set_password(&change.new)?;
-                auth.login(client, &change.new, lifetime)
+                auth.change_password(client, &change.current, &change.new, lifetime)
             })
             .await?;
-            session_response(session, connection, lifetime)
+            session_response(session, connection, lifetime, None)
         }
         RouteId::Status => ok(backend.status()),
         RouteId::Stats => {
@@ -632,11 +666,12 @@ async fn api<B: Backend>(
         RouteId::Tokens => ok(auth.tokens()),
         RouteId::CreateToken => {
             let new: NewToken = read(request, body).await?;
-            let created = auth.create_token(&new.name).map_err(auth_failure)?;
+            let created = off_thread(auth, move |auth| auth.create_token(&new.name)).await?;
             ok(created.ok_or_else(|| ApiFailure::new(409, "too many API tokens; delete one first"))?)
         }
         RouteId::DeleteToken => {
-            if !auth.delete_token(id.unwrap_or_default()).map_err(auth_failure)? {
+            let id = id.unwrap_or_default().to_owned();
+            if !off_thread(auth, move |auth| auth.delete_token(&id)).await? {
                 return Err(ApiFailure::new(404, "no such token"));
             }
             empty()
@@ -677,7 +712,10 @@ fn events<B: Backend>(panel: Arc<Panel<B>>, identity: Identity, wanted: Wanted) 
         send_events(&sender, queries, status, || identity.is_valid(&panel.auth)).await;
     });
     let mut response = Response::new(StreamBody::new(Receiver(receiver)).boxed());
-    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    // A proxy such as nginx would hold the events back to fill its buffer.
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
     response
 }
 
@@ -743,6 +781,259 @@ impl<T> futures_core::Stream for Receiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tipiti_protocol::config::Profile;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// What the daemon would provide. The routes under test use only this.
+    #[derive(Default)]
+    struct FakeBackend {
+        profile_fails: bool,
+    }
+
+    impl Backend for FakeBackend {
+        fn name(&self) -> String {
+            "test".into()
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn apply_profile(&self, _: Profile) -> ApiResult<()> {
+            if self.profile_fails { Err(ApiFailure::new(500, "the disk is full")) } else { Ok(()) }
+        }
+        fn status(&self) -> Status {
+            unimplemented!()
+        }
+        async fn stats(&self, _: u32) -> Stats {
+            unimplemented!()
+        }
+        fn subscribe(&self) -> broadcast::Receiver<Arc<QueryEntry>> {
+            broadcast::channel(1).1
+        }
+        async fn queries(&self, _: QueryFilter) -> QueryPage {
+            unimplemented!()
+        }
+        async fn clear_queries(&self) -> ApiResult<()> {
+            unimplemented!()
+        }
+        fn config(&self) -> ConfigDocument {
+            unimplemented!()
+        }
+        fn raw_config(&self) -> RawConfig {
+            unimplemented!()
+        }
+        async fn put_config(&self, _: ConfigDocument) -> ApiResult<Applied> {
+            unimplemented!()
+        }
+        async fn put_raw_config(&self, _: RawConfig) -> ApiResult<Applied> {
+            unimplemented!()
+        }
+        async fn reload_config(&self) -> ApiResult<Applied> {
+            unimplemented!()
+        }
+        fn upstreams(&self) -> Vec<UpstreamStatus> {
+            unimplemented!()
+        }
+        async fn test_upstream(&self, _: UpstreamTest) -> UpstreamTestResult {
+            unimplemented!()
+        }
+        fn lists(&self) -> Vec<ListStatus> {
+            unimplemented!()
+        }
+        fn update_lists(&self, _: Option<String>) -> ApiResult<()> {
+            unimplemented!()
+        }
+        fn check(&self, _: CheckRequest) -> ApiResult<CheckResult> {
+            unimplemented!()
+        }
+        fn devices(&self) -> Vec<SeenDevice> {
+            unimplemented!()
+        }
+        fn interfaces(&self) -> ApiResult<Vec<Interface>> {
+            unimplemented!()
+        }
+        fn pause(&self, _: u64) {}
+        fn flush_cache(&self) {}
+        async fn proxy(&self) -> ProxyStatus {
+            unimplemented!()
+        }
+        fn proxy_ca(&self) -> ApiResult<String> {
+            unimplemented!()
+        }
+        async fn rotate_ca(&self) -> ApiResult<()> {
+            unimplemented!()
+        }
+        async fn clear_passthrough(&self) -> ApiResult<()> {
+            unimplemented!()
+        }
+    }
+
+    const PASSWORD: &str = "correct horse";
+
+    struct TestPanel {
+        panel: Arc<Panel<FakeBackend>>,
+        path: std::path::PathBuf,
+    }
+
+    impl TestPanel {
+        /// A panel that requires TLS, with credentials of its own.
+        fn new(name: &str, backend: FakeBackend, prepare: impl FnOnce(&mut Auth)) -> Self {
+            let file = format!("tipiti-server-{name}-{}.json", std::process::id());
+            let path = std::env::temp_dir().join(file);
+            let _ = std::fs::remove_file(&path);
+            let mut auth = Auth::open(path.clone()).unwrap();
+            prepare(&mut auth);
+            let access = Access {
+                allow: Vec::new(),
+                on_link: Vec::new(),
+                tls: TlsMode::Required,
+                acceptor: None,
+                hosts: Vec::new(),
+                session: Duration::from_secs(3600),
+            };
+            let panel = Panel::new(Arc::new(backend), Arc::new(auth), Assets::default(), access);
+            Self { panel, path }
+        }
+
+        fn ready(name: &str) -> Self {
+            Self::new(name, FakeBackend::default(), |auth| auth.set_password(PASSWORD).unwrap())
+        }
+
+        /// Sends one request over a connection of its own and returns the
+        /// answer. An event stream is read only up to the end of its head.
+        async fn send(&self, secure: bool, here: bool, head: &str, body: &str) -> String {
+            let (mut client, server) = tokio::io::duplex(1 << 16);
+            let connection = Connection { client: IpAddr::from([127, 0, 0, 1]), secure, here };
+            let serving = tokio::spawn(serve_http(self.panel.clone(), server, connection, !secure));
+            let request = format!(
+                "{head}\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                let read = client.read(&mut chunk).await.unwrap();
+                answer.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&answer);
+                if read == 0 || text.contains("text/event-stream") && text.contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            drop(client);
+            serving.abort();
+            String::from_utf8(answer).unwrap()
+        }
+
+        async fn post(&self, secure: bool, path: &str, headers: &str, body: &str) -> String {
+            self.send(secure, true, &format!("POST {API_PREFIX}{path} HTTP/1.1{headers}"), body).await
+        }
+
+        async fn get(&self, secure: bool, path: &str, headers: &str) -> String {
+            self.send(secure, true, &format!("GET {API_PREFIX}{path} HTTP/1.1{headers}"), "").await
+        }
+
+        /// The `name=value` of the cookie that a login sets.
+        async fn log_in(&self, secure: bool) -> (String, String) {
+            let body = format!("{{\"password\":\"{PASSWORD}\"}}");
+            let answer = self.post(secure, "/login", "", &body).await;
+            let cookie = answer.lines().find_map(|line| line.strip_prefix("set-cookie: "));
+            let cookie = cookie.unwrap_or_else(|| panic!("no cookie: {answer}"));
+            let pair = cookie.split(';').next().unwrap().to_owned();
+            (pair, cookie.to_owned())
+        }
+    }
+
+    impl Drop for TestPanel {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_local_command_may_use_plain_http_where_tls_is_required() {
+        let test = TestPanel::ready("local-command");
+        let local = format!("\r\nauthorization: Bearer {}", test.panel.auth.local_token());
+        let api = test.panel.auth.create_token("script").unwrap().unwrap().token;
+        let path = format!("GET {API_PREFIX}/session HTTP/1.1");
+        for (who, here, headers, status) in [
+            ("the command", true, local.clone(), "200"),
+            ("a browser", true, String::new(), "308"),
+            ("a script with an API token", true, format!("\r\nauthorization: Bearer {api}"), "308"),
+            ("the local token from elsewhere", false, local, "308"),
+        ] {
+            let answer = test.send(false, here, &format!("{path}{headers}"), "").await;
+            assert!(answer.starts_with(&format!("HTTP/1.1 {status}")), "{who}: {answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_scheme_has_its_cookie() {
+        let test = TestPanel::ready("cookies");
+        let (secure, attributes) = test.log_in(true).await;
+        assert!(secure.starts_with("__Host-tipiti_session="), "{secure}");
+        for attribute in ["HttpOnly", "SameSite=Strict", "Path=/", "Secure"] {
+            assert!(attributes.split("; ").any(|a| a == attribute), "{attribute}: {attributes}");
+        }
+        // `tls = "off"` behind a proxy, and this machine, use plain HTTP.
+        let session = NewSession { cookie: "value".into(), csrf: String::new() };
+        let connection = Connection { client: IpAddr::from([127, 0, 0, 1]), secure: false, here: true };
+        let response = session_response(session, connection, Duration::from_secs(60), None);
+        let plain = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert_eq!(plain, "tipiti_session=value; HttpOnly; SameSite=Strict; Path=/; Max-Age=60");
+    }
+
+    #[tokio::test]
+    async fn the_tls_cookie_wins_and_logout_ends_both_sessions() {
+        let test = TestPanel::ready("both-cookies");
+        let (secure, _) = test.log_in(true).await;
+        let lifetime = Duration::from_secs(60);
+        let older = test.panel.auth.login(IpAddr::from([127, 0, 0, 1]), PASSWORD, lifetime).unwrap();
+        // The browser sends the older cookie first.
+        let cookies = format!("\r\ncookie: tipiti_session={}; {secure}", older.cookie);
+        let csrf_of = |answer: &str| answer.split("\"csrf\":\"").nth(1).unwrap()[..32].to_owned();
+        let session = test.get(true, "/session", &cookies).await;
+        assert_ne!(csrf_of(&session), older.csrf, "expected the session of the TLS cookie");
+        let headers = format!("{cookies}\r\nx-tipiti-csrf: {}", csrf_of(&session));
+        assert!(test.post(true, "/logout", &headers, "{}").await.starts_with("HTTP/1.1 200"));
+        assert!(test.get(true, "/session", &cookies).await.starts_with("HTTP/1.1 401"));
+    }
+
+    #[tokio::test]
+    async fn event_streams_ask_proxies_not_to_buffer_them() {
+        let test = TestPanel::ready("events");
+        let (cookie, _) = test.log_in(true).await;
+        let answer = test.get(true, "/events?only=query", &format!("\r\ncookie: {cookie}")).await;
+        assert!(answer.contains("x-accel-buffering: no\r\n"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_cannot_be_saved_does_not_lock_out_the_first_user() {
+        let test = TestPanel::new("setup-profile", FakeBackend { profile_fails: true }, |_| {});
+        let token = test.panel.auth.setup_token().unwrap();
+        let body = format!("{{\"token\":\"{token}\",\"password\":\"{PASSWORD}\",\"profile\":\"full\"}}");
+        let answer = test.post(true, "/setup", "", &body).await;
+        assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("set-cookie: "), "{answer}");
+        assert!(answer.contains("the memory profile was not saved: the disk is full"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn changes_of_tokens_are_written_outside_the_async_thread() {
+        let (written, writers) = std::sync::mpsc::channel();
+        let test = TestPanel::new("token-thread", FakeBackend::default(), |auth| {
+            auth.set_writer(move |_, _| written.send(std::thread::current().id()).map_err(io::Error::other));
+        });
+        let bearer = format!("\r\nauthorization: Bearer {}", test.panel.auth.local_token());
+        let created = test.post(true, "/tokens", &bearer, "{\"name\":\"script\"}").await;
+        assert!(created.starts_with("HTTP/1.1 200"), "{created}");
+        let id = test.panel.auth.tokens()[0].id.clone();
+        let head = format!("DELETE {API_PREFIX}/tokens/{id} HTTP/1.1{bearer}");
+        let deleted = test.send(true, true, &head, "").await;
+        assert!(deleted.starts_with("HTTP/1.1 200"), "{deleted}");
+        let writers: Vec<_> = writers.try_iter().collect();
+        assert_eq!(writers.len(), 2);
+        assert!(!writers.contains(&std::thread::current().id()), "written on the async thread");
+    }
 
     #[test]
     fn only_names_one_kind_of_event() {

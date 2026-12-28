@@ -28,5 +28,5 @@ FROM scratch
 COPY --from=build /image /
 VOLUME ["/etc/tipiti", "/var/lib"]
 EXPOSE 53/udp 53/tcp 8053 8080 8081 8082
-HEALTHCHECK --interval=30s --timeout=5s CMD ["/usr/bin/tipiti", "status"]
+HEALTHCHECK --interval=30s --timeout=5s CMD ["/usr/bin/tipitid", "health"]
 ENTRYPOINT ["/usr/bin/tipitid"]

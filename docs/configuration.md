@@ -349,7 +349,11 @@ entry that came while the clock was ahead counts as new until then, and so do la
 
 `panel.tls` is `auto` (HTTPS, and plain HTTP from this machine only), `required`, or `off` behind a reverse proxy that adds
 HTTPS. `cert` and `key` are PEM files; without them Tipiti creates a certificate. A host name other than the machine's own
-addresses has to be in `panel.hosts`.
+addresses has to be in `panel.hosts`. With every setting, the `tipiti` command reaches the daemon over plain HTTP from the
+same machine; it needs the panel to be enabled.
+
+`tipitid health` exits successfully if the running daemon answers DNS, with or without the panel. The container uses it as
+its health check.
 
 A forgotten password: `echo 'new password' | sudo tipitid set-password`, then restart.
 

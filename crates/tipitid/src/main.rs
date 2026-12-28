@@ -18,7 +18,13 @@ mod supervisor;
 
 use app::{App, Paths, default_paths};
 use proxy::Launcher;
-use std::{path::Path, process::ExitCode, sync::Arc};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    path::Path,
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
 use tipiti_protocol::{Config, config::Profile};
 
 const USAGE: &str = "\
@@ -29,6 +35,7 @@ Usage: tipitid [options] [command]
 Commands:
   run             Run the daemon (default)
   check           Validate the configuration file and exit
+  health          Exit successfully if the running daemon answers DNS
   set-password    Read a new panel password from standard input
   export-ca-key   Print the private key of the root certificate, to keep it offline
   remove-ca-key   Delete that key here; replacing the intermediate then needs it back
@@ -114,6 +121,7 @@ fn main() -> ExitCode {
         Ok(Some(arguments)) => match arguments.command.as_str() {
             "" | "run" => run(arguments),
             "check" => check(&arguments.paths.config),
+            "health" => health(&arguments.paths.config),
             "set-password" => set_password(&arguments.paths.data),
             #[cfg(feature = "proxy")]
             "proxy" => proxy::run_process(),
@@ -145,10 +153,60 @@ fn main() -> ExitCode {
 }
 
 fn check(path: &Path) -> Result<(), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    config_file::parse(&text).map_err(|e| format!("{}:\n{e}", path.display()))?;
+    load(path)?;
     println!("{} is valid", path.display());
     Ok(())
+}
+
+fn load(path: &Path) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    config_file::parse(&text).map_err(|e| format!("{}:\n{e}", path.display()))
+}
+
+/// For the health check of a container. The panel may be off and the image has
+/// no shell, so this asks the DNS port.
+fn health(config: &Path) -> Result<(), String> {
+    let dns = load(config)?.dns;
+    let addresses = tipiti_platform::interfaces::addresses()
+        .map_err(|e| format!("cannot list network interfaces: {e}"))?;
+    let server = local_target(&services::resolve(&dns.bind, dns.port, &addresses))
+        .ok_or_else(|| format!("invalid dns.bind: {:?} | expected: an address of this machine", dns.bind))?;
+    ask_dns(server, Duration::from_secs(3))
+}
+
+/// Where to reach a listener from this machine: loopback where it listens there.
+fn local_target(listening: &[SocketAddr]) -> Option<SocketAddr> {
+    let address =
+        *listening.iter().min_by_key(|a| (!a.ip().is_loopback(), !a.ip().is_unspecified(), a.is_ipv6()))?;
+    Some(match address {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => (Ipv4Addr::LOCALHOST, v4.port()).into(),
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => (Ipv6Addr::LOCALHOST, v6.port()).into(),
+        other => other,
+    })
+}
+
+/// Asks in a class other than the Internet. The daemon refuses that before it
+/// logs or counts anything, so that a check every half minute does not show up
+/// as a client. A refusal is as good a sign of life as an answer.
+fn ask_dns(server: SocketAddr, patience: Duration) -> Result<(), String> {
+    use tipiti_dns::wire::{Query, qtype};
+    let failed = |e: std::io::Error| format!("no DNS answer from {server}: {e}");
+    let local: SocketAddr =
+        if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    let socket = UdpSocket::bind(local).map_err(failed)?;
+    socket.connect(server).map_err(failed)?;
+    socket.set_read_timeout(Some(patience)).map_err(failed)?;
+    let id = std::process::id() as u16;
+    let name = "localhost".parse().map_err(|e| format!("invalid name: {e:?}"))?;
+    let chaos = Query { qclass: 3, ..Query::new(name, qtype::A) };
+    socket.send(&chaos.encode(id, false)).map_err(failed)?;
+    let mut answer = [0; 512];
+    let length = socket.recv(&mut answer).map_err(failed)?;
+    let answer = &answer[..length];
+    if answer.starts_with(&id.to_be_bytes()) && answer.get(2).is_some_and(|flags| flags & 0x80 != 0) {
+        return Ok(());
+    }
+    Err(format!("invalid answer from {server}: {answer:02x?} | expected: a reply to query {id:#06x}"))
 }
 
 /// Continues as user `tipiti` when started as root and the user exists, so
@@ -329,6 +387,52 @@ mod tests {
 
     fn parse(arguments: &[&str]) -> Result<Option<Arguments>, String> {
         parse_arguments(arguments.iter().map(ToString::to_string))
+    }
+
+    /// A server on this machine that answers one datagram with what it got,
+    /// marked as a reply or not.
+    struct FakeDnsServer {
+        address: SocketAddr,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl FakeDnsServer {
+        fn start(marks_reply: bool) -> Self {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let address = socket.local_addr().unwrap();
+            let thread = std::thread::spawn(move || {
+                let mut message = [0; 512];
+                let (length, client) = socket.recv_from(&mut message).unwrap();
+                message[2] |= u8::from(marks_reply) << 7;
+                socket.send_to(&message[..length], client).unwrap();
+            });
+            Self { address, thread }
+        }
+    }
+
+    #[test]
+    fn health_needs_a_reply_to_its_question() {
+        for (marks_reply, is_healthy) in [(true, true), (false, false)] {
+            let server = FakeDnsServer::start(marks_reply);
+            let result = ask_dns(server.address, Duration::from_secs(10));
+            assert_eq!(result.is_ok(), is_healthy, "{result:?}");
+            server.thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn health_asks_an_address_that_this_machine_reaches() {
+        for (listening, expected) in [
+            (&["0.0.0.0:53", "[::]:53"][..], Some("127.0.0.1:53")),
+            (&["[::]:5353"], Some("[::1]:5353")),
+            (&["192.168.1.2:53", "127.0.0.1:53"], Some("127.0.0.1:53")),
+            (&["192.168.1.2:53"], Some("192.168.1.2:53")),
+            (&[], None),
+        ] {
+            let listening: Vec<SocketAddr> = listening.iter().map(|a| a.parse().unwrap()).collect();
+            let expected = expected.map(|a| a.parse().unwrap());
+            assert_eq!(local_target(&listening), expected, "{listening:?}");
+        }
     }
 
     #[test]
