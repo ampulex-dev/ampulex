@@ -19,6 +19,7 @@ bind = ["loopback", "lan"]
 port = 53
 allow = ["private"]
 rate_limit = 200
+rate_limit_exempt = []
 bootstrap = ["9.9.9.9", "1.1.1.1", "2620:fe::fe"]
 timeout_ms = 5000
 local_names = ["lan", "local", "internal", "home.arpa", "localhost", "onion", "invalid", "test"]
@@ -129,6 +130,10 @@ port = 8443
 
 `dns.allow` and `panel.allow` say which clients get an answer: `private`, `onlink` (networks attached to this machine),
 `any`, or a network such as `203.0.113.0/24`. The proxy follows `dns.allow`.
+
+`dns.rate_limit` is the number of queries per second for each client; an IPv6 network of the size `/64` counts as one. A
+router or server that forwards for many devices is a single client to Tipiti. `dns.rate_limit_exempt` takes its address or
+network, such as `["192.168.1.2", "fd00:1::/64"]`. This machine itself never has a limit.
 
 ## DNS
 

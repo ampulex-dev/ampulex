@@ -76,6 +76,9 @@ config_types! {
         pub allow: Vec<String>,
         /// Queries per second for each client; 0 disables the limit.
         pub rate_limit: u32,
+        /// Addresses or networks without this limit, such as a server that
+        /// forwards the queries of many devices.
+        pub rate_limit_exempt: Vec<String>,
         /// Plain DNS servers used only to find encrypted upstreams by name.
         pub bootstrap: Vec<String>,
         /// How long a query may wait for all upstreams together.
@@ -389,6 +392,7 @@ impl Default for DnsConfig {
             port: 53,
             allow: strings(["private"]),
             rate_limit: 200,
+            rate_limit_exempt: Vec::new(),
             bootstrap: strings(["9.9.9.9", "1.1.1.1", "2620:fe::fe"]),
             timeout_ms: 5000,
             local_names: strings([
@@ -793,6 +797,9 @@ impl Config {
 
     fn validate_dns(&self, i: &mut Issues) {
         let dns = &self.dns;
+        for (n, network) in dns.rate_limit_exempt.iter().enumerate() {
+            i.check(format!("dns.rate_limit_exempt[{n}]"), network.parse::<Cidr>());
+        }
         for (n, address) in dns.bootstrap.iter().enumerate() {
             i.check(format!("dns.bootstrap[{n}]"), ip(address));
         }
@@ -1139,6 +1146,14 @@ mod tests {
         assert!(!config.dns.rebind_protection);
         config.dns.rebind_exceptions = vec!["plex.direct".into(), "192.168.1.0/24".into()];
         assert_eq!(issue_paths(&config), ["dns.rebind_exceptions[1]"]);
+    }
+
+    #[test]
+    fn only_addresses_and_networks_are_exempt_from_the_rate_limit() {
+        let mut config = Config::default();
+        config.dns.rate_limit_exempt =
+            ["10.0.0.2", "fd00::/64", "any", "router.lan"].map(String::from).into();
+        assert_eq!(issue_paths(&config), ["dns.rate_limit_exempt[2]", "dns.rate_limit_exempt[3]"]);
     }
 
     #[test]

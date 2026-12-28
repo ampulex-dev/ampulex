@@ -86,6 +86,7 @@ struct LocalRecord {
 struct Settings {
     allow: Vec<Network>,
     rate_limit: u32,
+    rate_limit_exempt: Vec<Cidr>,
     inflight_limit: u32,
     limits: TtlLimits,
     stale: u32,
@@ -120,6 +121,7 @@ impl Settings {
         let mut settings = Self {
             allow: dns.allow.iter().filter_map(|n| n.parse().ok()).collect(),
             rate_limit: dns.rate_limit,
+            rate_limit_exempt: dns.rate_limit_exempt.iter().filter_map(|n| n.parse().ok()).collect(),
             inflight_limit: config.limits.inflight,
             limits: TtlLimits {
                 min: dns.cache.min_ttl,
@@ -535,7 +537,9 @@ impl Resolver {
         let settings = self.settings.load();
         let allowed = settings.allows(client, &self.on_link.load());
         let now_ms = started.saturating_duration_since(self.started).as_millis() as u64;
-        if allowed && !self.limiter.allow(client, settings.rate_limit, now_ms) {
+        let is_limited =
+            allowed && !settings.rate_limit_exempt.iter().any(|network| network.contains(client));
+        if is_limited && !self.limiter.allow(client, settings.rate_limit, now_ms) {
             self.observer.refused();
             return Step::Silent;
         }
@@ -1169,6 +1173,28 @@ mod tests {
         bench.resolver.set_on_link(vec!["2001:db8::/64".parse().unwrap()]);
         assert_eq!(code("2001:db8::5").await, rcode::NOERROR);
         assert_eq!(code("192.168.1.5").await, rcode::REFUSED);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exempt_clients_have_no_rate_limit() {
+        let bench = bench(|c| {
+            c.dns.rate_limit = 1;
+            c.dns.rate_limit_exempt = vec!["10.0.0.0/24".into(), "fd00::2".into()];
+        });
+        for (client, expected) in [
+            ("10.0.0.9", 10),
+            ("::ffff:10.0.0.9", 10),
+            ("fd00::2", 10),
+            // A burst is twice the rate.
+            ("10.0.1.9", 2),
+            ("fd00::3", 2),
+        ] {
+            let mut answers = 0;
+            for _ in 0..10 {
+                answers += usize::from(bench.ask_from(client, "example.com", qtype::A).await.is_some());
+            }
+            assert_eq!(answers, expected, "answers for {client}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

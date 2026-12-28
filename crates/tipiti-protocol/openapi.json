@@ -343,6 +343,7 @@
               ],
               "port": 53,
               "rate_limit": 200,
+              "rate_limit_exempt": [],
               "rebind_exceptions": [],
               "rebind_protection": false,
               "record": [],
@@ -745,6 +746,14 @@
             "format": "int32",
             "minimum": 0,
             "type": "integer"
+          },
+          "rate_limit_exempt": {
+            "default": [],
+            "description": "Addresses or networks without this limit, such as a server that\nforwards the queries of many devices.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "rebind_exceptions": {
             "default": [],

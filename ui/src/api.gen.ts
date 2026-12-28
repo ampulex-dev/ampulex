@@ -162,6 +162,8 @@ export interface DnsConfig {
   port: number;
   /** Queries per second for each client; 0 disables the limit. */
   rate_limit: number;
+  /** Addresses or networks without this limit, such as a server that forwards the queries of many devices. */
+  rate_limit_exempt: string[];
   /** Domains, with their subdomains, that `rebind_protection` leaves alone. Names with a route or record need no entry. */
   rebind_exceptions: string[];
   /** Refuse public names that lead to addresses of the local network. */
