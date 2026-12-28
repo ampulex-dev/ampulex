@@ -533,6 +533,30 @@ pub fn addresses(message: &[u8]) -> Vec<IpAddr> {
         .collect()
 }
 
+/// The addresses that HTTPS and SVCB records suggest, with which a browser can
+/// do without A and AAAA records. Damaged records have none.
+pub fn address_hints(message: &[u8]) -> Vec<IpAddr> {
+    const HINTS: [(u16, usize); 2] = [(4, 4), (6, 16)];
+    let mut hints = Vec::new();
+    for record in Records::new(message).into_iter().flatten().flatten() {
+        if record.section != Section::Answer || !matches!(record.rtype, qtype::HTTPS | qtype::SVCB) {
+            continue;
+        }
+        let Ok(mut at) = skip_name(message, record.data + 2) else { continue };
+        while let (Ok(key), Ok(length)) = (u16_at(message, at), u16_at(message, at + 2)) {
+            let end = at + 4 + usize::from(length);
+            let Some(value) = message.get(at + 4..end).filter(|_| end <= record.end) else { break };
+            let size = HINTS.iter().find(|(hint, _)| *hint == key).map(|(_, size)| *size);
+            hints.extend(value.chunks_exact(size.unwrap_or(usize::MAX)).filter_map(|bytes| {
+                let v4 = <[u8; 4]>::try_from(bytes).map(IpAddr::from).ok();
+                v4.or_else(|| <[u8; 16]>::try_from(bytes).map(IpAddr::from).ok())
+            }));
+            at = end;
+        }
+    }
+    hints
+}
+
 /// Extended DNS Errors (RFC 8914) that mean validation failed.
 fn has_bogus_error(mut options: &[u8]) -> bool {
     while let [c0, c1, l0, l1, rest @ ..] = options {
@@ -1064,7 +1088,25 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(&stripped[records[1].data..records[1].end], expected);
         assert_eq!(cname_targets(&stripped).next().unwrap().as_str(), "cdn.example.net");
+        assert_eq!(address_hints(&stripped), ["1.2.3.4".parse::<IpAddr>().unwrap()]);
         assert_eq!(strip_ech(&stripped), None);
+    }
+
+    #[test]
+    fn address_hints_of_both_families_are_found() {
+        let query = query("www.example.com", qtype::HTTPS);
+        let v6: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let hints = [&[0, 1, 0, 0, 4, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 6, 0, 16][..], &v6.octets()].concat();
+        let expected: Vec<IpAddr> = vec!["1.2.3.4".parse().unwrap(), "5.6.7.8".parse().unwrap(), v6.into()];
+        for (data, expected) in [
+            (hints.clone(), &expected[..]),
+            (hints[..hints.len() - 1].to_vec(), &expected[..2]),
+            (vec![0, 1, 0, 0, 4, 0, 3, 1, 2, 3], &[]),
+            (vec![0], &[]),
+        ] {
+            let message = response(&query, 0, &[(qtype::HTTPS, 60, data.clone())], &[]);
+            assert_eq!(address_hints(&message), expected, "hints of {data:?}");
+        }
     }
 
     #[test]
@@ -1110,6 +1152,7 @@ mod tests {
             if let Ok(answer) = Answer::parse(&message, &query, LIMITS) {
                 write_reply(&mut out, &answer.message, &seed, &query, Age::Fresh(1), 1232);
                 let _ = strip_ech(&answer.message);
+                let _ = address_hints(&answer.message);
                 let _ = cname_targets(&answer.message).count();
             }
         }

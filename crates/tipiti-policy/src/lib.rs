@@ -70,6 +70,15 @@ impl DomainRules {
     pub fn compiled(&self) -> &Arc<DomainSet> {
         &self.compiled
     }
+
+    /// Whether any rule is for the addresses of servers.
+    pub fn has_address_rules(&self) -> bool {
+        self.compiled.has_address_rules() || self.custom.has_address_rules()
+    }
+
+    fn mask(&self, client: Client) -> u64 {
+        self.masks.get(client.policy).copied().unwrap_or(u64::MAX)
+    }
 }
 
 /// Outcome for one domain. Copyable so the hot path never allocates; turn it
@@ -297,8 +306,22 @@ impl PolicyEngine {
         if let Some(hit) = rules.custom.lookup(name, 1) {
             return Verdict::from_hit(Source::Custom, hit);
         }
-        let mask = rules.masks.get(client.policy).copied().unwrap_or(u64::MAX);
-        match rules.compiled.lookup(name, mask) {
+        match rules.compiled.lookup(name, rules.mask(client)) {
+            Some(hit) => Verdict::from_hit(Source::Lists, hit),
+            None => Verdict::Default,
+        }
+    }
+
+    /// The same for the address of a server, which only custom rules and lists
+    /// can have.
+    pub fn decide_address(&self, rules: &DomainRules, client: Client, address: IpAddr) -> Verdict {
+        if !self.policies[client.policy].blocking {
+            return Verdict::Default;
+        }
+        if let Some(hit) = rules.custom.lookup_address(address, 1) {
+            return Verdict::from_hit(Source::Custom, hit);
+        }
+        match rules.compiled.lookup_address(address, rules.mask(client)) {
             Some(hit) => Verdict::from_hit(Source::Lists, hit),
             None => Verdict::Default,
         }

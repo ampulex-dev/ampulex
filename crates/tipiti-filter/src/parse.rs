@@ -74,7 +74,7 @@ pub(crate) fn is_domain(text: &str) -> bool {
 
 /// Has to grow when [`parse_line`] reads any line in another way, because sets
 /// compiled earlier then no longer have the rules of their lists.
-pub const PARSER_REVISION: u32 = 7;
+pub const PARSER_REVISION: u32 = 8;
 
 /// Whether a line has no rule, or only rules that apply to names.
 pub fn is_applicable(line: &str) -> bool {
@@ -337,6 +337,8 @@ mod tests {
             (".a.com^", vec![".a.com^"]),
             ("://mine.a.com^", vec!["://mine.a.com^"]),
             ("@@-ads.a.com^|", vec!["@@-ads.a.com^|"]),
+            ("||1.2.3.4^", vec!["||1.2.3.4^"]),
+            ("||2001:db8::1^", vec!["||2001:db8::1^"]),
             ("/^Ads?[0-9]+[.]/", vec!["/^Ads?[0-9]+[.]/"]),
             ("@@/ads$/$important", vec!["@@/ads$/$important"]),
             ("0.0.0.0 a.com b.com # note", vec!["|a.com^", "|b.com^"]),
@@ -415,7 +417,7 @@ mod tests {
             "-ad-banner. 2",
             "||exämple.com^",
             "server=/lan/192.168.1.1",
-            "||1.2.3.4^",
+            "1.2.3.4^",
             "nodot",
             "||^",
             "@@",

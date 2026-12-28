@@ -46,8 +46,23 @@ const KEY_LEN: usize = 4;
 /// What most names have. Keys without these are in fewer names.
 const COMMON: &[u8] = b"|.^comnetwaris";
 
-/// How a set keeps a pattern, or `None` if it is none: URLs, addresses, and
-/// texts so short that they would concern nearly every name. Whether a regular
+/// Whether a pattern is for the addresses in answers. `/^ad[0-9]+/` is not, and
+/// `/^[0-9]/` neither, or a rule for some names would concern every server.
+fn is_for_addresses(text: &str) -> bool {
+    if let Some(expression) = text.strip_prefix('/') {
+        // `/^1\.2\.3\.[4-7]$/` has a whole number between two dots.
+        let expression = expression.replace('\\', "");
+        let mut parts = expression.split('.').skip(1).peekable();
+        return std::iter::from_fn(|| parts.next().filter(|_| parts.peek().is_some()))
+            .any(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let Some(body) = text.strip_prefix("|.").or_else(|| text.strip_prefix('.')) else { return false };
+    body.contains(':')
+        || body.contains('.') && body.bytes().all(|b| matches!(b, b'0'..=b'9' | b'.' | b'*' | b'^'))
+}
+
+/// How a set keeps a pattern, or `None` if it is none, such as a URL or a text
+/// so short that it would concern nearly every name. Whether a regular
 /// expression is valid is up to `regex::size`, which takes longer.
 pub(crate) fn canonical(written: &str) -> Option<String> {
     if written.starts_with('/') {
@@ -64,17 +79,24 @@ pub(crate) fn canonical(written: &str) -> Option<String> {
     let open = open.strip_suffix('^').unwrap_or(open);
     let has_end = open.len() < body.len() && !open.ends_with('*');
     let body = open.trim_end_matches('*');
+    if let Ok(address) = body.parse::<IpAddr>() {
+        return (start != "*").then(|| format!("|.{}^", address.to_canonical()));
+    }
     let text = format!("{start}{body}{}", if has_end { "^" } else { "" }).to_ascii_lowercase();
     let is_valid = body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'*'))
         && body.bytes().any(|b| b.is_ascii_alphanumeric())
-        && body.parse::<IpAddr>().is_err()
         && text.len() <= MAX_TEXT;
+    // No label of an address is another address: `||2.3.4.` is not for 1.2.3.4.
+    let text = if start == "." && is_for_addresses(&text) { format!("|{text}") } else { text };
     (is_valid && key(text.as_bytes()).is_some()).then_some(text)
 }
 
 /// The rule as lists write it.
 pub(crate) fn written(text: &str) -> String {
     if let Some(rest) = text.strip_prefix("|.") {
+        if is_for_addresses(text) {
+            return format!("||{rest}");
+        }
         format!("|{rest}")
     } else if let Some(rest) = text.strip_prefix('.') {
         format!("||{rest}")
@@ -169,6 +191,22 @@ pub(crate) struct Table {
     filter: Option<Box<[u64; 256]>>,
     /// The first records of the table, if they are regular expressions.
     regexes: Option<Box<Regexes>>,
+    has_addresses: bool,
+}
+
+/// What a lookup is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Subject {
+    Name,
+    Address,
+}
+
+impl Subject {
+    fn has(self, text: &[u8]) -> bool {
+        let is_for_addresses = std::str::from_utf8(text).is_ok_and(is_for_addresses);
+        // The numbers of a regular expression may be in a name, too.
+        is_for_addresses == (self == Self::Address) || self == Self::Name && text.starts_with(b"/")
+    }
 }
 
 impl Table {
@@ -193,6 +231,7 @@ impl Table {
                 return None;
             }
             last = record.key;
+            table.has_addresses |= is_for_addresses(text);
             if record.key == 0 {
                 regexes.push(text);
                 continue;
@@ -218,6 +257,11 @@ impl Table {
         self.count
     }
 
+    /// Whether any pattern is for addresses.
+    pub fn has_addresses(&self) -> bool {
+        self.has_addresses
+    }
+
     pub fn get<'a>(&self, bytes: &'a [u8], index: usize) -> Option<Record<'a>> {
         if index >= self.count {
             return None;
@@ -231,13 +275,13 @@ impl Table {
     }
 
     /// The matching pattern that takes precedence, and its index.
-    pub fn lookup<'a>(&self, bytes: &'a [u8], name: &[u8], enabled: u64) -> Best<'a> {
+    pub fn lookup<'a>(&self, bytes: &'a [u8], name: &[u8], enabled: u64, subject: Subject) -> Best<'a> {
         let mut best = None;
-        self.find_texts(bytes, name, enabled, &mut best);
+        self.find_texts(bytes, name, enabled, subject, &mut best);
         let found = self.regexes.as_ref().and_then(|regexes| regexes.matches(name));
         for index in found.iter().flat_map(|found| found.iter()) {
             if let Some(record) = self.get(bytes, index.as_usize()) {
-                Self::improve(&mut best, index.as_usize(), record, enabled, || true);
+                Self::improve(&mut best, index.as_usize(), record, enabled, || subject.has(record.text));
             }
         }
         best
@@ -269,7 +313,14 @@ impl Table {
     }
 
     /// Finds all patterns but the regular expressions.
-    fn find_texts<'a>(&self, bytes: &'a [u8], name: &[u8], enabled: u64, best: &mut Best<'a>) -> Option<()> {
+    fn find_texts<'a>(
+        &self,
+        bytes: &'a [u8],
+        name: &[u8],
+        enabled: u64,
+        subject: Subject,
+        best: &mut Best<'a>,
+    ) -> Option<()> {
         let filter = self.filter.as_ref()?;
         let name = Name::new(name)?;
         for (at, window) in name.text().array_windows::<KEY_LEN>().enumerate() {
@@ -292,7 +343,8 @@ impl Table {
                 continue;
             }
             for (index, record) in same_key {
-                Self::improve(best, index, record, enabled, || name.has(record.text));
+                let matches = || name.has(record.text) && subject.has(record.text);
+                Self::improve(best, index, record, enabled, matches);
             }
         }
         Some(())
@@ -371,12 +423,35 @@ mod tests {
             "-----",
             "||a.com/ads",
             "https://a.com",
-            "||1.2.3.4^",
+            "1.2.3.4^",
             "||\u{e4}bc*.com^",
             "||a.com^b.com^",
             &long,
         ] {
             assert_eq!(canonical(text), None, "{text:?} | expected: no pattern");
+        }
+    }
+
+    #[test]
+    fn rules_for_addresses_are_told_from_those_for_names() {
+        for (pattern, expected) in [
+            ("||1.2.3.4^", "||1.2.3.4^"),
+            ("||1.2.3.4", "||1.2.3.4^"),
+            ("|1.2.3.", "||1.2.3."),
+            ("||2001:DB8:0::1^", "||2001:db8::1^"),
+            ("||::ffff:1.2.3.4^", "||1.2.3.4^"),
+            (r"/^1\.2\.3\.[4-7]$/", r"/^1\.2\.3\.[4-7]$/"),
+            ("/62.76.25.2(7|8)/", "/62.76.25.2(7|8)/"),
+        ] {
+            let text = canonical(pattern).unwrap_or_else(|| panic!("{pattern:?} is no pattern"));
+            assert!(is_for_addresses(&text), "{pattern:?} is for names | expected: for addresses");
+            assert_eq!(written(&text), expected, "{pattern:?}");
+        }
+        for pattern in
+            ["||a1.2.3.4^", "||1.2.3.4.a.com^", ".1.2.", "/^[0-9]/", r"/[0-9]+\.[0-9]+\./", "/^ad1[.]/"]
+        {
+            let text = canonical(pattern).unwrap_or_else(|| panic!("{pattern:?} is no pattern"));
+            assert!(!is_for_addresses(&text), "{pattern:?} is for addresses | expected: for names");
         }
     }
 

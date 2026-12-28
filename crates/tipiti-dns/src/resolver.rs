@@ -63,7 +63,8 @@ pub struct Event<'a> {
     pub duration: Duration,
     pub upstream: Option<&'a str>,
     pub verdict: Verdict,
-    /// The name the verdict is about: the query, or an alias in its answer.
+    /// What the verdict is about: the query, or an alias or address in its
+    /// answer.
     pub matched: &'a Name,
     pub filter: &'a Filter,
 }
@@ -494,6 +495,14 @@ impl Resolver {
         filter.policy.identify(client, mac)
     }
 
+    /// Policy for the address of a server, honouring a pause.
+    fn decide_address(&self, filter: &Filter, who: Client, address: IpAddr) -> Verdict {
+        if !filter.enabled || self.paused_seconds() > 0 {
+            return Verdict::Default;
+        }
+        filter.policy.decide_address(&filter.rules, who, address)
+    }
+
     /// Policy for one name, honouring a pause.
     pub fn decide(&self, filter: &Filter, who: Client, name: &[u8]) -> Verdict {
         if self.paused_seconds() > 0 { Verdict::Default } else { filter.decide(who, name) }
@@ -824,6 +833,16 @@ impl Resolver {
             if let Some((target, verdict)) = blocked {
                 let code = write_blocked(settings, out, request, query, *limit);
                 return self.report(filter, asked, Outcome::Blocked, code, None, verdict, &target);
+            }
+        }
+        // Many names of one operation can share a server.
+        if verdict == Verdict::Default && code == rcode::NOERROR && filter.rules.has_address_rules() {
+            let servers = wire::addresses(out).into_iter().chain(wire::address_hints(out));
+            let blocked = servers.map(|server| (server, self.decide_address(filter, asked.who, server)));
+            if let Some((server, verdict)) = blocked.into_iter().find(|(_, verdict)| verdict.is_blocked()) {
+                let code = write_blocked(settings, out, request, query, *limit);
+                let matched = server.to_canonical().to_string().parse().unwrap_or(query.name);
+                return self.report(filter, asked, Outcome::Blocked, code, None, verdict, &matched);
             }
         }
         if alias {
@@ -1412,6 +1431,17 @@ mod tests {
         let answer = bench.ask_from("10.0.0.9", "metrics.shop.com", qtype::A).await.unwrap();
         assert_eq!(answer.addresses(), ["10.0.0.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(bench.main.received(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn servers_with_a_blocked_address_are_blocked() {
+        let bench = bench(|c| c.filter.rules = vec!["||10.0.0.1^".into(), "@@||good.example^".into()]);
+        for attempt in ["from the upstream", "from the cache"] {
+            assert_eq!(bench.address("shop.example").await, "0.0.0.0", "{attempt}");
+            assert_eq!(bench.last_outcome(), Outcome::Blocked, "{attempt}");
+        }
+        assert_eq!(bench.address("www.good.example").await, "10.0.0.1", "an exception for the name");
+        assert_eq!(bench.main.received(), 2);
     }
 
     #[tokio::test(start_paused = true)]
