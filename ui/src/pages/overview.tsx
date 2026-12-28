@@ -15,9 +15,23 @@ const RANGES: [minutes: number, label: string][] = [
 export function useStatus() {
   const [status, setStatus] = useState<Status | null>(null);
   const reload = () => get<Status>('/status').then(setStatus);
+  // The stream sends a status as soon as it opens. A proxy that holds streams
+  // back would leave the page blank, so then it is asked for once.
   useEffect(() => {
-    reload().catch(() => {});
-    return whileVisible(() => listen('status', setStatus));
+    let isHeard = false;
+    const end = whileVisible(() =>
+      listen('status', (next) => {
+        isHeard = true;
+        setStatus(next);
+      }),
+    );
+    const timer = setTimeout(() => {
+      if (!isHeard) reload().catch(() => {});
+    }, 1000);
+    return () => {
+      clearTimeout(timer);
+      end();
+    };
   }, []);
   return { status, reload };
 }

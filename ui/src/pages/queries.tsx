@@ -1,3 +1,4 @@
+import { Component } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CheckResult, Outcome, QueryEntry, QueryPage } from '../api.gen.ts';
 import { call, get, listen, post, whileVisible } from '../api.ts';
@@ -84,27 +85,48 @@ export function Queries() {
   // Counts the connections of the live stream. Each may follow a gap.
   const [connections, setConnections] = useState(0);
 
-  const query = (before?: number | null) => {
+  const query = (signal?: AbortSignal, before?: number | null) => {
     const parameters = new URLSearchParams({ limit: '100', search, client, outcome });
     if (before) parameters.set('before', String(before));
-    return get<QueryPage>(`/queries?${parameters}`);
+    return get<QueryPage>(`/queries?${parameters}`, signal);
   };
   const newest = useRef(0);
   newest.current = entries[0]?.id ?? 0;
+  // The live stream reads these, so typing does not open a new one.
+  const filters = useRef({ search, client, outcome });
+  filters.current = { search, client, outcome };
+  const matches = (entry: QueryEntry) => {
+    const { search, client, outcome } = filters.current;
+    return passes(entry, search, client, outcome);
+  };
   const reloads = useRef(0);
+  const searching = useRef<AbortController>(undefined);
   const reload = async () => {
     const [turn, newestBefore] = [++reloads.current, newest.current];
-    const page = await query();
+    // The daemon need not finish a search that nobody waits for.
+    searching.current?.abort();
+    const controller = new AbortController();
+    searching.current = controller;
+    let page: QueryPage;
+    try {
+      page = await query(controller.signal);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      throw error;
+    }
     // A slow answer for earlier filters must not replace a later one.
     if (turn !== reloads.current) return;
-    setEntries((shown) => withArrivals(page.entries, shown, newestBefore));
+    setEntries((shown) => withArrivals(page.entries, shown.filter(matches), newestBefore));
     setNext(page.next ?? null);
   };
 
   useEffect(() => {
     const navigate = () => location.hash.startsWith('#queries') && setText(fromHash());
     addEventListener('hashchange', navigate);
-    return () => removeEventListener('hashchange', navigate);
+    return () => {
+      removeEventListener('hashchange', navigate);
+      searching.current?.abort();
+    };
   }, []);
   useEffect(() => {
     // Waits for a pause in typing.
@@ -118,8 +140,10 @@ export function Queries() {
       let waiting: QueryEntry[] = [];
       let timer: ReturnType<typeof setTimeout> | undefined;
       const show = () => {
-        const fresh = waiting.reverse();
+        // The filters may have changed while they waited.
+        const fresh = waiting.filter(matches).reverse();
         waiting = [];
+        if (fresh.length === 0) return;
         setEntries((old) => {
           const newest = old[0]?.id ?? 0;
           const all = [...fresh.filter((e) => e.id > newest), ...old];
@@ -131,8 +155,7 @@ export function Queries() {
       const stop = listen(
         'query',
         (entry) => {
-          if (passes(entry, search, client, outcome) && waiting.push(entry) === 1)
-            timer = setTimeout(show, 500);
+          if (matches(entry) && waiting.push(entry) === 1) timer = setTimeout(show, 500);
         },
         // Queries from before, or from while there was no connection, are only in the log.
         () => setConnections((n) => n + 1),
@@ -142,7 +165,10 @@ export function Queries() {
         clearTimeout(timer);
       };
     });
-  }, [live, search, client, outcome]);
+  }, [live]);
+
+  const today = new Date().toDateString();
+  const toggle = (id: number) => setOpen((current) => (current === id ? null : id));
 
   return (
     <>
@@ -208,11 +234,12 @@ export function Queries() {
               </thead>
               <tbody>
                 {entries.map((entry) => (
-                  <Row
+                  <UnchangedRow
                     key={entry.id}
                     entry={entry}
                     open={open === entry.id}
-                    toggle={() => setOpen(open === entry.id ? null : entry.id)}
+                    day={today}
+                    toggle={toggle}
                   />
                 ))}
               </tbody>
@@ -225,7 +252,7 @@ export function Queries() {
               const [turn, last] = [reloads.current, entries.at(-1)?.id];
               // Live entries would push rows out of the end while the page loads.
               setLive(false);
-              const page = await query(last);
+              const page = await query(undefined, last);
               setEntries((old) => {
                 // Loaded again, or cut meanwhile: the page would not follow on.
                 if (turn !== reloads.current || old.at(-1)?.id !== last) return old;
@@ -242,7 +269,27 @@ export function Queries() {
   );
 }
 
-function Row({ entry, open, toggle }: { entry: QueryEntry; open: boolean; toggle: () => void }) {
+interface RowProps {
+  entry: QueryEntry;
+  open: boolean;
+  /** Today, which decides whether a time is shown with its date. */
+  day: string;
+  toggle: (id: number) => void;
+}
+
+/** Renders a row again only when it looks different. */
+class UnchangedRow extends Component<RowProps> {
+  override shouldComponentUpdate(next: RowProps) {
+    const { entry, open, day } = this.props;
+    return next.entry !== entry || next.open !== open || next.day !== day;
+  }
+
+  render() {
+    return <Row {...this.props} />;
+  }
+}
+
+function Row({ entry, open, toggle }: RowProps) {
   const [label, kind] = OUTCOMES[entry.outcome];
   const blocked = entry.outcome === 'blocked';
   // What "Always allow" or "Always block" saved.
@@ -255,7 +302,7 @@ function Row({ entry, open, toggle }: { entry: QueryEntry; open: boolean; toggle
           {entry.device ?? entry.client}
         </td>
         <td class="domain">
-          <button type="button" class="link" aria-expanded={open} onClick={toggle}>
+          <button type="button" class="link" aria-expanded={open} onClick={() => toggle(entry.id)}>
             {entry.domain || '(root)'}
           </button>
         </td>

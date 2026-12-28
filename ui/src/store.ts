@@ -1,6 +1,6 @@
 // The configuration being edited. Every page changes one shared draft, and the
 // save bar sends all changes together.
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Applied, Config, ConfigDocument, ConfigIssue } from './api.gen.ts';
 import { ApiFailure, call, get, post, whileVisible } from './api.ts';
 
@@ -100,7 +100,9 @@ class Store {
   set(path: string, next: unknown) {
     this.draft = setPath(this.draft, path, next);
     // An error stays until its setting, or something around it, changes.
-    this.issues = this.issues.filter((issue) => !normalizePath(issue.path).startsWith(path));
+    const kept = this.issues.filter((issue) => !normalizePath(issue.path).startsWith(path));
+    // The same array while nothing left it, or each character would look like a change.
+    if (kept.length !== this.issues.length) this.issues = kept;
     this.changed();
   }
 
@@ -174,24 +176,51 @@ class Store {
 
 export const store = new Store();
 
-/** Re-renders the component whenever the store changes. */
-export function useStore(): Store {
+/**
+ * A part of the store. The component renders again only when `select` returns
+ * something else, compared with `===`.
+ */
+export function useStore<T>(select: (store: Store) => T): T {
   const [, render] = useState(0);
-  useEffect(() => store.subscribe(() => render((n) => n + 1)), []);
-  return store;
+  const selected = select(store);
+  const latest = useRef({ select, selected });
+  latest.current = { select, selected };
+  useEffect(() => {
+    const check = () => {
+      if (latest.current.select(store) !== latest.current.selected) render((n) => n + 1);
+    };
+    const unsubscribe = store.subscribe(check);
+    // It may have changed between the first render and now.
+    check();
+    return unsubscribe;
+  }, []);
+  return selected;
 }
 
-/** Loads a value now, every `seconds`, and when the page becomes visible again. */
-export function usePolling<T>(path: string, seconds: number): { data: T | null; reload: () => void } {
+/**
+ * Loads a value now, every `seconds`, when `changes` does and when the page
+ * becomes visible again. An answer like the last one renders nothing.
+ */
+export function usePolling<T>(
+  path: string,
+  seconds: number,
+  changes?: unknown,
+): { data: T | null; reload: () => void } {
   const [data, setData] = useState<T | null>(null);
   const [turn, setTurn] = useState(0);
+  const shown = useRef('');
   useEffect(
     () =>
       whileVisible(() => {
         let stopped = false;
         const load = () => {
           get<T>(path)
-            .then((value) => stopped || setData(value))
+            .then((value) => {
+              const text = path + JSON.stringify(value);
+              if (stopped || text === shown.current) return;
+              shown.current = text;
+              setData(value);
+            })
             .catch(() => {});
         };
         load();
@@ -201,7 +230,7 @@ export function usePolling<T>(path: string, seconds: number): { data: T | null; 
           clearInterval(timer);
         };
       }),
-    [path, seconds, turn],
+    [path, seconds, turn, changes],
   );
   return { data, reload: () => setTurn((n) => n + 1) };
 }

@@ -1,5 +1,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { whileVisible } from './api.ts';
+import { ago } from './format.ts';
 
 export function Card(props: {
   title: string;
@@ -85,6 +87,22 @@ export function Chip(props: {
 export function Details(props: { open: boolean; children: ComponentChildren }) {
   const [open] = useState(props.open);
   return <details open={open}>{props.children}</details>;
+}
+
+/** How long ago, kept current while the data around it stays the same. */
+export function Ago({ at }: { at: number }) {
+  const [, setTicks] = useState(0);
+  useEffect(
+    () =>
+      whileVisible(() => {
+        const tick = () => setTicks((n) => n + 1);
+        tick();
+        const timer = setInterval(tick, 30_000);
+        return () => clearInterval(timer);
+      }),
+    [],
+  );
+  return <>{ago(at)}</>;
 }
 
 export function Empty(props: { children: ComponentChildren }) {

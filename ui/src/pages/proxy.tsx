@@ -3,15 +3,16 @@ import { call, post } from '../api.ts';
 import type { PageProps } from '../app.tsx';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Toggle } from '../fields.tsx';
-import { ago, bytes, number } from '../format.ts';
+import { bytes, number } from '../format.ts';
 import { usePolling, useStore } from '../store.ts';
-import { Action, Badge, Card } from '../ui.tsx';
+import { Action, Ago, Badge, Card } from '../ui.tsx';
 import { LEVELS } from './devices.tsx';
 
 export function ProxyPage({ capabilities }: PageProps) {
-  const store = useStore();
+  const saved = useStore((s) => s.saved?.proxy.enabled ?? false);
+  const enrollPort = useStore((s) => s.value<number>('enroll.port'));
+  const redirects = useStore((s) => s.value<boolean>('transparent.enabled'));
   const { data, reload } = usePolling<ProxyStatus>('/proxy', 3);
-  const saved = store.saved?.proxy.enabled ?? false;
   const then = (request: Promise<unknown>) => request.then(reload);
   const date = (unix: number) => new Date(unix * 1000).toLocaleDateString();
   return (
@@ -85,7 +86,7 @@ export function ProxyPage({ capabilities }: PageProps) {
             <ul class="plain">
               {data.passthrough.map((pair) => (
                 <li key={pair.device + pair.host}>
-                  <code>{pair.host}</code> on {pair.device}, {ago(pair.since)}
+                  <code>{pair.host}</code> on {pair.device}, <Ago at={pair.since} />
                 </li>
               ))}
             </ul>
@@ -134,7 +135,7 @@ export function ProxyPage({ capabilities }: PageProps) {
 
       <Card
         title="Enrollment page"
-        help={`Devices open http://<server>:${store.value<number>('enroll.port')} to install the CA and find the proxy settings.`}
+        help={`Devices open http://<server>:${enrollPort} to install the CA and find the proxy settings.`}
       >
         <Toggle path="enroll.enabled" label="Serve the enrollment page while the proxy runs" />
         <Bind path="enroll.bind" label="Serve it on" />
@@ -151,7 +152,7 @@ export function ProxyPage({ capabilities }: PageProps) {
         <Toggle
           path="transparent.enabled"
           label="Redirect web traffic of the interfaces below"
-          disabled={!capabilities.transparent && !store.value<boolean>('transparent.enabled')}
+          disabled={!capabilities.transparent && !redirects}
           help={
             capabilities.transparent
               ? 'Direct connections return by themselves when the proxy stops.'
