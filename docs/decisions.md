@@ -23,6 +23,8 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 - **SERVFAIL** gives way to an expired answer, as when no upstream can be reached. First, the upstreams that sent it are
   asked again without validation, because many do not say why they fail. If one then has an answer, its validation failed,
   and the expired answer stays unused.
+- **Failures are remembered** for 5 seconds (RFC 9520), so that a name that cannot be resolved does not reach the upstreams
+  with every retry. Only a name without an expired answer is affected, and not one that no upstream replied for.
 - **A clock that is behind** does not stop encrypted upstreams or list downloads. Routers and small boards start with an old
   date after a power cut, and correcting it needs DNS. Authorities do not issue certificates for the future, so Tipiti checks
   a chain that is not valid yet at the time from which it is, and never at a time before this was written. Wrong names still

@@ -163,7 +163,8 @@ upstreams = [
 | `sticky` | Each client keeps its upstream |
 
 The `fallback` pool gets a query when no upstream of the first pool answers within half of `dns.timeout_ms`. After several
-failures, queries go to the fallback at once until the first pool works again.
+failures, queries go to the fallback at once until the first pool works again. Tipiti tests an upstream with a question
+about the root of the DNS. Outside the first pool, any reply to it counts, because servers for single zones refuse it.
 
 **Routes** send domains to another pool. With `fallback = "none"`, these names never leave that pool, even when it is down:
 

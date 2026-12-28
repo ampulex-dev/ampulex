@@ -13,7 +13,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, LazyLock, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::Poll,
     time::Duration,
@@ -65,6 +65,8 @@ pub struct Upstream {
     queries: AtomicU64,
     failures: AtomicU64,
     last_error: Mutex<Option<String>>,
+    /// Whether it is in the main pool, which has to resolve any public name.
+    is_main: AtomicBool,
 }
 
 impl Upstream {
@@ -76,6 +78,7 @@ impl Upstream {
             queries: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             last_error: Mutex::new(None),
+            is_main: AtomicBool::new(false),
         }
     }
 
@@ -100,11 +103,18 @@ impl Upstream {
         let query = Query::new(Name::ROOT, qtype::NS);
         let started = Instant::now();
         let error = match timeout(PROBE_TIMEOUT, self.exchange.exchange(&query)).await {
-            Ok(Ok(raw)) => match judge(&raw, &query, PROBE_LIMITS) {
-                Judgement::Accept(_) => return self.record(Outcome::Success { latency_us: micros(started) }),
-                Judgement::Servfail(_) => "SERVFAIL".into(),
-                Judgement::Bogus => "DNSSEC validation failed".into(),
-                Judgement::Reject(error) => error,
+            Ok(Ok(raw)) => match check_probe(&raw, &query) {
+                Ok(()) => return self.record(Outcome::Success { latency_us: micros(started) }),
+                // A server for some zones, or dnsmasq without a resolver of its
+                // own, refuses the question about the root. A pool for some
+                // names only needs it to be reachable.
+                Err(_)
+                    if !self.is_main.load(Ordering::Relaxed)
+                        && Answer::parse(&raw, &query, PROBE_LIMITS).is_ok() =>
+                {
+                    return self.record(Outcome::Success { latency_us: micros(started) });
+                }
+                Err(error) => error,
             },
             Ok(Err(error)) => error.0,
             Err(_) => "timed out".into(),
@@ -115,6 +125,19 @@ impl Upstream {
 }
 
 const PROBE_LIMITS: TtlLimits = TtlLimits { min: 0, max: 0, negative: 0 };
+
+/// Whether the answer to a probe shows that the upstream resolves public names.
+fn check_probe(raw: &[u8], query: &Query) -> Result<(), String> {
+    match judge(raw, query, PROBE_LIMITS) {
+        Judgement::Accept(_) => Ok(()),
+        Judgement::Servfail(_) => Err("answered SERVFAIL".into()),
+        Judgement::Bogus => Err("answered that DNSSEC validation failed".into()),
+        Judgement::Reject(error) if error == crate::wire::code_name(rcode::REFUSED) => {
+            Err("reachable, but does not resolve public names (answered REFUSED)".into())
+        }
+        Judgement::Reject(error) => Err(format!("answered {error}")),
+    }
+}
 
 fn micros(since: Instant) -> u32 {
     since.elapsed().as_micros().min(u32::MAX.into()) as u32
@@ -176,6 +199,10 @@ pub struct Resolved {
 pub enum ResolveError {
     /// The resolver validated the answer and it is forged or broken.
     Bogus,
+    /// Every upstream that was asked replied, but none with an answer, for
+    /// example all with REFUSED.
+    Rejected,
+    /// No answer, and at least one upstream did not reply in time.
     Exhausted,
 }
 
@@ -260,7 +287,18 @@ impl Upstreams {
                 last_used: AtomicU64::new(0),
             });
         }
-        Ok(Self { pools, timeout: Duration::from_millis(config.timeout_ms.into()), known })
+        let upstreams = Self { pools, timeout: Duration::from_millis(config.timeout_ms.into()), known };
+        upstreams.mark_main();
+        Ok(upstreams)
+    }
+
+    fn mark_main(&self) {
+        // The first pool comes last, so that it wins for an upstream in several.
+        for (index, pool) in self.pools.iter().enumerate().rev() {
+            for (upstream, _) in &pool.members {
+                upstream.is_main.store(index == 0, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn pool_index(&self, name: &str) -> Option<usize> {
@@ -305,6 +343,7 @@ impl Upstreams {
         let deadline = Instant::now() + self.timeout;
         let mut blamed = Vec::new();
         let mut servfail = None;
+        let (mut replied, mut unanswered) = (false, false);
         let mut result = Err(ResolveError::Exhausted);
         let mut route = self.route(pool, fallback).into_iter();
         while let Some(index) = route.next() {
@@ -321,6 +360,7 @@ impl Upstreams {
                     (give_up, deadline),
                     &mut blamed,
                     &mut servfail,
+                    (&mut replied, &mut unanswered),
                 )
                 .await
             {
@@ -345,6 +385,8 @@ impl Upstreams {
                 }
                 Ok(resolved)
             }
+            // One that stayed silent may be the only one that could have answered.
+            (Err(ResolveError::Exhausted), None) if replied && !unanswered => Err(ResolveError::Rejected),
             (result, _) => result,
         }
     }
@@ -359,6 +401,7 @@ impl Upstreams {
         (give_up, deadline): (Instant, Instant),
         blamed: &mut Vec<(Arc<Upstream>, Outcome)>,
         servfail: &mut Option<Resolved>,
+        (replied, unanswered): (&mut bool, &mut bool),
     ) -> PoolResult {
         pool.start_trials();
         let candidate = |(upstream, weight): &(Arc<Upstream>, u16)| {
@@ -409,6 +452,7 @@ impl Upstreams {
                 finished = finished => finished,
                 () = sleep_until(launch_at), if waiting.len() > 0 => continue,
                 () = sleep_until(give_up) => {
+                    *unanswered = true;
                     for attempt in attempts {
                         attempt.upstream.note_error("timed out".into());
                         blamed.push((attempt.upstream, Outcome::Failure));
@@ -424,6 +468,8 @@ impl Upstreams {
             let Attempt { upstream, started, .. } = attempts.swap_remove(index);
             // A failure means there is no reason to wait before the next one.
             launch_at = Instant::now();
+            *replied |= result.is_ok();
+            *unanswered |= result.is_err();
             let error = match result.map(|raw| judge(&raw, query, limits)) {
                 Ok(Judgement::Accept(answer)) => {
                     upstream.record(Outcome::Success { latency_us: micros(started) });
@@ -559,12 +605,7 @@ pub async fn test(detail: &UpstreamDetail, resources: &Resources) -> Result<Dura
         .await
         .map_err(|_| format!("no answer within {} seconds", PROBE_TIMEOUT.as_secs()))?
         .map_err(|e| e.0)?;
-    match judge(&raw, &query, PROBE_LIMITS) {
-        Judgement::Accept(_) => Ok(started.elapsed()),
-        Judgement::Servfail(_) => Err("answered SERVFAIL".into()),
-        Judgement::Bogus => Err("answered that DNSSEC validation failed".into()),
-        Judgement::Reject(error) => Err(format!("answered {error}")),
-    }
+    check_probe(&raw, &query).map(|()| started.elapsed())
 }
 
 #[cfg(test)]
@@ -706,7 +747,10 @@ pub(crate) mod testing {
             fallback: *fallback,
             last_used: AtomicU64::new(0),
         });
-        Upstreams { pools: pools.collect(), timeout: Duration::from_secs(5), known: HashMap::new() }
+        let upstreams =
+            Upstreams { pools: pools.collect(), timeout: Duration::from_secs(5), known: HashMap::new() };
+        upstreams.mark_main();
+        upstreams
     }
 }
 
@@ -771,6 +815,39 @@ mod tests {
         let resolved = ask(&upstreams).await.unwrap();
         assert_eq!(&*resolved.upstream, "fake2");
         assert!(started.elapsed() < Duration::from_millis(60), "{:?}", started.elapsed());
+    }
+
+    /// Authoritative servers, and forwarders without a resolver of their own,
+    /// refuse the question about the root.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_probe_shows_that_another_pool_can_be_reached() {
+        let refuses = Code { code: rcode::REFUSED, after_ms: 1 };
+        let (main, other) = (FakeServer::new(1, refuses), FakeServer::new(2, refuses));
+        let upstreams = pools(&[(Strategy::Strict, &[&main], None), (Strategy::Strict, &[&other], None)]);
+        for _ in 0..5 {
+            for pool in &upstreams.pools {
+                pool.members[0].0.probe().await;
+            }
+        }
+        assert_eq!(state(&upstreams, "fake1"), HealthState::Open, "the main pool");
+        assert_eq!(state(&upstreams, "fake2"), HealthState::Healthy, "another pool");
+    }
+
+    #[tokio::test]
+    async fn a_test_of_an_upstream_says_that_it_refuses_public_names() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("udp://{}", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut buffer = [0; 512];
+            let (length, client) = server.recv_from(&mut buffer).await.unwrap();
+            buffer[2] |= 0x80;
+            buffer[3] = rcode::REFUSED;
+            server.send_to(&buffer[..length], client).await.unwrap();
+        });
+        let detail = UpstreamDetail { url, addresses: vec![], weight: 1 };
+        let resources = Resources::new(vec![], rustls::RootCertStore::empty());
+        let error = test(&detail, &resources).await.unwrap_err();
+        assert_eq!(error, "reachable, but does not resolve public names (answered REFUSED)");
     }
 
     #[tokio::test(start_paused = true)]

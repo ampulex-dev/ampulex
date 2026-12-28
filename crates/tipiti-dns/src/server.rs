@@ -85,13 +85,34 @@ impl Drop for TcpSlot {
     }
 }
 
-/// Serves UDP on one address until the task is aborted or the socket fails.
+/// Where a UDP listener gets its queries from.
+trait BatchSource {
+    fn receive_batch(&self, batch: &mut Batch) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+impl BatchSource for ServerSocket {
+    fn receive_batch(&self, batch: &mut Batch) -> impl Future<Output = io::Result<()>> + Send {
+        self.receive(batch)
+    }
+}
+
+/// Waits for the next queries. An error must not end the listener, so it is
+/// printed, and after a pause the socket is tried again.
+async fn next_batch(source: &impl BatchSource, batch: &mut Batch) {
+    while let Err(error) = source.receive_batch(batch).await {
+        eprintln!("tipitid: cannot receive DNS queries over UDP: {error}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Serves UDP on one address until the task is aborted.
 pub fn serve_udp(resolver: Arc<Resolver>, address: SocketAddr) -> io::Result<JoinHandle<()>> {
     let socket = Arc::new(ServerSocket::bind(address)?);
     Ok(tokio::spawn(async move {
         let mut batch = Batch::default();
         let mut out = Vec::with_capacity(1232);
-        while socket.receive(&mut batch).await.is_ok() {
+        loop {
+            next_batch(&*socket, &mut batch).await;
             for (peer, request) in batch.iter() {
                 match resolver.begin(request, peer.address.ip(), true, &mut out) {
                     Step::Reply => {
@@ -311,6 +332,25 @@ mod tests {
         let second = usize::from(u16::from_be_bytes([answers[first], answers[first + 1]])) + 2;
         assert_eq!(answers.len(), first + second, "two whole answers");
         server.await.unwrap().unwrap();
+    }
+
+    /// Fails three times before it receives. Counts the calls.
+    struct FailingSocket(AtomicU32);
+
+    impl BatchSource for FailingSocket {
+        async fn receive_batch(&self, _: &mut Batch) -> io::Result<()> {
+            let calls = self.0.fetch_add(1, Ordering::Relaxed);
+            if calls < 3 { Err(io::ErrorKind::OutOfMemory.into()) } else { Ok(()) }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_udp_listener_goes_on_after_a_receive_error() {
+        let socket = FailingSocket(AtomicU32::new(0));
+        let started = Instant::now();
+        next_batch(&socket, &mut Batch::default()).await;
+        assert_eq!(socket.0.load(Ordering::Relaxed), 4, "calls: three errors and one batch");
+        assert_eq!(started.elapsed(), Duration::from_millis(300), "a pause after each error");
     }
 
     #[test]
