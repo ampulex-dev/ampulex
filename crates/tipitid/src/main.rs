@@ -265,6 +265,15 @@ fn reachable(address: &str) -> String {
     }
 }
 
+/// Where to finish the setup: from another device if one can reach the panel,
+/// because a server often has no browser.
+fn setup_address<'a>(panels: impl Iterator<Item = &'a str> + Clone) -> String {
+    let is_local =
+        |address: &str| address.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback());
+    let address = panels.clone().find(|address| !is_local(address)).or_else(|| panels.clone().next());
+    reachable(address.unwrap_or("0.0.0.0:8053"))
+}
+
 fn announce(app: &App) {
     use tipiti_api::Backend;
     let status = app.status();
@@ -277,8 +286,8 @@ fn announce(app: &App) {
         }
     }
     if let Some(token) = app.auth.setup_token() {
-        let panel = status.listeners.iter().find(|l| l.service == "Panel" && l.error.is_none());
-        let address = reachable(panel.map_or("0.0.0.0:8053", |l| l.address.as_str()));
+        let panels = status.listeners.iter().filter(|l| l.service == "Panel" && l.error.is_none());
+        let address = setup_address(panels.map(|l| l.address.as_str()));
         eprintln!("tipitid: finish the setup at https://{address}/#setup={token}");
         eprintln!("tipitid: setup token: {token}");
     }
@@ -368,6 +377,19 @@ mod tests {
             ("192.168.1.2:8053", "192.168.1.2:8053"),
         ] {
             assert_eq!(reachable(address), expected);
+        }
+    }
+
+    #[test]
+    fn the_setup_prefers_an_address_that_other_devices_reach() {
+        for (panels, expected) in [
+            (&["127.0.0.1:8053", "192.168.1.2:8053", "[::1]:8053"][..], "192.168.1.2:8053"),
+            (&["127.0.0.1:8053", "[::1]:8053", "[fd00::2]:8053"], "[fd00::2]:8053"),
+            (&["[::1]:8053", "127.0.0.1:8053"], "[::1]:8053"),
+            (&["0.0.0.0:8053", "[::]:8053"], "<this server>:8053"),
+            (&[], "<this server>:8053"),
+        ] {
+            assert_eq!(setup_address(panels.iter().copied()), expected, "{panels:?}");
         }
     }
 
