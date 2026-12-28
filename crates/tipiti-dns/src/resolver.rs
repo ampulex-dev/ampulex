@@ -164,12 +164,16 @@ impl Settings {
                 Some(parent) => (&mut settings.wildcards, parent.to_owned()),
                 None => (&mut settings.records, name),
             };
+            let is_wildcard = record.name.starts_with("*.");
             let entry = table.entry(name.clone()).or_default();
             entry.ttl = record.ttl;
             match (record.value.parse::<IpAddr>(), name.parse::<Name>()) {
                 (Ok(ip), Ok(name)) => {
                     entry.addresses.push(ip);
-                    settings.reverse.entry(ip).or_insert(name);
+                    // The address does not lead back to the parent of a wildcard.
+                    if !is_wildcard {
+                        settings.reverse.entry(ip).or_insert(name);
+                    }
                 }
                 _ => entry.alias = lower(&record.value).parse().ok(),
             }
@@ -188,6 +192,15 @@ impl Settings {
         self.records
             .get(name)
             .or_else(|| suffixes(name).skip(1).find_map(|parent| self.wildcards.get(parent)))
+    }
+
+    /// The record with the addresses of `record`: itself, or the one that its
+    /// alias names. The error is a name whose addresses an upstream knows.
+    fn follow<'a>(&'a self, record: &'a LocalRecord) -> Result<&'a LocalRecord, &'a Name> {
+        match &record.alias {
+            None => Ok(record),
+            Some(target) => self.record(target.as_str()).filter(|r| r.alias.is_none()).ok_or(target),
+        }
     }
 
     fn route(&self, name: &str) -> Option<(usize, Fallback)> {
@@ -212,10 +225,11 @@ impl Settings {
         if let Some(route) = self.route(name) {
             return Some(route);
         }
-        let single_label = !name.contains('.') && matches!(query.qtype, qtype::A | qtype::AAAA);
+        let single_label =
+            !name.contains('.') && matches!(query.qtype, qtype::A | qtype::AAAA | qtype::HTTPS | qtype::SVCB);
         let local = single_label
             || suffixes(name).any(|suffix| self.local_names.contains(suffix))
-            || wire::reverse_address(name).is_some_and(is_private);
+            || wire::reverse_range(name).is_some_and(is_private);
         (!local).then_some((0, Fallback::Pool))
     }
 }
@@ -586,18 +600,30 @@ impl Resolver {
         }
         // The question for the upstream when it is not the client's.
         let mut alias = None;
+        // A record says where its name leads. Other types, such as MX, stay as
+        // the upstreams have them.
         if let Some(record) = settings.record(name) {
-            match record.alias {
-                Some(target) if matches!(query.qtype, qtype::A | qtype::AAAA) => {
-                    if let Some(record) = settings.record(target.as_str()).filter(|r| r.alias.is_none()) {
+            match (query.qtype, record.alias) {
+                (qtype::A | qtype::AAAA, _) => match settings.follow(record) {
+                    Ok(record) => {
                         return local(rcode::NOERROR, LocalData::Addresses(&record.addresses), record.ttl);
                     }
-                    alias = Some(Query { name: target, ..*query });
-                }
-                Some(target) if query.qtype == qtype::CNAME => {
+                    Err(target) => alias = Some(Query { name: *target, ..*query }),
+                },
+                (qtype::CNAME, Some(target)) => {
                     return local(rcode::NOERROR, LocalData::Name(&target), record.ttl);
                 }
-                _ => return local(rcode::NOERROR, LocalData::Addresses(&record.addresses), record.ttl),
+                // HTTPS and SVCB would lead past the record.
+                (qtype::CNAME | qtype::HTTPS | qtype::SVCB, _) => {
+                    return local(rcode::NOERROR, LocalData::Empty, record.ttl);
+                }
+                // A name without a dot is a machine here, unless a route says otherwise.
+                _ if settings.destination(query).is_none()
+                    || !name.contains('.') && settings.route(name).is_none() =>
+                {
+                    return local(rcode::NOERROR, LocalData::Empty, record.ttl);
+                }
+                _ => {}
             }
         }
         if name == "localhost" || name.ends_with(".localhost") {
@@ -683,8 +709,10 @@ impl Resolver {
                 self.deliver(settings, filter, &asked, &delivery, out);
                 return Step::Reply;
             }
+            // The alias of a record exists, even if its target does not.
+            let missing = if alias.is_some() { rcode::NOERROR } else { rcode::NXDOMAIN };
             let (outcome, code) =
-                if local { (Outcome::Local, rcode::NXDOMAIN) } else { (Outcome::Refused, rcode::SERVFAIL) };
+                if local { (Outcome::Local, missing) } else { (Outcome::Refused, rcode::SERVFAIL) };
             wire::write_local(out, request, query, code, LocalData::Empty, LOCAL_TTL, limit);
             self.report(filter, &asked, outcome, code, None, verdict, &query.name);
             return Step::Reply;
@@ -844,7 +872,12 @@ impl Resolver {
         out: &mut Vec<u8>,
     ) {
         let Asked { request, query, limit, .. } = asked;
-        let Delivery { verdict, alias, code, has_cname, age, outcome, upstream } = *delivery;
+        let Delivery { verdict, alias, mut code, has_cname, age, outcome, upstream } = *delivery;
+        // The name of a record exists, whatever an upstream says about it.
+        let is_denied = code == rcode::NXDOMAIN && settings.record(query.name.as_str()).is_some();
+        if is_denied {
+            code = rcode::NOERROR;
+        }
         // A first-party name can be an alias of a tracker. An explicit
         // exception for the name itself covers its aliases too.
         if has_cname && verdict == Verdict::Default {
@@ -883,12 +916,26 @@ impl Resolver {
             let addresses = wire::addresses(out);
             wire::write_local(out, request, query, code, LocalData::Addresses(&addresses), STALE_TTL, *limit);
         } else {
-            let readable =
-                matches!(query.qtype, qtype::HTTPS | qtype::SVCB) && asked.who.level >= Level::Connection;
-            if readable && let Some(stripped) = wire::strip_ech(out) {
-                *out = stripped;
+            if matches!(query.qtype, qtype::HTTPS | qtype::SVCB) {
+                use wire::parameter::{ECH, IPV6HINT};
+                // The proxy needs a readable server name, and the hints are
+                // addresses like those of an AAAA answer.
+                let keys: &[u16] = match (asked.who.level >= Level::Connection, settings.block_ipv6) {
+                    (true, true) => &[ECH, IPV6HINT],
+                    (true, false) => &[ECH],
+                    (false, true) => &[IPV6HINT],
+                    (false, false) => &[],
+                };
+                if !keys.is_empty()
+                    && let Some(stripped) = wire::strip_parameters(out, keys)
+                {
+                    *out = stripped;
+                }
             }
             wire::personalize(out, request, query, age, *limit);
+            if is_denied {
+                out[3] &= 0xf0;
+            }
         }
         self.report(filter, asked, outcome, code, upstream, verdict, &query.name);
     }
@@ -938,9 +985,9 @@ impl Resolver {
         }
         let Ok(name) = lower(host).parse::<Name>() else { return Vec::new() };
         let settings = self.settings.load_full();
-        let name = match settings.record(name.as_str()) {
-            Some(LocalRecord { alias: Some(target), .. }) => *target,
-            Some(record) => return record.addresses.clone(),
+        let name = match settings.record(name.as_str()).map(|record| settings.follow(record)) {
+            Some(Ok(record)) => return record.addresses.clone(),
+            Some(Err(target)) => *target,
             None => name,
         };
         let ask = |qtype: u16| {
@@ -1007,7 +1054,11 @@ fn write_blocked(settings: &Settings, out: &mut Vec<u8>, request: &[u8], query: 
         BlockMode::Null => (rcode::NOERROR, LocalData::Addresses(&NULL)),
         BlockMode::Address => (rcode::NOERROR, LocalData::Addresses(&settings.block_addresses)),
         BlockMode::Nodata => (rcode::NOERROR, LocalData::Empty),
-        BlockMode::Nxdomain => (rcode::NXDOMAIN, LocalData::Empty),
+        // The name of a record exists, also when its other types are blocked.
+        BlockMode::Nxdomain if settings.record(query.name.as_str()).is_none() => {
+            (rcode::NXDOMAIN, LocalData::Empty)
+        }
+        BlockMode::Nxdomain => (rcode::NOERROR, LocalData::Empty),
         BlockMode::Refused => (rcode::REFUSED, LocalData::Empty),
     };
     wire::write_local(out, request, query, code, data, settings.block_ttl, limit);
@@ -1415,8 +1466,32 @@ mod tests {
             let qtype = if name.ends_with(".arpa") && name != "x.home.arpa" { qtype::PTR } else { qtype::A };
             assert_eq!(bench.ask(name, qtype).await.code, rcode::NXDOMAIN, "{name}");
         }
-        assert_eq!(bench.main.received() + bench.router.received(), 0);
+        // Names below a private zone, such as those of service discovery, and the zones themselves.
+        for (name, qtype) in [
+            ("lb._dns-sd._udp.0.1.168.192.in-addr.arpa", qtype::PTR),
+            ("1.168.192.in-addr.arpa", qtype::SOA),
+            ("10.in-addr.arpa", qtype::NS),
+            ("b._dns-sd._udp.31.172.in-addr.arpa", qtype::PTR),
+            ("d.f.ip6.arpa", qtype::SOA),
+            ("lb._dns-sd._udp.8.e.f.ip6.arpa", qtype::PTR),
+            ("printer", qtype::HTTPS),
+            ("printer", qtype::SVCB),
+        ] {
+            assert_eq!(bench.ask(name, qtype).await.code, rcode::NXDOMAIN, "{name}");
+        }
+        assert_eq!(bench.main.received() + bench.router.received(), 0, "queries that left this network");
         assert_eq!(bench.address("localhost").await, "127.0.0.1");
+        for (name, qtype) in [
+            ("172.in-addr.arpa", qtype::SOA),
+            ("192.in-addr.arpa", qtype::NS),
+            ("f.ip6.arpa", qtype::SOA),
+            ("com", qtype::NS),
+            ("com", qtype::DS),
+            ("com", qtype::DNSKEY),
+        ] {
+            bench.ask(name, qtype).await;
+            assert_eq!(bench.last_outcome(), Outcome::Forwarded, "{name}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1465,7 +1540,125 @@ mod tests {
         let reverse = bench.ask("2.1.168.192.in-addr.arpa", qtype::PTR).await;
         assert_eq!(reverse.code, rcode::NOERROR);
         assert!(reverse.message.windows(4).any(|w| w == b"\x03nas"));
-        assert_eq!(bench.resolver.addresses("nas.lan").await, ["192.168.1.2".parse::<IpAddr>().unwrap()]);
+        for name in ["nas.lan", "files.lan"] {
+            let addresses = bench.resolver.addresses(name).await;
+            assert_eq!(addresses, ["192.168.1.2".parse::<IpAddr>().unwrap()], "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn records_hide_only_addresses() {
+        let bench = bench(|c| {
+            c.dns.record = vec![
+                record("home.example.com", "192.168.1.2"),
+                record("files.example.com", "home.example.com"),
+                record("*.apps.example.com", "192.168.1.3"),
+                record("nas.lan", "192.168.1.2"),
+            ];
+        });
+        let names = ["home.example.com", "files.example.com", "a.apps.example.com"];
+        for name in names {
+            for qtype in [qtype::HTTPS, qtype::SVCB] {
+                let answer = bench.ask(name, qtype).await;
+                assert_eq!((answer.code, bench.last_outcome()), (rcode::NOERROR, Outcome::Local), "{name}");
+            }
+        }
+        assert_eq!(bench.main.received(), 0, "address types that reached the upstream");
+        for name in names {
+            for qtype in [qtype::MX, qtype::TXT] {
+                bench.ask(name, qtype).await;
+                assert_eq!(bench.last_outcome(), Outcome::Forwarded, "{name} {}", wire::type_name(qtype));
+            }
+        }
+        let code = async |name: &str, qtype| wire::code_name(bench.ask(name, qtype).await.code);
+        assert_eq!(code("nas.lan", qtype::MX).await, "NOERROR", "a local name");
+        assert_eq!(bench.last_outcome(), Outcome::Local);
+    }
+
+    /// A record says that its name exists, whatever the upstreams know.
+    #[tokio::test(start_paused = true)]
+    async fn names_with_a_record_always_exist() {
+        let bench = bench(|c| {
+            c.dns.block.mode = BlockMode::Nxdomain;
+            c.dns.record = vec![
+                record("home.example.com", "192.168.1.2"),
+                record("search.lan", "gone.example.com"),
+                record("files.lan", "gone.lan"),
+                record("ads.com", "192.168.1.2"),
+            ];
+        });
+        bench.main.set(Behavior::Code { code: rcode::NXDOMAIN, after_ms: 10 });
+        for (name, qtype) in [
+            ("home.example.com", qtype::MX),
+            ("search.lan", qtype::A),
+            ("files.lan", qtype::A),
+            ("ads.com", qtype::MX),
+        ] {
+            for attempt in ["first", "second"] {
+                let code = wire::code_name(bench.ask(name, qtype).await.code);
+                assert_eq!(code, "NOERROR", "{attempt} answer for {name}");
+            }
+        }
+        assert_eq!(bench.ask("other.example.com", qtype::MX).await.code, rcode::NXDOMAIN);
+    }
+
+    /// A public upstream has no business with the name of a machine here.
+    #[tokio::test(start_paused = true)]
+    async fn records_without_a_dot_keep_their_other_types_local() {
+        let bench = bench(|c| {
+            c.dns.record = vec![record("nas", "192.168.1.2"), record("box", "192.168.1.3")];
+            c.dns.route =
+                vec![RouteConfig { domains: vec!["box".into()], pool: "router".into(), fallback: None }];
+        });
+        for qtype in [qtype::TXT, qtype::MX, qtype::SRV] {
+            let code = wire::code_name(bench.ask("nas", qtype).await.code);
+            assert_eq!(
+                (code, bench.last_outcome()),
+                ("NOERROR", Outcome::Local),
+                "{}",
+                wire::type_name(qtype)
+            );
+        }
+        assert_eq!(bench.main.received() + bench.router.received(), 0, "queries that left for an upstream");
+        bench.ask("box", qtype::TXT).await;
+        assert_eq!((bench.main.received(), bench.router.received()), (0, 1), "a route that names the label");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wildcard_records_do_not_name_their_address() {
+        let bench = bench(|c| c.dns.record = vec![record("*.apps.lan", "192.168.1.3")]);
+        let answer = bench.ask("3.1.168.192.in-addr.arpa", qtype::PTR).await;
+        assert_eq!(wire::code_name(answer.code), "NXDOMAIN", "reverse lookup of a wildcard address");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_ipv6_takes_the_hints_with_it() {
+        // mandatory=alpn,ipv6hint; alpn=h2; ipv4hint=9.9.9.9; ipv6hint=fd00::1
+        const DATA: &[u8] = &[
+            0, 1, 0, 0, 0, 0, 4, 0, 1, 0, 6, 0, 1, 0, 3, 2, b'h', b'2', 0, 4, 0, 4, 9, 9, 9, 9, 0, 6, 0, 16,
+            0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        for (is_blocked, hints) in [(false, 2), (true, 1)] {
+            let bench = bench(|c| c.dns.block_ipv6 = is_blocked);
+            bench.main.set(Behavior::Records(&[(qtype::HTTPS, DATA), (qtype::SVCB, DATA)]));
+            for qtype in [qtype::HTTPS, qtype::SVCB] {
+                // The second answer comes from the cache.
+                for attempt in ["first", "second"] {
+                    let answer = bench.ask("example.com", qtype).await;
+                    let received = wire::address_hints(&answer.message);
+                    assert_eq!(received.len(), hints, "{attempt}, blocked: {is_blocked}: {received:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn names_with_spaces_and_utf8_are_resolved_and_blocked() {
+        let bench = bench(|_| {});
+        for (name, expected) in [("my printer.example.com", "10.0.0.1"), ("caf\u{e9}.ads.com", "0.0.0.0")] {
+            assert_eq!(bench.address(name).await, expected, "{name}");
+        }
+        assert_eq!(bench.observer.0.lock().unwrap()[1], ("caf\u{e9}.ads.com".into(), Outcome::Blocked));
     }
 
     #[tokio::test(start_paused = true)]
