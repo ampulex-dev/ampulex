@@ -20,6 +20,7 @@ fuzz_target!(|list: &[u8]| {
     compiler.add_list(0, false, list).expect("memory can be read");
     let set = compiler.build().expect("there is no limit");
     let has_badfilter = contains(list, b"badfilter");
+    let _ = set.lookup(b"www.ads-1.example.com", u64::MAX);
     for line in list.split(|b| *b == b'\n').filter_map(|line| std::str::from_utf8(line).ok()) {
         if line.len() > 1000 {
             continue;
@@ -27,8 +28,9 @@ fuzz_target!(|list: &[u8]| {
         // White space before a line keeps it from the quick path.
         assert_eq!(parse(line), parse(&format!(" {line}")), "{line:?} depends on a space before it");
         parse_line(line, |rule| {
-            // Another line may have cancelled the rule.
-            if has_badfilter {
+            // Another line may have cancelled the rule, and what a regular
+            // expression matches is not known here.
+            if has_badfilter || rule.domain.starts_with('/') {
                 return;
             }
             let mut name = rule.domain.to_ascii_lowercase();

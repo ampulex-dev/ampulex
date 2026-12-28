@@ -110,7 +110,7 @@ fn rule_warnings(config: &Config) -> Vec<String> {
     if config.proxy.enabled {
         return Vec::new();
     }
-    let ignored = config.filter.rules.iter().filter(|rule| !tipiti_filter::parse_line(rule, |_| {}));
+    let ignored = config.filter.rules.iter().filter(|rule| !tipiti_filter::is_applicable(rule));
     ignored
         .map(|rule| {
             format!("The rule {rule:?} has no effect | expected: a rule for names, such as ||example.com^")
@@ -775,11 +775,11 @@ mod tests {
     fn own_rules_without_effect_are_named() {
         let mut config = Config::default();
         config.filter.rules =
-            ["||ads.example^", "shop.example", "||a.example^$third-party", "a b"].map(String::from).into();
+            ["||ads.example^", "/^ads?[.]/", "||a.example^$third-party", "/ads(/"].map(String::from).into();
         let warnings = rule_warnings(&config);
         let has = |rule: &str| warnings.iter().any(|warning| warning.contains(rule));
         assert!(
-            warnings.len() == 2 && has("\"||a.example^$third-party\"") && has("\"a b\""),
+            warnings.len() == 2 && has("\"||a.example^$third-party\"") && has("\"/ads(/\""),
             "warnings: {warnings:?} | expected: one for each of the last two rules"
         );
         config.proxy.enabled = true;

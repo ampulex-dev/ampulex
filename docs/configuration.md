@@ -239,6 +239,32 @@ level = "connection"           # dns, connection or inspect
 
 A policy named `default` applies to every device without one. Networks are valid in `match`, but not for `inspect`.
 
+### Rules
+
+`filter.rules` and lists take the same rules. A bare name in `filter.rules` includes its subdomains.
+
+| Rule | Names |
+|---|---|
+| `\|\|example.com^` | `example.com` and its subdomains |
+| `\|example.com^` | only `example.com` |
+| `\|\|*.example.com^` | only its subdomains |
+| `\|\|api*.example.com^` | those with any text in place of the `*` |
+| `\|\|metrics.` | those with a label `metrics` that another one follows |
+| `-ads1.` | those with this text anywhere |
+| `/^ads?[0-9]*[.-]/` | those that match the regular expression |
+| `@@\|\|example.com^` | an exception; every other rule can have `@@` too |
+
+`$important` makes a rule win over exceptions, and `$badfilter` removes the same rule from its own list. Rules with
+other options, which depend on the page that sends a request, only apply in the proxy.
+
+A text needs four characters in a row, where the start and end of a name and of a label count as one. Regular expressions
+have the [syntax of Rust](https://docs.rs/regex/latest/regex/#syntax), without Unicode, look-around and back-references.
+None of them can take time that grows faster than the name.
+
+A list can have 1,024 rules with parts of names and 256 regular expressions. Those of all lists may take 64 KiB, and own
+rules have another 64 KiB: enough for about a hundred usual ones, but only a few such as `/.{500}/`. Rules of a list that
+are beyond its limits, or that Tipiti cannot apply, count as skipped.
+
 ## Limits
 
 Sizes are written as `256KiB`, `8MiB` or `1GiB`. Each limit has a minimum, so that DNS cannot be made unusable.

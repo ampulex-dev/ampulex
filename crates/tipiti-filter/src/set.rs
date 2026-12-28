@@ -24,7 +24,7 @@
 use crate::{
     compile::MAX_COMBOS,
     parse::{Rule, Scope},
-    pattern::{Name, Record, Table, written},
+    pattern::{Record, Table, written},
 };
 use memmap2::Mmap;
 use std::{fmt, fs::File, io, path::Path};
@@ -399,9 +399,10 @@ impl DomainSet {
 
     /// The text of the rule that decided about `name`.
     pub fn rule(&self, hit: &Hit, name: &str) -> String {
-        let pattern = hit.pattern.and_then(|index| self.patterns.get(&self.bytes, index as usize));
         // The number means another rule if the set was replaced meanwhile.
-        let pattern = pattern.filter(|record| Name::new(name.as_bytes()).is_some_and(|n| n.has(record.text)));
+        let is_same = |index: &usize| self.patterns.matches(&self.bytes, *index, name.as_bytes());
+        let index = hit.pattern.map(|index| index as usize).filter(is_same);
+        let pattern = index.and_then(|index| self.patterns.get(&self.bytes, index));
         let pattern = pattern.and_then(|record| std::str::from_utf8(record.text).ok()).map(written);
         let domain = pattern.as_deref().or(name.get(hit.offset.into()..)).unwrap_or(name);
         Rule::describe(domain, hit.scope, hit.allow, hit.important)
