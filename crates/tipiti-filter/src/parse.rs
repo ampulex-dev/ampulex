@@ -71,7 +71,7 @@ pub(crate) fn is_domain(text: &str) -> bool {
 
 /// Has to grow when [`parse_line`] reads any line in another way, because sets
 /// compiled earlier then no longer have the rules of their lists.
-pub const PARSER_REVISION: u32 = 3;
+pub const PARSER_REVISION: u32 = 5;
 
 /// Reports the domain rules of one line. Returns `false` when the line is a
 /// rule that domain filtering cannot express, so callers can count it.
@@ -165,6 +165,15 @@ pub fn is_domain_rule(line: &str) -> bool {
     is_address(line) || is_domain(line) && (line.contains('.') || !is_part_of_name)
 }
 
+/// Whether the answer that a rule asks for only blocks. The host is a page of
+/// AdGuard that says so. Any other answer could lead a name to a server of the
+/// list's choice, so such rules are not applied.
+fn is_block(answer: &str) -> bool {
+    const BLOCKED: [&str; 7] =
+        ["ad-block.dns.adguard.com", "0.0.0.0", "::", "NXDOMAIN", "NXDOMAIN;;", "REFUSED", "REFUSED;;"];
+    BLOCKED.contains(&answer)
+}
+
 fn parse_adblock<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     let (allow, body) = match line.strip_prefix("@@") {
         Some(body) => (true, body),
@@ -177,6 +186,8 @@ fn parse_adblock<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
             "important" => important = true,
             "badfilter" => cancels = true,
             "all" | "document" | "doc" => has_ignored = true,
+            // An exception only cancels rewrites, not blocks.
+            _ if !allow && option.strip_prefix("dnsrewrite=").is_some_and(is_block) => has_ignored = true,
             // Options such as `third-party` depend on the request, which DNS cannot see.
             _ => return false,
         }
@@ -294,6 +305,9 @@ mod tests {
             ("||ad*.example.com^", vec!["||ad*.example.com^"]),
             ("@@|ad.*.example.com^|", vec!["@@|ad.*.example.com^"]),
             ("||*.ad*.example.com^$important", vec!["||*.ad*.example.com^$important"]),
+            ("||a.com^$dnsrewrite=ad-block.dns.adguard.com", vec!["||a.com^"]),
+            ("||a.com^$dnsrewrite=NXDOMAIN;;,important", vec!["||a.com^$important"]),
+            ("|a.com^$dnsrewrite=0.0.0.0", vec!["|a.com^"]),
             ("0.0.0.0 a.com b.com # note", vec!["|a.com^", "|b.com^"]),
             ("127.0.0.1\tlocalhost", vec![]),
             ("::1 ip6-localhost ip6-loopback", vec![]),
@@ -334,6 +348,13 @@ mod tests {
         for line in [
             "||example.com^$third-party",
             "||example.com/ads/*",
+            "||example.com^$dnsrewrite=1.2.3.4",
+            "||example.com^$dnsrewrite=NOERROR;A;1.2.3.4",
+            "||example.com^$dnsrewrite=other.example",
+            "||example.com^$dnsrewrite=",
+            "||example.com^$dnsrewrite",
+            "||example.com^$dnsrewrite=NXDOMAIN,badfilter",
+            "@@||example.com^$dnsrewrite=NXDOMAIN",
             "||example.com",
             "||ad*^",
             "||ad*.example.com",
