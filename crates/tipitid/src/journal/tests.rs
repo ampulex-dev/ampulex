@@ -187,10 +187,17 @@ pub(super) fn entry(id: u64, domain: &str) -> QueryEntry {
     Sample { domain: domain.into(), ..Sample::default() }.entry().to_api(id)
 }
 
-pub(super) fn line(entry: &QueryEntry) -> Vec<u8> {
-    let mut line = serde_json::to_vec(entry).unwrap();
-    line.push(b'\n');
-    line
+/// The filter as the log must apply it, spelled out to check the fast way.
+pub(super) fn matches(
+    filter: &QueryFilter,
+    domain: &str,
+    client: &str,
+    device: Option<&str>,
+    outcome: Outcome,
+) -> bool {
+    filter.outcome.is_none_or(|wanted| wanted == outcome)
+        && (filter.search.is_empty() || domain.contains(&filter.search))
+        && (filter.client.is_empty() || client == filter.client || device == Some(&filter.client))
 }
 
 /// Compares without printing thousands of entries.
