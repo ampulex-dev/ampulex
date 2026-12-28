@@ -174,6 +174,41 @@ value = "192.168.1.3"
 
 `dns.block.mode` is `null` (`0.0.0.0` and `::`), `nxdomain`, `nodata`, `refused` or `address` with `addresses`.
 
+## OpenWrt
+
+As installed, Tipiti listens on port 5353 of the router itself, and dnsmasq can send its queries there. The commands are in
+`/etc/tipiti/tipiti.toml`. Tipiti then sees only the router as client.
+
+For policies per device, Tipiti takes port 53 and dnsmasq keeps DHCP and the names of the local network:
+
+```sh
+uci set dhcp.@dnsmasq[0].port='54'
+uci set dhcp.@dnsmasq[0].noresolv='1'
+uci set dhcp.@dnsmasq[0].cachesize='0'
+uci commit dhcp && /etc/init.d/dnsmasq restart
+```
+
+In `/etc/tipiti/tipiti.toml`, set `bind = ["loopback", "lan"]` and `port = 53` below `[dns]`, and add a pool and a route.
+Without the route, names such as `printer.lan` and reverse lookups of private addresses do not exist:
+
+```toml
+[[dns.pool]]
+name = "main"
+upstreams = ["https://dns.quad9.net/dns-query", "https://cloudflare-dns.com/dns-query"]
+
+[[dns.pool]]
+name = "dnsmasq"
+upstreams = ["udp://127.0.0.1:54"]
+
+[[dns.route]]
+domains = ["lan", "10.in-addr.arpa", "168.192.in-addr.arpa", "d.f.ip6.arpa"]
+pool = "dnsmasq"
+fallback = "none"
+```
+
+Then `/etc/init.d/tipitid restart`. dnsmasq refuses public names that resolve to private addresses (`rebind_protection`);
+Tipiti does not, so this protection ends when Tipiti takes the port.
+
 ## Lists, policies and devices
 
 List URLs are `https://`, `http://` or a file path. `kind = "allow"` makes a list of exceptions. A download that fails, is
