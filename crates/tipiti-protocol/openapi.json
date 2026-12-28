@@ -395,6 +395,7 @@
             "$ref": "#/components/schemas/LogConfig",
             "default": {
               "anonymize": false,
+              "exclude": [],
               "full_urls": false,
               "queries": "all"
             }
@@ -1118,6 +1119,14 @@
             "default": false,
             "description": "Store clients as their network instead of their address.",
             "type": "boolean"
+          },
+          "exclude": {
+            "default": [],
+            "description": "Domains, with their subdomains, that never get an entry.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "full_urls": {
             "default": false,

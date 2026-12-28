@@ -194,6 +194,8 @@ config_types! {
     #[serde(default)]
     pub struct LogConfig {
         pub queries: LogMode,
+        /// Domains, with their subdomains, that never get an entry.
+        pub exclude: Vec<String>,
         /// Store clients as their network instead of their address.
         pub anonymize: bool,
         /// Record full URLs of inspected requests. Off unless chosen explicitly.
@@ -475,7 +477,7 @@ impl Default for LimitsConfig {
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { queries: LogMode::All, anonymize: false, full_urls: false }
+        Self { queries: LogMode::All, exclude: Vec::new(), anonymize: false, full_urls: false }
     }
 }
 
@@ -755,6 +757,9 @@ impl Config {
         }
         for (n, host) in self.panel.hosts.iter().enumerate() {
             i.check(format!("panel.hosts[{n}]"), host_name(host));
+        }
+        for (n, name) in self.log.exclude.iter().enumerate() {
+            i.check(format!("log.exclude[{n}]"), host_name(name));
         }
         i.at_least("panel.session_hours", self.panel.session_hours, 1);
         if self.proxy.default_level == Level::Inspect {
@@ -1139,6 +1144,13 @@ mod tests {
         assert!(!config.dns.rebind_protection);
         config.dns.rebind_exceptions = vec!["plex.direct".into(), "192.168.1.0/24".into()];
         assert_eq!(issue_paths(&config), ["dns.rebind_exceptions[1]"]);
+    }
+
+    #[test]
+    fn names_left_out_of_the_log_are_checked() {
+        let mut config = Config::default();
+        config.log.exclude = vec!["bank.example".into(), "https://bank.example/".into()];
+        assert_eq!(issue_paths(&config), ["log.exclude[1]"]);
     }
 
     #[test]

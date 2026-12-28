@@ -16,7 +16,7 @@ use block::{Block, Entry, Kind, Wanted};
 use disk::DiskLog;
 use memory::{Minute, Recent};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
@@ -85,10 +85,31 @@ struct Totals {
     upstream_us: AtomicU64,
 }
 
-#[derive(Clone, Copy)]
 struct Settings {
     mode: LogMode,
+    /// Lowercase, without a trailing dot.
+    exclude: HashSet<String>,
     anonymize: bool,
+}
+
+impl Settings {
+    fn new(config: &Config) -> Self {
+        let log = &config.log;
+        let exclude = log.exclude.iter().map(|name| tipiti_policy::normalize_host(name)).collect();
+        Self { mode: log.queries, exclude, anonymize: log.anonymize }
+    }
+
+    /// Whether a query or connection gets an entry.
+    fn wants(&self, outcome: Outcome, name: &str) -> bool {
+        let is_wanted = match self.mode {
+            LogMode::All => true,
+            LogMode::Blocked => outcome == Outcome::Blocked,
+            LogMode::Off => false,
+        };
+        let mut names =
+            std::iter::successors(Some(name), |name| name.split_once('.').map(|(_, parent)| parent));
+        is_wanted && (self.exclude.is_empty() || !names.any(|name| self.exclude.contains(name)))
+    }
 }
 
 pub struct Journal {
@@ -119,7 +140,7 @@ impl Journal {
         let disk = DiskLog::open(directory, config.limits.log_disk.bytes());
         Arc::new(Self {
             totals: Totals::default(),
-            settings: Mutex::new(Settings { mode: config.log.queries, anonymize: config.log.anonymize }),
+            settings: Mutex::new(Settings::new(config)),
             recent: Mutex::new(Recent::new(config.limits.log_memory.as_usize(), disk.last_id())),
             seen: Mutex::default(),
             live: broadcast::channel(256).0,
@@ -129,7 +150,8 @@ impl Journal {
 
     /// Does not wait for the disk: files change at the next [`Self::flush`].
     pub fn configure(&self, config: &Config) {
-        *lock(&self.settings) = Settings { mode: config.log.queries, anonymize: config.log.anonymize };
+        let settings = Settings::new(config);
+        *lock(&self.settings) = settings;
         lock(&self.recent).set_limit(config.limits.log_memory.as_usize());
         self.disk.set_limit(config.limits.log_disk.bytes());
     }
@@ -195,8 +217,7 @@ impl Journal {
 
     #[cfg(feature = "proxy")]
     pub fn proxy(&self, event: ProxyEntry) {
-        let mode = lock(&self.settings).mode;
-        if mode == LogMode::Off || mode == LogMode::Blocked && event.outcome != Outcome::Blocked {
+        if !lock(&self.settings).wants(event.outcome, &event.host) {
             return;
         }
         self.store(Entry {
@@ -364,8 +385,7 @@ impl Observer for Journal {
             slot.blocked += u32::from(blocked);
             slot.cached += u32::from(matches!(event.outcome, Outcome::Cached | Outcome::Stale));
         }
-        let mode = lock(&self.settings).mode;
-        if mode == LogMode::Off || mode == LogMode::Blocked && !blocked {
+        if !lock(&self.settings).wants(event.outcome, event.name.as_str()) {
             return;
         }
         let filter = event.filter;

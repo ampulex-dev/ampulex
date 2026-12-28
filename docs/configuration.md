@@ -75,6 +75,7 @@ inflight = 2048
 
 [log]
 queries = "all"
+exclude = []
 anonymize = false
 full_urls = false
 
@@ -310,6 +311,12 @@ DNS never waits for the disk log. If the disk is so slow that more than 1 MiB of
 
 `tipitid --profile minimal|standard|full` chooses initial limits on the first start. It changes nothing when there
 is a configuration file already. The one of the OpenWrt package contains the minimal limits.
+
+## Query log
+
+`log.queries` is `all`, `blocked` or `off`. Names in `log.exclude` and their subdomains never get an entry, neither for DNS
+queries nor for connections of the proxy, and open panels do not show them either. Counters and charts still count them.
+Entries from before a change stay. `log.anonymize` stores the network of a client instead of its address and device.
 
 ## Panel access
 
