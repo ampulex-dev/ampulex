@@ -252,6 +252,7 @@ A policy named `default` applies to every device without one. Networks are valid
 | `\|\|metrics.` | those with a label `metrics` that another one follows |
 | `-ads1.` | those with this text anywhere |
 | `/^ads?[0-9]*[.-]/` | those that match the regular expression |
+| `\|\|192.0.2.1^` | those whose answer has this address |
 | `@@\|\|example.com^` | an exception; every other rule can have `@@` too |
 
 `$important` makes a rule win over exceptions, and `$badfilter` removes the same rule from its own list. Rules with

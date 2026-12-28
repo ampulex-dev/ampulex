@@ -24,10 +24,10 @@
 use crate::{
     compile::MAX_COMBOS,
     parse::{Rule, Scope},
-    pattern::{Record, Table, written},
+    pattern::{Record, Subject, Table, written},
 };
 use memmap2::Mmap;
-use std::{fmt, fs::File, io, path::Path};
+use std::{fmt, fs::File, io, net::IpAddr, path::Path};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 pub(crate) const MAGIC: [u8; 8] = *b"TIPITISD";
@@ -373,7 +373,7 @@ impl DomainSet {
             *slot = suffix;
             labels += 1;
         }
-        let pattern = self.patterns.lookup(&self.bytes, name, enabled);
+        let pattern = self.patterns.lookup(&self.bytes, name, enabled, Subject::Name);
         for (number, (section, (allow, important))) in self.sections.iter().zip(PRECEDENCE).enumerate() {
             if section.count == 0 && pattern.is_none() {
                 continue;
@@ -397,7 +397,25 @@ impl DomainSet {
         None
     }
 
-    /// The text of the rule that decided about `name`.
+    /// Whether [`Self::lookup_address`] can find anything.
+    pub fn has_address_rules(&self) -> bool {
+        self.patterns.has_addresses()
+    }
+
+    /// The deciding rule for a server with this address, as `||192.0.2.1^`.
+    pub fn lookup_address(&self, address: IpAddr, enabled: u64) -> Option<Hit> {
+        if !self.has_address_rules() {
+            return None;
+        }
+        let text = address.to_canonical().to_string();
+        let found = self.patterns.lookup(&self.bytes, text.as_bytes(), enabled, Subject::Address);
+        let (index, record) = found?;
+        let (allow, important) = PRECEDENCE[record.section];
+        let (lists, pattern) = (record.lists & enabled, Some(index as u32));
+        Some(Hit { allow, important, scope: Scope::Pattern, lists, offset: 0, pattern })
+    }
+
+    /// The text of the rule that decided about `name`, which may be an address.
     pub fn rule(&self, hit: &Hit, name: &str) -> String {
         // The number means another rule if the set was replaced meanwhile.
         let is_same = |index: &usize| self.patterns.matches(&self.bytes, *index, name.as_bytes());

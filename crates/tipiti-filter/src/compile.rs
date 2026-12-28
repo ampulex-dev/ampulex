@@ -941,6 +941,39 @@ mod tests {
     }
 
     #[test]
+    fn addresses_have_rules_of_their_own() {
+        let set = compile(&[
+            "||7.7.7.7*\n||2001:db9::*\n||51.*\n||1.2.3.4^\n||5.6.7.\n@@||5.6.7.8^\n||2001:db8::1^\n/^9\\.9\\.9\\.[1-3]$/\n/^[0-9]+[.]/\n||a.com^",
+            "||1.2.3.4^",
+        ]);
+        for (address, expected, lists) in [
+            ("1.2.3.4", Some("||1.2.3.4^"), 0b11),
+            ("::ffff:1.2.3.4", Some("||1.2.3.4^"), 0b11),
+            ("1.2.3.40", None, 0),
+            ("5.6.7.9", Some("||5.6.7."), 0b01),
+            ("15.6.7.9", None, 0),
+            ("5.6.7.8", Some("@@||5.6.7.8^"), 0b01),
+            ("2001:db8::1", Some("||2001:db8::1^"), 0b01),
+            ("2001:db8::10", None, 0),
+            ("9.9.9.2", Some(r"/^9\.9\.9\.[1-3]$/"), 0b01),
+            ("9.9.9.9", None, 0),
+            ("7.7.7.70", Some("||7.7.7.7*"), 0b01),
+            ("2001:db9::5", Some("||2001:db9::*"), 0b01),
+            ("51.1.2.3", None, 0),
+        ] {
+            let ip: std::net::IpAddr = address.parse().unwrap();
+            let hit = set.lookup_address(ip, ALL);
+            let rule = hit.map(|hit| set.rule(&hit, &ip.to_canonical().to_string()));
+            assert_eq!(rule.as_deref(), expected, "{address}");
+            assert_eq!(hit.map_or(0, |hit| hit.lists), lists, "{address}");
+        }
+        assert_eq!(rule(&set, "5.6.7.in-addr.arpa", ALL).as_deref(), Some("/^[0-9]+[.]/"), "a name");
+        assert_eq!(rule(&set, "51.la", ALL).as_deref(), Some("||51."), "a name");
+        assert!(set.has_address_rules());
+        assert!(!compile(&["||a.com^\n-ads1.\n/^[0-9]+[.]/"]).has_address_rules());
+    }
+
+    #[test]
     fn a_list_can_have_only_so_many_regular_expressions() {
         for (text, applied, skipped) in [
             ((0..MAX_REGEXES + 5).map(|n| format!("/^a{n}[.]/\n")).collect::<String>(), MAX_REGEXES, 5),

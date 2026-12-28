@@ -30,7 +30,12 @@ fuzz_target!(|list: &[u8]| {
         parse_line(line, |rule| {
             // Another line may have cancelled the rule, and what a regular
             // expression matches is not known here.
-            if has_badfilter || rule.domain.starts_with('/') {
+            // The same goes for rules that are for addresses.
+            let is_address = |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b'*' | b'|' | b'^');
+            let is_for_addresses = rule.domain.contains("::")
+                || rule.domain.matches(':').count() > 1
+                || rule.domain.bytes().all(is_address);
+            if has_badfilter || is_for_addresses || rule.domain.starts_with('/') {
                 return;
             }
             let mut name = rule.domain.to_ascii_lowercase();
