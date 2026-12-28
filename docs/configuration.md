@@ -189,8 +189,8 @@ A mail server that uses DNS blocklists needs their zones there, such as `zen.spa
 address like `127.0.0.2`, and without it every sender looks clean.
 
 The query log shows a refused name as blocked, with the address. `0.0.0.0` or `::` usually means that the upstream server
-blocked the name. Exceptions to blocking and a pause do not turn this
-off. Addresses of Tailscale (`100.64.0.0/10`) count as local, too. The protection cannot know which public IPv6 addresses belong to your network.
+blocked the name. Exceptions to blocking and a pause do not turn this off. Addresses of Tailscale (`100.64.0.0/10`) count
+as local, too. The protection cannot know which public IPv6 addresses belong to your network.
 
 `dns.block.mode` is `null` (`0.0.0.0` and `::`), `nxdomain`, `nodata`, `refused` or `address` with `addresses`.
 
