@@ -2,8 +2,8 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
-    path::Path,
+    io::{self, Seek, Write},
+    path::{Path, PathBuf},
 };
 
 fn replace(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
@@ -14,14 +14,24 @@ fn replace(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     let _ = fs::remove_file(&temporary);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
+    // Who may read a public file is up to whoever set up the one in place.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(if private { 0o600 } else { 0o644 });
-    }
+    let kept = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let found = fs::metadata(path).ok().filter(|_| !private);
+        let kept = found.map(|file| fs::Permissions::from_mode(file.permissions().mode() & 0o777));
+        let fresh = if private { 0o600 } else { 0o644 };
+        options.mode(kept.as_ref().map_or(fresh, PermissionsExt::mode));
+        kept
+    };
     #[cfg(not(unix))]
     let _ = private;
     let result = options.open(&temporary).and_then(|mut file| {
+        // The mode at creation loses the bits of the umask.
+        #[cfg(unix)]
+        if let Some(permissions) = kept {
+            file.set_permissions(permissions)?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -33,11 +43,71 @@ fn replace(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     result
 }
 
-/// Replaces a file atomically.
+/// Where the symbolic links at `path` lead, also to a file that is not there.
+fn link_target(path: &Path) -> PathBuf {
+    let mut path = path.to_owned();
+    // The system gives up after some links too, so a circle ends.
+    for _ in 0..40 {
+        let Ok(target) = fs::read_link(&path) else { break };
+        path = path.parent().unwrap_or(Path::new("")).join(target);
+    }
+    path
+}
+
+/// A file whose content can be replaced where it is.
+trait InPlace: Write + Seek {
+    /// Cuts the file off and waits until the disk has it.
+    fn finish(&mut self, length: u64) -> io::Result<()>;
+}
+
+impl InPlace for File {
+    fn finish(&mut self, length: u64) -> io::Result<()> {
+        self.set_len(length)?;
+        self.sync_all()
+    }
+}
+
+/// Writes `new` over `old`, and puts `old` back if that fails.
+fn overwrite(file: &mut impl InPlace, old: &[u8], new: &[u8]) -> io::Result<()> {
+    fn put(file: &mut impl InPlace, bytes: &[u8]) -> io::Result<()> {
+        file.rewind()?;
+        file.write_all(bytes)?;
+        file.finish(bytes.len() as u64)
+    }
+    // Nothing is cut off before the new content is there, so the old one still
+    // has its room on a full disk.
+    put(file, new).inspect_err(|_| {
+        let _ = put(file, old);
+    })
+}
+
+/// Writes into the existing file after its replacement was `refused`, if the
+/// error says that only replacing is impossible, as for a single file mounted
+/// into a container. Others, such as a full disk, could leave half a file.
+fn write_in_place(path: &Path, bytes: &[u8], refused: io::Error) -> io::Result<()> {
+    use io::ErrorKind::{CrossesDevices, PermissionDenied, ReadOnlyFilesystem, ResourceBusy};
+    if !matches!(refused.kind(), ResourceBusy | PermissionDenied | ReadOnlyFilesystem | CrossesDevices) {
+        return Err(refused);
+    }
+    // Without the old content, a failed write could not be undone.
+    let Ok(old) = fs::read(path) else { return Err(refused) };
+    let Ok(mut file) = OpenOptions::new().write(true).open(path) else { return Err(refused) };
+    overwrite(&mut file, &old, bytes)
+}
+
+/// Replaces a file atomically; a symbolic link to it stays one, and on Unix
+/// the file keeps its mode. A file that cannot be replaced is written where it
+/// is. An error from behind a link names where it leads.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    replace(path, bytes, false).or_else(|error| {
-        // A single file mounted into a container cannot be replaced by rename.
-        if path.is_file() { File::create(path)?.write_all(bytes) } else { Err(error) }
+    let target = link_target(path);
+    let written = replace(&target, bytes, false);
+    let written = written.or_else(|refused| write_in_place(&target, bytes, refused));
+    written.map_err(|error| {
+        if target == path {
+            return error;
+        }
+        let context = format!("{} links to {}: {error}", path.display(), target.display());
+        io::Error::new(error.kind(), context)
     })
 }
 
@@ -120,6 +190,134 @@ mod tests {
         release_start(&file, 3 << 18);
         let left = file.metadata().unwrap();
         assert_eq!((left.len(), left.blocks() * 512), (1 << 20, 1 << 18), "size and space in memory");
+    }
+
+    /// A new directory for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("tipiti-files-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn only_a_refused_replacement_leads_to_writing_in_place() {
+        use io::ErrorKind::*;
+        let directory = scratch("refused");
+        let path = directory.join("tipiti.toml");
+        for (kind, is_written) in [
+            (ResourceBusy, true),
+            (PermissionDenied, true),
+            (ReadOnlyFilesystem, true),
+            (CrossesDevices, true),
+            (StorageFull, false),
+            (QuotaExceeded, false),
+            (Other, false),
+        ] {
+            fs::write(&path, "the old and longer content").unwrap();
+            let result = write_in_place(&path, b"new", kind.into());
+            let expected = if is_written { "new" } else { "the old and longer content" };
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected, "content after {kind:?}");
+            assert_eq!(result.map_err(|e| e.kind()).err(), (!is_written).then_some(kind), "{kind:?}");
+        }
+        fs::remove_file(&path).unwrap();
+        let result = write_in_place(&path, b"new", PermissionDenied.into());
+        assert!(result.is_err() && !path.exists(), "a missing file after a refusal: {result:?}");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A file on a disk with room for `room` bytes.
+    struct FullDisk {
+        content: io::Cursor<Vec<u8>>,
+        room: usize,
+    }
+
+    impl Write for FullDisk {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let free = self.room.saturating_sub(self.content.position() as usize);
+            if free == 0 && !bytes.is_empty() {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.content.write(&bytes[..free.min(bytes.len())])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for FullDisk {
+        fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+            self.content.seek(position)
+        }
+    }
+
+    impl InPlace for FullDisk {
+        fn finish(&mut self, length: u64) -> io::Result<()> {
+            self.content.get_mut().truncate(length as usize);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_write_in_place_puts_the_old_content_back() {
+        for (new, room) in [("a much longer content", 12), ("short", 12), ("longer than it", 20)] {
+            let old = b"old content.";
+            let mut file = FullDisk { content: io::Cursor::new(old.to_vec()), room };
+            let result = overwrite(&mut file, old, new.as_bytes());
+            let fits = new.len() <= room;
+            assert_eq!(result.is_ok(), fits, "{new:?} with room for {room} bytes: {result:?}");
+            let expected = if fits { new.as_bytes() } else { old };
+            assert_eq!(file.content.into_inner(), expected, "content, room for {room} bytes");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symbolic_link_stays_one() {
+        let directory = scratch("link");
+        fs::create_dir(directory.join("real")).unwrap();
+        let link = directory.join("tipiti.toml");
+        std::os::unix::fs::symlink("real/config", &link).unwrap();
+        for content in ["created through the link", "replaced"] {
+            write_atomic(&link, content.as_bytes()).unwrap();
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink(), "the link is a file now");
+            assert_eq!(fs::read_to_string(directory.join("real/config")).unwrap(), content);
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_error_behind_a_link_names_where_it_leads() {
+        let directory = scratch("link-error");
+        let (link, target) = (directory.join("tipiti.toml"), directory.join("missing/config"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = write_atomic(&link, b"new").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let expected = format!("{} links to {}: ", link.display(), target.display());
+        assert!(error.to_string().starts_with(&expected), "{error} | expected to start with: {expected}");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_replaced_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = scratch("mode");
+        let path = directory.join("tipiti.toml");
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        // The last has bits that the usual umask takes from new files.
+        for wanted in [0o600, 0o640, 0o664] {
+            fs::write(&path, "old").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(wanted)).unwrap();
+            write_atomic(&path, b"new").unwrap();
+            assert_eq!(mode(), wanted, "mode {:o} | expected: {wanted:o}", mode());
+            fs::remove_file(&path).unwrap();
+        }
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(mode() & !0o644, 0, "mode of a new file: {:o} | expected: at most 644", mode());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
