@@ -2,8 +2,13 @@
 # Runs the OpenWrt service in an OpenWrt container: boot, upgrade, new
 # settings, crash and stop. Needs Docker.
 #
-#   packaging/openwrt/test-service.sh <static x86-64 tipitid>
+#   packaging/openwrt/test-service.sh <static tipitid for this processor>
 set -eu
+case $(uname -m) in
+    x86_64) system=openwrt/rootfs:x86-64 ;;
+    aarch64) system=openwrt/rootfs:armsr-armv8 ;;
+    *) echo "invalid processor: $(uname -m) | expected: x86_64 or aarch64"; exit 1 ;;
+esac
 tipitid=$(realpath "$1")
 files=$(realpath "$(dirname "$0")")/tipiti/files
 container=
@@ -13,7 +18,7 @@ cleanup() {
     [ -z "$image" ] || docker rmi "$image" >/dev/null
 }
 trap cleanup EXIT
-container=$(docker run -d --privileged openwrt/rootfs:x86-64 sleep infinity)
+container=$(docker run -d --privileged "$system" sleep infinity)
 docker cp -q "$tipitid" "$container:/usr/bin/tipitid"
 docker cp -q "$files/tipitid.init" "$container:/etc/init.d/tipitid"
 docker cp -q "$files" "$container:/etc/tipiti"

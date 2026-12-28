@@ -13,8 +13,9 @@ load=${3:+$(realpath "$3")}
 work=$(mktemp -d)
 failures=0
 daemon=
+daemons=
 
-stop() { [ -z "$daemon" ] || { kill "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; daemon=; }; }
+stop() { for pid in $daemons; do kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; done; daemons=; }
 trap stop EXIT
 
 budget() { # <description> <used> <limit> <unit>
@@ -32,7 +33,7 @@ resident() { for pid in $(tree "$daemon"); do awk '/^VmRSS/ {print $2}' "/proc/$
 written() { for pid in $(tree "$daemon"); do awk '/^write_bytes/ {print $2}' "/proc/$pid/io"; done | awk '{s += $1} END {print s + 0}'; }
 api() {
     token=$(sed 's/.*"token":"\([^"]*\)".*/\1/' "$1/data/local.json")
-    curl -s -H "Authorization: Bearer $token" "http://127.0.0.1:8053/api/v1$2"
+    curl -s -H "Authorization: Bearer $token" "http://127.0.0.1:$panel_port/api/v1$2"
 }
 
 awk 'BEGIN { srand(7); for (n = 0; n < 500000; n++) printf "||%x-%d.ads%d.example^\n", int(rand() * 1e9), n, n % 9973 }' > "$work/list.txt"
@@ -40,19 +41,20 @@ awk 'BEGIN { srand(7); for (n = 0; n < 500000; n++) printf "||%x-%d.ads%d.exampl
 awk 'BEGIN { for (n = 0; n < 60000; n++) print n % 2 ? "/ads/" n "/banner*.js$script,third-party" : "site" n ".example##.ad-" n }' >> "$work/list.txt"
 { for n in $(seq 1 400); do echo "host$n.example"; done; awk 'NR <= 500000 && NR % 5000 == 1 { gsub(/[|^]/, ""); print }' "$work/list.txt"; } > "$work/names.txt"
 
-run() { # <name> <program> <extra configuration>
-    stop
+run() { # <name> <program> <extra configuration> [offset of its ports]
+    dns_port=$((5453 + ${4:-0})) panel_port=$((8053 + ${4:-0}))
     directory=$work/$1
     mkdir "$directory"
     cat > "$directory/tipiti.toml" <<TOML
 [dns]
 bind = ["127.0.0.1"]
-port = 5453
+port = $dns_port
 [[dns.record]]
 name = "*.example"
 value = "192.0.2.1"
 [panel]
 bind = ["127.0.0.1"]
+port = $panel_port
 [[filter.list]]
 id = "bench"
 url = "$work/list.txt"
@@ -60,6 +62,7 @@ $3
 TOML
     "$2" --config "$directory/tipiti.toml" --data "$directory/data" 2> "$directory/log" &
     daemon=$!
+    daemons="$daemons $daemon"
     for _ in $(seq 1 150); do
         api "$directory" /status 2>/dev/null | grep -q '"blocked_domains":500000' && break
         kill -0 "$daemon" || { cat "$directory/log"; exit 1; }
@@ -70,7 +73,7 @@ TOML
         sleep 0.2
     done ;; esac
     api "$directory" /status | grep -q '"blocked_domains":500000' || { echo "$1 did not start"; cat "$directory/log"; exit 1; }
-    [ -z "$load" ] || echo "         $1: $("$load" 127.0.0.1:5453 "$work/names.txt" 5 32)"
+    [ -z "$load" ] || echo "         $1: $("$load" 127.0.0.1:$dns_port "$work/names.txt" 5 32)"
     sleep 5
 }
 
@@ -86,6 +89,7 @@ startup() { # <program>: CPU time of the first two seconds without lists, in ms
     printf '[dns]\nbind = ["127.0.0.1"]\nport = 5453\n[panel]\nbind = ["127.0.0.1"]\n[filter]\nlist = []\n' > "$directory/tipiti.toml"
     "$1" --config "$directory/tipiti.toml" --data "$directory/data" 2> "$directory/log" &
     daemon=$!
+    daemons=$daemon
     sleep 2
     kill -0 "$daemon" || { cat "$directory/log"; exit 1; }
     used=$(cat "/proc/$daemon/task/"*/schedstat | awk '{s += $1} END {print int(s / 1e6 + 0.999)}')
@@ -94,15 +98,19 @@ startup() { # <program>: CPU time of the first two seconds without lists, in ms
 startup "$minimal"
 budget "minimal: CPU time at startup" "$used" 40 ms
 
-for name in minimal standard; do
-    eval "program=\$$name"
-    run "$name" "$program" ""
-    [ "$name" = minimal ] && limit=40 || limit=60
-    budget "$name: resident memory, 500k domains" "$(resident)" "$limit" MiB
-    before=$(written)
-    sleep 30
-    budget "$name: disk writes in 30 idle seconds" "$(($(written) - before))" 0 bytes
-done
+run minimal "$minimal" "" 0
+minimal_daemon=$daemon
+budget "minimal: resident memory, 500k domains" "$(resident)" 40 MiB
+run standard "$standard" "" 1
+standard_daemon=$daemon
+budget "standard: resident memory, 500k domains" "$(resident)" 60 MiB
+daemon=$minimal_daemon; minimal_written=$(written)
+daemon=$standard_daemon; standard_written=$(written)
+sleep 30
+budget "standard: disk writes in 30 idle seconds" "$(($(written) - standard_written))" 0 bytes
+daemon=$minimal_daemon
+budget "minimal: disk writes in 30 idle seconds" "$(($(written) - minimal_written))" 0 bytes
+stop
 
 run full "$standard" '[proxy]
 enabled = true

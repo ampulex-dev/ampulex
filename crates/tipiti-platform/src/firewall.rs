@@ -12,8 +12,9 @@ use std::{
 };
 use tipiti_protocol::net::{Cidr, is_interface_name, parse_mac};
 
-/// How long the redirection survives without [`Firewall::apply`].
-pub const EXPIRY_SECONDS: u32 = 5;
+/// How long the redirection survives without [`Firewall::apply`]. `gateway.sh`
+/// tests the real time; the tests here would only wait longer with it.
+pub const EXPIRY_SECONDS: u32 = if cfg!(test) { 1 } else { 5 };
 const TABLE: &str = "inet tipiti";
 /// The set of interfaces in [`TABLE`] whose entries expire.
 const ACTIVE: &str = "active";
@@ -326,6 +327,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Waits for these tenths of the time after which rules expire.
+    #[cfg(target_os = "linux")]
+    fn wait_tenths(count: u32) {
+        std::thread::sleep(std::time::Duration::from_secs(EXPIRY_SECONDS.into()) * count / 10);
+    }
+
     /// Needs root and nftables, as in the development container.
     #[cfg(target_os = "linux")]
     #[test]
@@ -337,11 +344,11 @@ mod tests {
         assert_eq!(renew().unwrap_err().kind(), io::ErrorKind::NotFound, "there is no table yet");
         firewall.apply(plan.clone()).unwrap();
         for _ in 0..4 {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            wait_tenths(4);
             renew().unwrap();
         }
-        assert!(plan.interfaces.iter().all(|name| list().contains(name)), "after 8 s: {}", list());
-        std::thread::sleep(std::time::Duration::from_secs(u64::from(EXPIRY_SECONDS) + 1));
+        assert!(plan.interfaces.iter().all(|name| list().contains(name)), "renewed: {}", list());
+        wait_tenths(12);
         assert!(!list().contains("br-lan"), "expired: {}", list());
         // Also when the entries are gone, but not the set.
         renew().unwrap();
@@ -356,11 +363,11 @@ mod tests {
         let Some(mut firewall) = Firewall::open() else { return };
         firewall.apply(plan()).unwrap();
         for _ in 0..3 {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            wait_tenths(4);
             // What `renew` does when the kernel refuses the message.
             nft(&renewal(&plan())).unwrap();
         }
-        assert!(list().contains("br-lan"), "after 6 s: {}", list());
+        assert!(list().contains("br-lan"), "renewed: {}", list());
     }
 
     /// Needs root and nftables, as in the development container.
@@ -384,11 +391,11 @@ mod tests {
         let Some(mut firewall) = Firewall::open() else { return };
         firewall.apply(plan()).unwrap();
         for _ in 0..3 {
-            std::thread::sleep(std::time::Duration::from_secs(3));
+            wait_tenths(5);
             assert!(list().contains("br-lan"), "renewed rules stay");
             firewall.apply(plan()).unwrap();
         }
-        std::thread::sleep(std::time::Duration::from_secs(u64::from(EXPIRY_SECONDS) + 1));
+        wait_tenths(12);
         assert!(!list().contains("br-lan"), "expired: {}", list());
         drop(firewall);
         assert!(list().is_empty(), "nothing is left after the owner is gone");

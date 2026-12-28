@@ -2,6 +2,11 @@
 # Checks that the linker packed the relocations of a musl build, which it skips
 # with no more than a warning:  packaging/test-relocations.sh <tipitid>
 set -eu
+# Rust links static programs for ARM64 to a fixed address, without relocations.
+if readelf -hW "$1" | grep -q 'Type: *EXEC'; then
+    echo "ok: the program has a fixed address and needs no relocations"
+    exit
+fi
 sections=$(readelf -SW "$1")
 if ! echo "$sections" | grep -q ' \.relr\.dyn '; then
     echo "FAILED: relocations of $1 | expected: a section .relr.dyn | received:"

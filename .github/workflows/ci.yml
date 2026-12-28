@@ -16,19 +16,32 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# Only main saves its cache, because those of pull requests would push it out.
 jobs:
-  panel:
+  checks:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      - run: bun install --frozen-lockfile
-        working-directory: ui
-      - run: bun run check && bun test && bun run build
+      - name: The panel
+        run: bun install --frozen-lockfile && bun run check && bun test && bun run build
         working-directory: ui
       - name: The TypeScript types match the API description
         run: bun run api && git diff --exit-code
         working-directory: ui
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo clippy -p tipitid --no-default-features --all-targets --locked
+      - name: The API description matches the Rust types
+        run: |
+          cargo run -q -p tipiti-protocol --example openapi --features openapi > openapi.json
+          diff openapi.json crates/tipiti-protocol/openapi.json
+      - name: The permissive protocol crate uses no other Tipiti crate
+        run: '! cargo tree -p tipiti-protocol --all-features -e normal | grep -E "tipiti-(policy|filter|dns|ca|proxy|rewrite|platform|api)|tipitid"'
 
   test:
     strategy:
@@ -39,39 +52,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked
-
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked
-      - run: cargo clippy -p tipitid --no-default-features --all-targets --locked
-      - name: The API description matches the Rust types
-        run: |
-          cargo run -q -p tipiti-protocol --example openapi --features openapi > openapi.json
-          diff openapi.json crates/tipiti-protocol/openapi.json
-      - name: The permissive protocol crate uses no other Tipiti crate
-        run: '! cargo tree -p tipiti-protocol --all-features -e normal | grep -E "tipiti-(policy|filter|dns|ca|proxy|rewrite|platform|api)|tipitid"'
-      - name: Transparent mode and privilege separation
-        run: |
-          cargo build -p tipitid --locked
-          sudo apt-get install -y -q nftables iproute2
-          sudo crates/tipitid/tests/gateway.sh target/debug/tipitid
+      # With the programs that the tests above have built.
       - name: Tests that need root
-        run: cargo test -p tipiti-platform --locked
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get install -y -q nftables iproute2
+          tests=$(cargo test --workspace --locked --no-run --message-format=json |
+            jq -r 'select(.profile.test and .target.name == "tipiti_platform") | .executable')
+          sudo "${tests:?expected: the tests of tipiti-platform}"
+      - name: Transparent mode and privilege separation
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo crates/tipitid/tests/gateway.sh target/debug/tipitid
 
-  licenses:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-
-  budgets:
+  release:
     strategy:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
@@ -80,16 +76,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: bun install --frozen-lockfile && bun run build
         working-directory: ui
-      - run: |
-          # At the same time, because linking uses one core. The option for aws-lc
-          # differs, and in one directory each build would compile it again.
-          AWS_LC_SYS_NO_JITTER_ENTROPY=1 cargo build --release --locked -p tipitid --no-default-features --target-dir target/minimal &
-          cargo build --release --locked -p tipitid
-          cargo build --release --locked -p tipiti-dns --example load
+      - name: Build
+        run: |
+          # The minimal build is the one for routers, with musl. At the same
+          # time, because linking uses one core.
+          machine=$(uname -m)
+          sudo apt-get install -y -q musl-tools
+          rustup target add "$machine-unknown-linux-musl"
+          cargo build --release --locked -p tipitid &
+          env "CC_${machine}_unknown_linux_musl=musl-gcc" AWS_LC_SYS_NO_JITTER_ENTROPY=1 \
+            cargo build --release --locked -p tipitid --no-default-features --target "$machine-unknown-linux-musl" --target-dir target/minimal
           wait $!
-          bench/budgets.sh target/release/tipitid target/minimal/release/tipitid target/release/examples/load
+          cargo build --release --locked -p tipiti-dns --example load
+          mv "target/minimal/$machine-unknown-linux-musl/release/tipitid" minimal-tipitid
+      - name: The relocations of the build for routers are packed
+        run: packaging/test-relocations.sh minimal-tipitid
+      - name: Budgets
+        run: bench/budgets.sh target/release/tipitid minimal-tipitid target/release/examples/load
+      - name: The OpenWrt service boots, upgrades, reloads and recovers
+        run: packaging/openwrt/test-service.sh minimal-tipitid
 
   image:
     runs-on: ubuntu-latest
@@ -98,21 +107,3 @@ jobs:
       - run: docker build -f packaging/Dockerfile -t tipiti .
       - name: The container answers and separates its processes
         run: packaging/test-image.sh tipiti
-
-  openwrt:
-    runs-on: ubuntu-latest
-    env:
-      TARGET: x86_64-unknown-linux-musl
-      CC_x86_64_unknown_linux_musl: musl-gcc
-      AWS_LC_SYS_NO_JITTER_ENTROPY: 1
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: |
-          sudo apt-get install -y -q musl-tools
-          rustup target add "$TARGET"
-          cargo build --release --locked -p tipitid --no-default-features --target "$TARGET"
-      - name: The relocations are packed
-        run: packaging/test-relocations.sh "target/$TARGET/release/tipitid"
-      - name: The service boots, upgrades, reloads and recovers
-        run: packaging/openwrt/test-service.sh "target/$TARGET/release/tipitid"
