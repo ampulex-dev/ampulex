@@ -2,6 +2,7 @@
 //! daemon itself, so updates work even when this machine uses Tipiti for DNS.
 
 use crate::store::{Limits, Stored, store};
+use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::{Request, Response, StatusCode, Uri, body::Incoming, client::conn::http1};
@@ -13,6 +14,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tipiti_protocol::net::without_login;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -87,9 +89,11 @@ pub async fn fetch(
     limits: Limits,
     path: &Path,
 ) -> Result<Fetched, String> {
-    let mut uri: Uri = url.parse().map_err(|_| format!("invalid URL: {url:?}"))?;
+    let mut uri: Uri = url.parse().map_err(|_| format!("invalid URL: {:?}", without_login(url)))?;
+    let original = uri.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let response = timeout(STALL, request(lookup, tls, &uri, validators))
+        let login = authorization(&original, &uri);
+        let response = timeout(STALL, request(lookup, tls, &uri, login, validators))
             .await
             .map_err(|_| format!("{} did not answer in time", uri.host().unwrap_or_default()))??;
         match response.status() {
@@ -105,15 +109,89 @@ pub async fn fetch(
     Err("too many redirects".into())
 }
 
+/// `%40` and the like as the bytes that they stand for.
+fn percent_decoded(text: &str) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let digit = |at: usize| after.get(at).and_then(|d| char::from(*d).to_digit(16));
+        match (byte, digit(0), digit(1)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                rest = &after[2..];
+            }
+            _ => {
+                decoded.push(byte);
+                rest = after;
+            }
+        }
+    }
+    decoded
+}
+
+/// The `Authorization` header for a request `to` an address, from the user and
+/// password of the `original` one. They are for its server only.
+fn authorization(original_uri: &Uri, to_uri: &Uri) -> Option<String> {
+    let (original, to) = (original_uri.authority()?, to_uri.authority()?);
+    let (login, _) = original.as_str().rsplit_once('@')?;
+    // The usual port of a scheme is the same server with and without its number.
+    // So is the one of HTTPS after a redirect from that of HTTP.
+    let port = |of: &Uri| {
+        let usual = if of.scheme_str() == Some("https") { 443 } else { 80 };
+        of.port_u16().filter(|port| *port != usual)
+    };
+    let is_same_server =
+        original.host().eq_ignore_ascii_case(to.host()) && port(original_uri) == port(to_uri);
+    if !is_same_server {
+        return None;
+    }
+    let mut login = percent_decoded(login);
+    if !login.contains(&b':') {
+        login.push(b':');
+    }
+    Some(format!("Basic {}", BASE64_STANDARD.encode(login)))
+}
+
+/// A path without its `.` and `..` parts.
+fn without_dots(path: &str) -> String {
+    let mut kept = Vec::new();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part != "." && part != ".." {
+            kept.push(part);
+            continue;
+        }
+        // The first one is the empty part before the leading slash.
+        if part == ".." && kept.len() > 1 {
+            kept.pop();
+        }
+        if parts.peek().is_none() {
+            kept.push("");
+        }
+    }
+    kept.join("/")
+}
+
 fn redirect(from: &Uri, location: &str) -> Result<Uri, String> {
-    let invalid = || format!("invalid redirect: {location:?}");
+    let invalid = || format!("invalid redirect: {:?}", without_login(location));
     let (scheme, authority) = (from.scheme_str().unwrap_or("https"), from.authority().ok_or_else(invalid)?);
-    let target: Uri = if let Some(rest) = location.strip_prefix("//") {
+    let reference = location.split('#').next().unwrap_or_default();
+    let has_scheme = reference.split_once(':').is_some_and(|(start, _)| !start.contains(['/', '?']));
+    let target: Uri = if has_scheme {
+        reference.parse()
+    } else if let Some(rest) = reference.strip_prefix("//") {
         format!("{scheme}://{rest}").parse()
-    } else if location.starts_with('/') {
-        format!("{scheme}://{authority}{location}").parse()
     } else {
-        location.parse()
+        let (path, query) = reference.split_at(reference.find('?').unwrap_or(reference.len()));
+        let path = match path {
+            "" => from.path().to_owned(),
+            _ if path.starts_with('/') => path.to_owned(),
+            _ => {
+                let directory = from.path().rsplit_once('/').map_or("", |(directory, _)| directory);
+                without_dots(&format!("{directory}/{path}"))
+            }
+        };
+        format!("{scheme}://{authority}{path}{query}").parse()
     }
     .map_err(|_| invalid())?;
     // Losing encryption on the way would let anyone on the path edit the list.
@@ -127,6 +205,7 @@ async fn request(
     lookup: &impl Lookup,
     tls: &TlsConnector,
     uri: &Uri,
+    login: Option<String>,
     validators: &Validators,
 ) -> Result<Response<Incoming>, String> {
     let secure = uri.scheme_str() == Some("https");
@@ -141,9 +220,12 @@ async fn request(
     let stream = tipiti_dns::transport::connect_any(&addresses).await.map_err(|e| e.to_string())?;
     limit_backlog(&stream);
     let mut request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
-        .header("host", authority.as_str())
+        .header("host", authority.as_str().rsplit_once('@').map_or(authority.as_str(), |(_, host)| host))
         .header("user-agent", concat!("tipiti/", env!("CARGO_PKG_VERSION")))
         .header("accept-encoding", "gzip");
+    if let Some(login) = login {
+        request = request.header("authorization", login);
+    }
     if let Some(etag) = &validators.etag {
         request = request.header("if-none-match", etag);
     }
@@ -226,6 +308,10 @@ mod tests {
         }
     }
 
+    /// Answers only with the login of `ana` for a path under `/private`, and only
+    /// if `Host` has no user.
+    const LOGIN: &str = "authorization: Basic YW5hOnBAc3M=\r\n";
+
     /// Serves canned responses by path; returns the port.
     async fn server(responses: &'static [(&'static str, &'static str)]) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -238,6 +324,10 @@ mod tests {
                 let request = String::from_utf8_lossy(&request[..length]).into_owned();
                 let path = request.split(' ').nth(1).unwrap();
                 let mut response = responses.iter().find(|(p, _)| *p == path).unwrap().1;
+                let has_clean_host = !request.lines().any(|l| l.starts_with("host: ") && l.contains('@'));
+                if path.starts_with("/private") && !(request.contains(LOGIN) && has_clean_host) {
+                    response = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n";
+                }
                 if request.contains("if-none-match: \"v1\"") {
                     response = "HTTP/1.1 304 Not Modified\r\n\r\n";
                 }
@@ -305,6 +395,72 @@ mod tests {
         ] {
             let error = get(port, path, Validators::default(), limit).await.0.unwrap_err();
             assert!(error.contains(expected), "{path}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_in_the_address_is_sent_as_basic_authentication() {
+        let port = server(&[
+            ("/private/old", "HTTP/1.1 302 Found\r\nlocation: new\r\ncontent-length: 0\r\n\r\n"),
+            ("/private/new", "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n||ads.x^\n"),
+        ])
+        .await;
+        let file = std::env::temp_dir().join(format!("tipiti-fetch-{port}-login.gz"));
+        let url = format!("http://ana:p%40ss@list.example:{port}/private/old");
+        let limits = Limits { text: 100, file: u64::MAX };
+        let none = Validators::default();
+        let result = fetch(&LoopbackLookup, &tls_connector(), &url, &none, limits, &file).await;
+        let _ = std::fs::remove_file(file);
+        assert!(matches!(result, Ok(Fetched::Saved(..))), "{result:?}");
+    }
+
+    #[test]
+    fn a_login_goes_to_its_own_server_only() {
+        let original: Uri = "https://ana:secret@a.example/list".parse().unwrap();
+        for (to, is_sent) in [
+            ("https://a.example/other", true),
+            ("https://A.Example/other", true),
+            ("https://b.example/list", false),
+            ("https://a.example.b.example/list", false),
+            ("https://a.example:8443/list", false),
+            ("https://a.example:443/new", true),
+            ("https://a.example:80/new", false),
+        ] {
+            let sent = authorization(&original, &to.parse().unwrap());
+            assert_eq!(sent.is_some(), is_sent, "login to {to}: {sent:?}");
+        }
+        // From plain HTTP on to HTTPS.
+        let plain: Uri = "http://ana:secret@a.example:80/list".parse().unwrap();
+        assert!(authorization(&plain, &"https://a.example/list".parse().unwrap()).is_some());
+        let without: Uri = "https://a.example/list".parse().unwrap();
+        assert_eq!(authorization(&without, &without), None);
+    }
+
+    #[test]
+    fn errors_name_no_password() {
+        let from: Uri = "https://a.example/x".parse().unwrap();
+        for location in
+            ["http://ana:secret@a.example/y", "https://ana:sec ret@a.example/y", "//ana:sec ret@a.example/y"]
+        {
+            let error = redirect(&from, location).unwrap_err();
+            assert!(!error.contains("sec") && error.contains("a.example/y"), "{error}");
+        }
+    }
+
+    #[test]
+    fn relative_redirects_start_at_the_current_path() {
+        let from: Uri = "https://a.example/lists/dns/x.txt?v=1".parse().unwrap();
+        for (location, expected) in [
+            ("y.txt", "https://a.example/lists/dns/y.txt"),
+            ("./y.txt?v=2", "https://a.example/lists/dns/y.txt?v=2"),
+            ("../y.txt", "https://a.example/lists/y.txt"),
+            ("../../../y.txt", "https://a.example/y.txt"),
+            ("..", "https://a.example/lists/"),
+            ("?v=2", "https://a.example/lists/dns/x.txt?v=2"),
+            ("/y.txt#top", "https://a.example/y.txt"),
+            ("y.txt?from=http://b.example/", "https://a.example/lists/dns/y.txt?from=http://b.example/"),
+        ] {
+            assert_eq!(redirect(&from, location).unwrap().to_string(), expected, "{location}");
         }
     }
 

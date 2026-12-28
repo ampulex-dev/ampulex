@@ -19,12 +19,19 @@ use tipiti_filter::{Compiler, DomainSet, PARSER_REVISION};
 use tipiti_protocol::{
     api::ListStatus,
     config::{Config, ListConfig, ListKind},
+    net::is_web_address,
 };
 use tokio::sync::Notify;
 use tokio_rustls::TlsConnector;
 
 const FIRST_RETRY: u64 = 60;
+/// For a list without any version yet, such as right after the first start when
+/// the network is not there.
+const FIRST_DOWNLOAD_RETRY: u64 = 5;
 const MAX_RETRY: u64 = 6 * 3600;
+/// Longest sleep of the update task. Timers follow the time that passed, not the
+/// clock, which a machine without a battery gets only after the network is up.
+const MAX_SLEEP: u64 = 3600;
 /// Free memory that lists on a RAM disk leave to everything else.
 const RESERVE: u64 = 4 << 20;
 
@@ -98,8 +105,19 @@ fn input(list: &ListConfig, meta: &Meta) -> Input {
 }
 
 /// Seconds until the next try after some failures in a row.
-fn retry_delay(failures: u32) -> u64 {
-    (FIRST_RETRY << failures.saturating_sub(1).min(10)).min(MAX_RETRY)
+fn retry_delay(first: u64, failures: u32) -> u64 {
+    (first << failures.saturating_sub(1).min(13)).min(MAX_RETRY)
+}
+
+/// When a list that was checked or has failed needs its next download, if ever.
+/// Times further ahead than they can be come from a clock that was set back, and
+/// are due now.
+fn due_at(meta: &Meta, interval: u64, now: u64) -> Option<u64> {
+    if meta.failures > 0 {
+        Some(if meta.retry_at > now + MAX_RETRY { now } else { meta.retry_at })
+    } else {
+        (interval > 0).then(|| if meta.checked > now { now } else { meta.checked + interval })
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -144,7 +162,7 @@ impl State {
         for id in gone {
             if let Some(meta) = lists.get_mut(id) {
                 meta.failures = self.failed_writes;
-                meta.retry_at = unix_seconds() + retry_delay(self.failed_writes);
+                meta.retry_at = unix_seconds() + retry_delay(FIRST_RETRY, self.failed_writes);
                 meta.error = Some(error.to_owned());
             }
         }
@@ -224,14 +242,17 @@ impl Lists {
 
     /// Waits for the disk, so call it off the async threads.
     fn save_index(&self) {
-        self.index_writer()();
+        report(self.index_writer()());
     }
 
     /// Writes the index as it is now, whenever it is called.
-    fn index_writer(&self) -> impl FnOnce() + Send + 'static {
+    fn index_writer(&self) -> impl FnOnce() -> Result<(), String> + Send + 'static {
         let bytes = serde_json::to_vec(&self.state().index).unwrap_or_default();
         let path = self.directory.join("index.json");
-        move || drop(tipiti_platform::files::write_atomic(&path, &bytes))
+        move || {
+            tipiti_platform::files::write_atomic(&path, &bytes)
+                .map_err(|error| format!("cannot write {}: {error}", path.display()))
+        }
     }
 
     /// Whether the file of a downloaded list is missing, could not be read or has
@@ -571,9 +592,14 @@ impl Lists {
             }
             match state.index.meta(list) {
                 None => true,
-                Some(meta) if meta.failures > 0 => now >= meta.retry_at,
-                Some(meta) if self.is_missing(config, &state.index.compiled, list, meta) => true,
-                Some(meta) => meta.checked == 0 || interval > 0 && now >= meta.checked + interval,
+                Some(meta)
+                    if meta.failures == 0
+                        && (meta.checked == 0
+                            || self.is_missing(config, &state.index.compiled, list, meta)) =>
+                {
+                    true
+                }
+                Some(meta) => due_at(meta, interval, now).is_some_and(|at| at <= now),
             }
         };
         config.filter.list.iter().filter(is_due).cloned().collect()
@@ -584,12 +610,8 @@ impl Lists {
         let state = self.state();
         let interval = u64::from(config.filter.update_hours) * 3600;
         let enabled = config.filter.list.iter().filter(|l| l.enabled);
-        let next = enabled.filter_map(|list| match state.index.lists.get(&list.id) {
-            Some(meta) if meta.failures > 0 => Some(meta.retry_at),
-            Some(meta) if interval > 0 => Some(meta.checked + interval),
-            _ => None,
-        });
-        next.min().unwrap_or(now + 24 * 3600).saturating_sub(now).max(1)
+        let next = enabled.filter_map(|list| due_at(state.index.lists.get(&list.id)?, interval, now));
+        next.min().map_or(MAX_SLEEP, |at| at.saturating_sub(now).clamp(1, MAX_SLEEP))
     }
 
     /// Lists to download now, in groups to compile together. On a RAM disk each
@@ -622,12 +644,15 @@ impl Lists {
                         *meta = Meta { url: list.url.clone(), ..Meta::default() };
                     }
                     meta.failures = meta.failures.saturating_add(1);
-                    meta.retry_at = now + retry_delay(meta.failures);
+                    let first = if meta.updated == 0 { FIRST_DOWNLOAD_RETRY } else { FIRST_RETRY };
+                    meta.retry_at = now + retry_delay(first, meta.failures);
                     meta.error = Some(error);
                 }
             }
         }
-        let _ = tokio::task::spawn_blocking(self.index_writer()).await;
+        if let Ok(written) = tokio::task::spawn_blocking(self.index_writer()).await {
+            report(written);
+        }
     }
 
     /// `None` means that the list did not change. A damaged list is downloaded
@@ -709,7 +734,7 @@ impl Lists {
         validators: &Validators,
         temporary: &Path,
     ) -> Result<Option<(Validators, Stored)>, String> {
-        if list.url.starts_with("http://") || list.url.starts_with("https://") {
+        if is_web_address(&list.url) {
             return Ok(match fetch::fetch(lookup, tls, &list.url, validators, limits, temporary).await? {
                 Fetched::NotModified => None,
                 Fetched::Saved(validators, stored) => Some((validators, stored)),
@@ -731,10 +756,43 @@ impl Lists {
         Ok(Some((Validators { etag: None, modified: stamp }, stored.await?)))
     }
 
+    /// Downloads what is due and compiles what changed, until the process ends.
+    /// `compile` runs after each download, after a wake and at the start, but
+    /// not when only time passed: a set that cannot be compiled would otherwise
+    /// be tried again every hour, with its memory and writes.
+    pub async fn keep_current<F: Future<Output = ()>>(
+        &self,
+        lookup: &impl Lookup,
+        tls: &TlsConnector,
+        settings: impl Fn() -> Arc<Config>,
+        compile: impl Fn(Arc<Config>) -> F,
+    ) {
+        let mut is_woken = true;
+        loop {
+            let config = settings();
+            if is_woken {
+                compile(config.clone()).await;
+            }
+            for lists in self.due_groups(&config) {
+                self.update(lists, &config, lookup, tls).await;
+                compile(config.clone()).await;
+            }
+            is_woken = self.wait(&config).await;
+        }
+    }
+
     /// Waits until a list is due, an update is requested or `wake` is called.
-    pub async fn wait(&self, config: &Config) {
+    /// Returns whether it was one of the last two.
+    async fn wait(&self, config: &Config) -> bool {
         let seconds = self.next_due(config, unix_seconds());
-        let _ = tokio::time::timeout(Duration::from_secs(seconds), self.wake.notified()).await;
+        tokio::time::timeout(Duration::from_secs(seconds), self.wake.notified()).await.is_ok()
+    }
+}
+
+/// A failed write of the index costs downloads after the next start.
+fn report(written: Result<(), String>) {
+    if let Err(error) = written {
+        eprintln!("tipitid: {error}");
     }
 }
 
@@ -832,9 +890,12 @@ mod tests {
         }
 
         fn rewrite(&self, n: usize, content: &str) {
-            // Some file systems have coarse timestamps.
-            std::thread::sleep(Duration::from_millis(20));
-            fs::write(&self.config.filter.list[n].url, content).unwrap();
+            let path = &self.config.filter.list[n].url;
+            let modified = fs::metadata(path).and_then(|file| file.modified()).unwrap();
+            fs::write(path, content).unwrap();
+            // Some file systems have coarse timestamps, which would look unchanged.
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(modified + Duration::from_secs(1)).unwrap();
         }
     }
 
@@ -846,6 +907,115 @@ mod tests {
 
     fn blocks(set: &DomainSet, name: &str) -> bool {
         set.lookup(name.as_bytes(), u64::MAX).is_some()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_downloads_and_wakes_compile_again() {
+        let fixture = Fixture::new("loop", &["||a.com^\n"]);
+        let compiled = std::cell::Cell::new(0);
+        let settings = Arc::new(fixture.config.clone());
+        let compile = |config: Arc<Config>| {
+            drop(fixture.lists.compile(&config, compiled.get()));
+            compiled.set(compiled.get() + 1);
+            std::future::ready(())
+        };
+        let running = fixture.lists.keep_current(&NoLookup, &fixture.tls, || settings.clone(), compile);
+        let checks = async {
+            // Paused time passes only while nothing works.
+            let pass = |hours: u64| tokio::time::sleep(Duration::from_secs(hours * 3600 + 1));
+            pass(0).await;
+            assert_eq!(compiled.get(), 2, "compiled at the start and after the download");
+            pass(5).await;
+            assert_eq!(compiled.get(), 2, "compiled again although only time passed");
+            fixture.lists.wake();
+            pass(0).await;
+            assert_eq!(compiled.get(), 3, "compiled after a wake");
+            fixture.lists.request_update(None);
+            pass(0).await;
+            assert_eq!(compiled.get(), 5, "compiled after a request and its download");
+            // A retry that is due without any wake.
+            {
+                let mut state = fixture.lists.state();
+                let meta = state.index.lists.get_mut("list0").unwrap();
+                (meta.failures, meta.retry_at) = (1, 0);
+            }
+            pass(1).await;
+            assert_eq!(compiled.get(), 6, "compiled after a download that was due");
+        };
+        tokio::select! {
+            () = running => {}
+            () = checks => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clock_that_was_set_back_delays_no_update() {
+        let fixture = Fixture::new("clock", &["||a.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        let (lists, config) = (&fixture.lists, &fixture.config);
+        let checked = lists.state().index.lists["list0"].checked;
+        let interval = u64::from(config.filter.update_hours) * 3600;
+        let behind = checked - 30 * 24 * 3600;
+        for (now, due, sleep) in [
+            (checked, 0, MAX_SLEEP),
+            (checked + interval - 7, 0, 7),
+            (checked + interval, 1, 1),
+            (behind, 1, 1),
+        ] {
+            assert_eq!(lists.due(config, now).len(), due, "lists due {now}, checked {checked}");
+            assert_eq!(lists.next_due(config, now), sleep, "seconds to sleep at {now}");
+        }
+        // The same for a retry that was planned before the clock went back.
+        for (ahead, due) in [(MAX_RETRY, 0), (MAX_RETRY + 1, 1)] {
+            let mut state = lists.state();
+            let meta = state.index.lists.get_mut("list0").unwrap();
+            (meta.failures, meta.retry_at) = (1, behind + ahead);
+            drop(state);
+            assert_eq!(lists.due(config, behind).len(), due, "lists due with a retry {ahead} s ahead");
+        }
+        let mut off = config.clone();
+        off.filter.update_hours = 0;
+        lists.state().index.lists.get_mut("list0").unwrap().failures = 0;
+        assert_eq!(lists.due(&off, behind).len(), 0, "an update although updates are off");
+    }
+
+    #[tokio::test]
+    async fn a_list_that_was_never_downloaded_is_retried_soon() {
+        let mut fixture = Fixture::new("first-retry", &["||a.com^\n"]);
+        let source = fixture.config.filter.list[0].url.clone();
+        for (has_version, first) in [(false, FIRST_DOWNLOAD_RETRY), (true, FIRST_RETRY)] {
+            if has_version {
+                fixture.config.filter.list[0].url = source.clone();
+                drop(fixture.update(1).await);
+                fs::remove_file(&source).unwrap();
+            } else {
+                fixture.config.filter.list[0].url = format!("{source}.missing");
+            }
+            for failures in 1..=2 {
+                let before = unix_seconds();
+                drop(fixture.update(2).await);
+                let retry_at = fixture.lists.state().index.lists["list0"].retry_at;
+                let delay = retry_delay(first, failures);
+                assert!(
+                    (before + delay..=unix_seconds() + delay).contains(&retry_at),
+                    "retry {failures} in {} s | expected: {delay} s",
+                    retry_at - before
+                );
+            }
+        }
+        assert_eq!(retry_delay(FIRST_DOWNLOAD_RETRY, 40), MAX_RETRY);
+        assert_eq!(retry_delay(FIRST_RETRY, 40), MAX_RETRY);
+    }
+
+    #[test]
+    fn a_failed_write_of_the_index_is_reported() {
+        let fixture = Fixture::new("index", &[]);
+        assert_eq!(fixture.lists.index_writer()(), Ok(()));
+        let index = fixture.directory.join("data").join("index.json");
+        fs::remove_file(&index).unwrap();
+        fs::create_dir(&index).unwrap();
+        let error = fixture.lists.index_writer()().unwrap_err();
+        assert!(error.starts_with(&format!("cannot write {}: ", index.display())), "{error}");
     }
 
     #[tokio::test]
@@ -1629,8 +1799,8 @@ mod tests {
         let now = unix_seconds();
         assert_eq!(fixture.lists.due(&fixture.config, now).len(), 1);
         fixture.lists.update_due(&fixture.config, &NoLookup, &fixture.tls).await;
-        assert_eq!(fixture.lists.due(&fixture.config, now + 5).len(), 0);
-        assert_eq!(fixture.lists.due(&fixture.config, now + FIRST_RETRY + 5).len(), 1);
-        assert!((1..=FIRST_RETRY + 5).contains(&fixture.lists.next_due(&fixture.config, now)));
+        assert_eq!(fixture.lists.due(&fixture.config, now).len(), 0);
+        assert_eq!(fixture.lists.due(&fixture.config, now + FIRST_DOWNLOAD_RETRY + 5).len(), 1);
+        assert!((1..=FIRST_DOWNLOAD_RETRY + 5).contains(&fixture.lists.next_due(&fixture.config, now)));
     }
 }

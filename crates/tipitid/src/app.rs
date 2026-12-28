@@ -402,15 +402,11 @@ impl App {
         tokio::spawn(async move {
             let tls = fetch::tls_connector();
             let lookup = ResolverLookup(app.resolver.clone());
-            loop {
-                let config = app.settings();
-                app.compile_lists(&config).await;
-                for lists in app.lists.due_groups(&config) {
-                    app.lists.update(lists, &config, &lookup, &tls).await;
-                    app.compile_lists(&config).await;
-                }
-                app.lists.wait(&config).await;
-            }
+            let compile = |config: Arc<Config>| {
+                let app = app.clone();
+                async move { app.compile_lists(&config).await }
+            };
+            app.lists.keep_current(&lookup, &tls, || app.settings(), compile).await;
         });
     }
 
