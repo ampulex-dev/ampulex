@@ -21,10 +21,11 @@ pub fn is_private(ip: IpAddr) -> bool {
 
 /// Addresses with which a public name can lead a browser to devices of the
 /// local network. `0.0.0.0` and `::` reach the browser's own machine, and
-/// `64:ff9b::/96` is the way to an IPv4 address through NAT64.
+/// `64:ff9b::/96` is the way to an IPv4 address through NAT64. Tailscale has its
+/// devices in `100.64.0.0/10`, and its IPv6 addresses are unique-local.
 pub fn is_internal(ip: IpAddr) -> bool {
     match canonical(ip) {
-        IpAddr::V4(v4) => is_private(ip) || v4.octets()[0] == 0,
+        IpAddr::V4(v4) => is_private(ip) || matches!(v4.octets(), [0, ..] | [100, 64..=127, ..]),
         IpAddr::V6(v6) => match v6.segments() {
             [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
                 is_internal(Ipv4Addr::from(u32::from(high) << 16 | u32::from(low)).into())
@@ -288,11 +289,21 @@ mod tests {
             "::ffff:10.0.0.1",
             "64:ff9b::192.168.1.1",
             "64:ff9b::0.0.0.0",
+            "100.64.0.0",
+            "100.127.255.255",
+            "fd7a:115c:a1e0::1",
         ] {
             assert!(is_internal(ip.parse().unwrap()), "{ip} is public | expected: internal");
         }
-        for ip in ["9.9.9.9", "172.32.0.1", "100.64.0.1", "2620:fe::fe", "::ffff:9.9.9.9", "64:ff9b::9.9.9.9"]
-        {
+        for ip in [
+            "9.9.9.9",
+            "172.32.0.1",
+            "100.63.255.255",
+            "100.128.0.0",
+            "2620:fe::fe",
+            "::ffff:9.9.9.9",
+            "64:ff9b::9.9.9.9",
+        ] {
             assert!(!is_internal(ip.parse().unwrap()), "{ip} is internal | expected: public");
         }
     }
