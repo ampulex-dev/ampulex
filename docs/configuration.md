@@ -77,6 +77,7 @@ inflight = 2048
 
 [log]
 queries = "all"
+keep_days = 0
 exclude = []
 anonymize = false
 full_urls = false
@@ -328,6 +329,11 @@ is a configuration file already. The one of the OpenWrt package contains the min
 DNS queries nor for connections of the proxy, which can also have an address instead of a name. If another name is
 blocked because it is an alias of such a name, its entry has no rule. Counters and the chart still count them. Entries
 from before a change stay, and the proxy still shows hosts that it passes on because a device refused its certificate.
+
+`log.keep_days` is the longest time that entries stay; with `0`, only the limits below `limits` remove them. Older ones
+are hidden at once. They leave memory and disk in groups, up to an eighth of that time and an hour later, and those from
+before this was turned on or lowered when their newest entry is too old. Clearing the log deletes everything at once. An
+entry that came while the clock was ahead counts as new until then, and so do later ones.
 
 `log.anonymize` stores the network of a client instead of its address and device.
 

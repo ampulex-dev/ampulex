@@ -1,6 +1,7 @@
 //! The log on disk.
 
 use super::{
+    Age,
     block::{Entry, MAX_BLOCK, OpenBlock, Wanted},
     lines, lock, pieces,
 };
@@ -24,7 +25,8 @@ pub(super) const WRITE_BUFFER: usize = 128 << 10;
 const MAX_PENDING: u64 = 1 << 20;
 
 /// Entries in numbered files named after their first id. New entries wait in
-/// memory until [`Self::flush`]. Only that, a clear and a search wait for the disk.
+/// memory until [`Self::flush`]. Only that, a clear, an expiry and a search
+/// wait for the disk.
 pub(super) struct DiskLog {
     /// Every DNS answer needs it while the disk log is on.
     pending: Mutex<Pending>,
@@ -41,6 +43,7 @@ pub(super) struct DiskLog {
 #[derive(Default)]
 struct Pending {
     limit: u64,
+    age: Age,
     /// Full blocks, as files have them.
     pieces: Vec<u8>,
     open: Option<OpenBlock>,
@@ -57,6 +60,7 @@ struct Files {
     directory: PathBuf,
     /// The last one that was not 0.
     limit: u64,
+    age: Age,
     /// Oldest first.
     segments: VecDeque<Segment>,
     /// The newest one, open for more.
@@ -89,6 +93,17 @@ impl Format {
 }
 
 impl Segment {
+    /// The last whole entry, because a power loss can damage the end. A file
+    /// without any has the id of its name.
+    fn last_id(&self, directory: &Path) -> io::Result<u64> {
+        let mut file = File::open(self.path(directory))?;
+        let last = match self.format {
+            Format::Lines => lines::last_id(&mut file),
+            Format::Pieces => pieces::last_id(&mut file),
+        };
+        Ok(last?.unwrap_or(self.first_id))
+    }
+
     fn path(&self, directory: &Path) -> PathBuf {
         directory.join(format!("queries-{:016}.{}", self.first_id, self.format.extension()))
     }
@@ -102,9 +117,9 @@ impl Segment {
 }
 
 impl DiskLog {
-    pub(super) fn open(directory: PathBuf, limit: u64) -> Self {
+    pub(super) fn open(directory: PathBuf, limit: u64, age: Age) -> Self {
         let log = Self {
-            pending: Mutex::new(Pending { limit, ..Pending::default() }),
+            pending: Mutex::new(Pending { limit, age, ..Pending::default() }),
             files: Mutex::new(Files::open(directory)),
             is_waiting: Notify::new(),
             is_urgent: Notify::new(),
@@ -121,9 +136,26 @@ impl DiskLog {
         }
     }
 
+    pub(super) fn set_age(&self, age: Age) {
+        lock(&self.pending).age = age;
+    }
+
+    /// Deletes the files that have only entries from before `cutoff`.
+    pub(super) fn expire(&self, cutoff: u64) {
+        let mut files = lock(&self.files);
+        files.expire(cutoff);
+        lock(&self.pending).written = files.used();
+    }
+
     pub(super) fn used(&self) -> u64 {
         let pending = lock(&self.pending);
         pending.written + (pending.writing + pending.exact_size()) as u64
+    }
+
+    /// The first ids of the files that would expire.
+    #[cfg(test)]
+    pub(super) fn expired(&self, cutoff: u64) -> Vec<u64> {
+        lock(&self.files).expired(cutoff).iter().map(|segment| segment.first_id).collect()
     }
 
     /// About how many bytes wait for a flush.
@@ -205,15 +237,15 @@ impl DiskLog {
     /// `pause` runs when the pieces are about to be written, as if the disk were slow.
     fn flush_with(&self, pause: impl FnOnce()) {
         let mut files = lock(&self.files);
-        let (pieces, first_id, limit, lost) = {
+        let (pieces, first_id, limit, age, lost) = {
             let mut pending = lock(&self.pending);
             pending.close();
             let pieces = std::mem::take(&mut pending.pieces);
             pending.writing = pieces.len();
-            (pieces, pending.first_id, pending.limit, std::mem::take(&mut pending.lost))
+            (pieces, pending.first_id, pending.limit, pending.age, std::mem::take(&mut pending.lost))
         };
         pause();
-        files.append(&pieces, first_id, limit);
+        files.append(&pieces, first_id, limit, age);
         {
             let mut pending = lock(&self.pending);
             pending.writing = 0;
@@ -289,7 +321,7 @@ impl Files {
         let files = fs::read_dir(&directory).into_iter().flatten().flatten();
         let mut segments: Vec<_> = files.filter_map(|file| Segment::of_file(&file)).collect();
         segments.sort_unstable();
-        Self { directory, limit: 0, segments: segments.into(), current: None }
+        Self { directory, limit: 0, age: Age::default(), segments: segments.into(), current: None }
     }
 
     fn used(&self) -> u64 {
@@ -302,23 +334,45 @@ impl Files {
         let newest = [Format::Lines, Format::Pieces]
             .into_iter()
             .filter_map(|format| self.segments.iter().rfind(|segment| segment.format == format));
-        let last_ids = newest.map(|segment| {
-            // A power loss can damage the end, so this is the last whole entry.
-            let last = File::open(segment.path(&self.directory)).and_then(|mut file| match segment.format {
-                Format::Lines => lines::last_id(&mut file),
-                Format::Pieces => pieces::last_id(&mut file),
-            });
-            last.ok().flatten().unwrap_or(segment.first_id)
-        });
-        last_ids.max().unwrap_or(0)
+        newest.map(|segment| segment.last_id(&self.directory).unwrap_or(segment.first_id)).max().unwrap_or(0)
+    }
+
+    /// The files that have only entries from before `cutoff`. An older version may
+    /// have written to an older file last, so any of them can be the one with
+    /// newer entries. So can one that cannot be read now, for example because too
+    /// many files are open.
+    fn expired(&self, cutoff: u64) -> Vec<Segment> {
+        let is_expired = |segment: &&Segment| {
+            segment.first_id < cutoff
+                && match segment.last_id(&self.directory) {
+                    Ok(last) => last < cutoff,
+                    Err(error) => error.kind() == io::ErrorKind::NotFound,
+                }
+        };
+        self.segments.iter().filter(is_expired).copied().collect()
+    }
+
+    fn expire(&mut self, cutoff: u64) {
+        let expired = self.expired(cutoff);
+        if expired.last() == self.segments.back() {
+            self.current = None;
+        }
+        for segment in expired {
+            match fs::remove_file(segment.path(&self.directory)) {
+                // It gets another try later.
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {}
+                _ => self.segments.retain(|other| *other != segment),
+            }
+        }
     }
 
     /// Writes whole pieces and applies the limit. A limit of 0 means that the log
     /// was turned off after these pieces came.
-    fn append(&mut self, pieces: &[u8], first_id: u64, limit: u64) {
+    fn append(&mut self, pieces: &[u8], first_id: u64, limit: u64, age: Age) {
         if limit > 0 {
             self.limit = limit;
         }
+        self.age = age;
         if !pieces.is_empty() {
             self.write_with(pieces, first_id, |file, pieces| file.write_all(pieces));
         }
@@ -335,7 +389,11 @@ impl Files {
         write_all: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
     ) {
         let most = self.limit / SEGMENTS;
-        let has_room = |segment: &Segment| segment.format == Format::Pieces && segment.size < most;
+        let has_room = |segment: &Segment| {
+            segment.format == Format::Pieces
+                && segment.size < most
+                && !self.age.is_split_due(segment.first_id, first_id)
+        };
         if !self.segments.back().is_some_and(has_room) {
             self.current = None;
             self.segments.push_back(Segment { first_id, size: 0, format: Format::Pieces });
@@ -357,7 +415,8 @@ impl Files {
     }
 
     fn enforce_limit(&mut self) {
-        // With the disk log off, existing files stay until the user clears the log.
+        // With the disk log off, existing files stay until they expire or the
+        // user clears the log.
         while self.limit > 0 && self.used() > self.limit {
             let Some(oldest) = self.segments.pop_front() else { return };
             if self.segments.is_empty() {
@@ -730,12 +789,12 @@ mod tests {
             let path = Segment { first_id: 5, size: 0, format }.path(&test.directory);
             for damage in [Vec::new(), b"{\"id\":11529".to_vec(), vec![0; 200_000], whole[..20].to_vec()] {
                 fs::write(&path, [whole.clone(), damage.clone()].concat()).unwrap();
-                let reopened = DiskLog::open(test.directory.clone(), 1 << 20);
+                let reopened = DiskLog::open(test.directory.clone(), 1 << 20, Age::default());
                 assert_eq!(reopened.last_id(), last, "{format:?} after {} bytes of damage", damage.len());
             }
             for content in ["", "no entry here"] {
                 fs::write(&path, content).unwrap();
-                let reopened = DiskLog::open(test.directory.clone(), 1 << 20);
+                let reopened = DiskLog::open(test.directory.clone(), 1 << 20, Age::default());
                 assert_eq!(reopened.last_id(), 5, "a file with {content:?} has only the id in its name");
             }
             fs::remove_file(path).unwrap();

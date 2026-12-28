@@ -2,7 +2,7 @@
 //! limit is reached.
 
 use super::{
-    BUCKETS,
+    Age, BUCKETS,
     block::{ALLOCATION, Block, Entry, MAX_BLOCK, OpenBlock},
 };
 use std::{collections::VecDeque, sync::Arc};
@@ -31,6 +31,7 @@ pub(super) struct Recent {
     /// Numbers are never used again.
     dropped: u64,
     limit: usize,
+    pub age: Age,
     /// The id of the last entry that came, even if it did not fit.
     pub last_id: u64,
     pub minutes: Box<[Minute]>,
@@ -49,6 +50,7 @@ impl Recent {
             open: None,
             dropped: 0,
             limit,
+            age: Age::default(),
             last_id,
             minutes: vec![Minute::default(); BUCKETS].into(),
         }
@@ -67,7 +69,9 @@ impl Recent {
     }
 
     pub fn push(&mut self, id: u64, entry: &Entry<'_>) {
-        if !self.open.as_ref().is_some_and(|open| open.has_room(entry)) {
+        let is_usable =
+            |open: &OpenBlock| open.has_room(entry) && !self.age.is_split_due(open.block().first_id, id);
+        if !self.open.as_ref().is_some_and(is_usable) {
             self.open_block(entry.max_size());
         }
         if let Some(open) = &mut self.open {
@@ -119,6 +123,17 @@ impl Recent {
         }
         self.dropped += 1;
         true
+    }
+
+    /// Drops the blocks that have only entries from before `cutoff`.
+    pub fn expire(&mut self, cutoff: u64) {
+        let last_id = |recent: &Self| {
+            let closed = recent.closed.front().map(|block| block.last_id);
+            closed.or_else(|| Some(recent.open.as_ref()?.block().last_id))
+        };
+        while last_id(self).is_some_and(|last| last < cutoff) {
+            self.drop_oldest();
+        }
     }
 
     pub fn clear(&mut self) {

@@ -38,7 +38,7 @@ impl TestJournal {
     pub(super) fn on_disk(&self) -> Vec<String> {
         let filter = QueryFilter { limit: usize::MAX, ..Default::default() };
         let mut entries = Vec::new();
-        DiskLog::open(self.directory.clone(), 0).search(
+        DiskLog::open(self.directory.clone(), 0, Age::default()).search(
             &filter,
             &Wanted::new(&filter),
             u64::MAX,
@@ -599,6 +599,86 @@ fn stats_cover_the_requested_time() {
         assert_eq!(stats.top_blocked, [Count { name: "ads.example".into(), count: 3 }]);
         assert_eq!(stats.top_clients[0].count, 4);
     }
+}
+
+/// Adds an entry as if it had come some hours ago.
+fn add_old(test: &TestJournal, hours: u64) {
+    let id = unix_micros() - hours * 3_600_000_000;
+    let sample = Sample { domain: format!("{hours}h.example"), ..Sample::default() };
+    lock(&test.journal.recent).push(id, &sample.entry());
+    test.journal.disk.write(id, &sample.entry());
+    test.journal.flush();
+}
+
+#[test]
+fn old_entries_are_hidden_at_once_and_deleted_soon() {
+    let mut test = TestJournal::new("age", |c| c.limits.log_disk = ByteSize::mib(1));
+    let names = |hours: &[u64]| hours.iter().map(|hours| format!("{hours}h.example")).collect::<Vec<_>>();
+    // Without the setting, all go to one block and one file.
+    add_old(&test, 100);
+    add_old(&test, 30);
+    test.journal.expire();
+    assert_eq!(test.all(QueryFilter::default()), names(&[30, 100]), "without a limit of time");
+
+    test.config.log.keep_days = 2;
+    test.journal.configure(&test.config);
+    assert_eq!(test.all(QueryFilter::default()), names(&[30]), "right after the change");
+    // The old file ends here, and a new one has at most 6 of the 48 hours.
+    for hours in [20, 15, 13, 1] {
+        add_old(&test, hours);
+    }
+    test.journal.expire();
+    assert_eq!(test.all(QueryFilter::default()), names(&[1, 13, 15, 20, 30]));
+    assert_eq!(test.on_disk(), names(&[100, 30, 20, 15, 13, 1]), "a file with a newer entry stays");
+    let files = || fs::read_dir(&test.directory).unwrap().count();
+    assert_eq!(files(), 4, "files from 100, 20, 13 and 1 hours ago");
+
+    test.config.log.keep_days = 1;
+    test.journal.configure(&test.config);
+    test.journal.expire();
+    assert_eq!(test.on_disk(), names(&[20, 15, 13, 1]));
+    let in_memory = {
+        let mut blocks = Vec::new();
+        lock(&test.journal.recent).read(u64::MAX, &mut blocks);
+        blocks.iter().map(|block| block.entries().count()).sum::<usize>()
+    };
+    assert_eq!(in_memory, 4, "entries in memory");
+    lock(&test.journal.recent).check("after expiry");
+}
+
+/// The last file has no successor that shows its age, and the log may be off.
+#[test]
+fn the_last_file_expires_too_and_new_entries_get_another_one() {
+    let mut test = TestJournal::new("age-last", |c| c.limits.log_disk = ByteSize::mib(1));
+    add_old(&test, 50);
+    test.config.limits.log_disk = ByteSize(0);
+    test.config.log.keep_days = 2;
+    test.journal.configure(&test.config);
+    test.journal.expire();
+    assert_eq!(test.on_disk(), [""; 0]);
+    assert_eq!(fs::read_dir(&test.directory).unwrap().count(), 0, "files");
+    assert_eq!(test.journal.disk_used(), 0, "bytes on disk");
+    test.config.limits.log_disk = ByteSize::mib(1);
+    test.journal.configure(&test.config);
+    test.add("new.example", Outcome::Cached);
+    test.journal.flush();
+    assert_eq!(test.on_disk(), ["new.example"]);
+}
+
+/// Whoever cannot read a file does not know that all of it is old.
+#[test]
+fn a_file_that_cannot_be_read_does_not_expire() {
+    let directory = std::env::temp_dir().join(format!("tipiti-journal-unreadable-{}", std::process::id()));
+    let path = |id: u64| directory.join(format!("queries-{id:016}.blocks"));
+    // Reading a directory fails for every user on every system.
+    fs::create_dir_all(path(1)).unwrap();
+    fs::write(path(2), "damaged").unwrap();
+    fs::write(path(3), "deleted by somebody else").unwrap();
+    let disk = DiskLog::open(directory.clone(), 1 << 20, Age::default());
+    fs::remove_file(path(3)).unwrap();
+    assert_eq!(disk.expired(100), [2, 3], "without an entry, the name of a file tells its age");
+    assert_eq!(disk.expired(2), [0; 0]);
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

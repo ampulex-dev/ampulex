@@ -33,6 +33,8 @@ const INTERFACE_INTERVAL: Duration = Duration::from_secs(15);
 const NEIGHBOR_INTERVAL: Duration = Duration::from_secs(30);
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// Older entries are hidden at once, so this is only about deleting them.
+const EXPIRY_INTERVAL: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -385,6 +387,16 @@ impl App {
         });
 
         tokio::spawn(self.journal.clone().write_disk_log(FLUSH_INTERVAL));
+
+        let app = self.clone();
+        tokio::spawn(async move {
+            let is_needed = || app.settings().log.keep_days > 0;
+            let expire = || async {
+                let journal = app.journal.clone();
+                let _ = tokio::task::spawn_blocking(move || journal.expire()).await;
+            };
+            repeat_while_needed(&app.configured, EXPIRY_INTERVAL, is_needed, expire).await;
+        });
 
         let app = self.clone();
         tokio::spawn(async move {

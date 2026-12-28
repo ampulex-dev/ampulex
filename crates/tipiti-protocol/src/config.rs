@@ -200,6 +200,8 @@ config_types! {
     #[serde(default)]
     pub struct LogConfig {
         pub queries: LogMode,
+        /// Days after which entries leave; 0 keeps them until a limit is reached.
+        pub keep_days: u32,
         /// Domains, with their subdomains, and addresses that never get an entry.
         pub exclude: Vec<String>,
         /// Store clients as their network instead of their address.
@@ -485,7 +487,7 @@ impl Default for LimitsConfig {
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { queries: LogMode::All, exclude: Vec::new(), anonymize: false, full_urls: false }
+        Self { queries: LogMode::All, keep_days: 0, exclude: Vec::new(), anonymize: false, full_urls: false }
     }
 }
 

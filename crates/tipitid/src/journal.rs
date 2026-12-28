@@ -85,11 +85,33 @@ struct Totals {
     upstream_us: AtomicU64,
 }
 
+/// How long entries stay, in microseconds as in their ids. 0 is forever.
+#[derive(Clone, Copy, Default)]
+struct Age(u64);
+
+impl Age {
+    fn of_days(days: u32) -> Self {
+        Self(u64::from(days).saturating_mul(86_400_000_000))
+    }
+
+    /// Entries with a smaller id are too old.
+    fn cutoff(self, now: u64) -> u64 {
+        if self.0 == 0 { 0 } else { now.saturating_sub(self.0) }
+    }
+
+    /// Whether an entry needs a new block or file. They leave as a whole, so one
+    /// must not cover much time.
+    fn is_split_due(self, first_id: u64, id: u64) -> bool {
+        self.0 > 0 && id.saturating_sub(first_id) >= self.0 / 8
+    }
+}
+
 struct Settings {
     mode: LogMode,
     /// Lowercase, without a trailing dot. Addresses as the proxy reports them.
     exclude: HashSet<String>,
     anonymize: bool,
+    age: Age,
 }
 
 impl Settings {
@@ -100,7 +122,7 @@ impl Settings {
             Err(_) => tipiti_policy::normalize_host(name),
         };
         let exclude = log.exclude.iter().map(normalize).collect();
-        Self { mode: log.queries, exclude, anonymize: log.anonymize }
+        Self { mode: log.queries, exclude, anonymize: log.anonymize, age: Age::of_days(log.keep_days) }
     }
 
     /// Whether a query or connection gets an entry.
@@ -145,11 +167,14 @@ fn network_of(ip: IpAddr) -> IpAddr {
 
 impl Journal {
     pub fn new(directory: PathBuf, config: &Config) -> Arc<Self> {
-        let disk = DiskLog::open(directory, config.limits.log_disk.bytes());
+        let age = Age::of_days(config.log.keep_days);
+        let disk = DiskLog::open(directory, config.limits.log_disk.bytes(), age);
+        let mut recent = Recent::new(config.limits.log_memory.as_usize(), disk.last_id());
+        recent.age = age;
         Arc::new(Self {
             totals: Totals::default(),
             settings: Mutex::new(Settings::new(config)),
-            recent: Mutex::new(Recent::new(config.limits.log_memory.as_usize(), disk.last_id())),
+            recent: Mutex::new(recent),
             seen: Mutex::default(),
             live: broadcast::channel(256).0,
             disk,
@@ -159,8 +184,14 @@ impl Journal {
     /// Does not wait for the disk: files change at the next [`Self::flush`].
     pub fn configure(&self, config: &Config) {
         let settings = Settings::new(config);
+        let age = settings.age;
         *lock(&self.settings) = settings;
-        lock(&self.recent).set_limit(config.limits.log_memory.as_usize());
+        {
+            let mut recent = lock(&self.recent);
+            recent.age = age;
+            recent.set_limit(config.limits.log_memory.as_usize());
+        }
+        self.disk.set_age(age);
         self.disk.set_limit(config.limits.log_disk.bytes());
     }
 
@@ -278,8 +309,20 @@ impl Journal {
         if entries.len() < filter.limit {
             self.disk.search(filter, &wanted, oldest, &mut entries);
         }
+        // Blocks and files leave as a whole, so some entries are still there.
+        let cutoff = lock(&self.settings).age.cutoff(unix_micros());
+        entries.truncate(entries.partition_point(|entry| entry.id >= cutoff));
         let next = if entries.len() == filter.limit { entries.last().map(|e| e.id) } else { None };
         QueryPage { entries, next }
+    }
+
+    /// Deletes what is too old. Call it off the async threads.
+    pub fn expire(&self) {
+        let cutoff = lock(&self.settings).age.cutoff(unix_micros());
+        if cutoff > 0 {
+            lock(&self.recent).expire(cutoff);
+            self.disk.expire(cutoff);
+        }
     }
 
     /// Deletes files, so call it off the async threads.
