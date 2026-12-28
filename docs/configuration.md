@@ -247,4 +247,4 @@ A forgotten password: `echo 'new password' | sudo tipitid set-password`, then re
 | `/usr/share/tipiti/panel` | `--panel`, `TIPITI_PANEL` | Panel files for builds without an embedded panel |
 
 Only the account that runs Tipiti can enter the data directories, on Windows also administrators and the system. Tipiti sets
-this at every start, so use directories that nothing else needs.
+this at every start, so use directories that nothing else needs. FAT and exFAT cannot protect files from other users.

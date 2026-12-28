@@ -171,4 +171,38 @@ mod tests {
         }
         fs::remove_dir_all(directory).unwrap();
     }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_directory_behind_a_link_becomes_private() {
+        let directory = std::env::temp_dir().join(format!("tipiti-link-{}", std::process::id()));
+        let (target, link) = (directory.join("target"), directory.join("link"));
+        fs::create_dir_all(&target).unwrap();
+        let output =
+            std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "mklink: {output:?}");
+        create_private_directory(&link).unwrap();
+        let list = crate::access::sddl(&target).unwrap();
+        assert_eq!(list.matches('(').count(), 3, "{list} | expected: system, administrators and owner");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// An owner may always change the access list. A call that also sets the
+    /// owner needs a right that directories at the root of a drive do not give.
+    /// Administrators always have it, so only other accounts can see this fail.
+    #[test]
+    #[cfg(windows)]
+    fn an_owner_without_the_right_to_set_the_owner_can_make_a_directory_private() {
+        let directory = std::env::temp_dir().join(format!("tipiti-owner-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let icacls = std::process::Command::new("icacls")
+            .arg(&directory)
+            .args(["/inheritance:r", "/grant:r", "*S-1-1-0:(OI)(CI)(M)", "/deny", "*S-1-1-0:(WO)"])
+            .output()
+            .unwrap();
+        assert!(icacls.status.success(), "icacls: {icacls:?}");
+        create_private_directory(&directory).unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

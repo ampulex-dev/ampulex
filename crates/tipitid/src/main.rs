@@ -174,7 +174,10 @@ fn set_password(data: &Path) -> Result<(), String> {
     leave_root(&[data], None)?;
     let mut password = String::new();
     std::io::stdin().read_line(&mut password).map_err(|e| e.to_string())?;
-    tipiti_platform::files::create_private_directory(data).map_err(|e| e.to_string())?;
+    // The daemon may run as another account and has made an existing one private.
+    if !data.is_dir() {
+        tipiti_platform::files::create_private_directory(data).map_err(|e| e.to_string())?;
+    }
     let auth = tipiti_api::Auth::open(data.join("auth.json")).map_err(|e| e.to_string())?;
     auth.set_password(password.trim_end_matches(['\r', '\n'])).map_err(|error| match error {
         tipiti_api::auth::AuthError::Weak => "invalid password | expected: 8 to 1024 characters".to_owned(),
