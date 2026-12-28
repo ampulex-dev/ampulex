@@ -146,11 +146,12 @@ fn has_access_lists(path: &Path) -> io::Result<bool> {
 /// Does nothing on a file system without access lists.
 pub fn make_private(directory: &Path) -> io::Result<()> {
     let user = current_user()?;
+    let is_trusted = |owner: &str| [user.as_str(), SYSTEM, ADMINISTRATORS].contains(&owner);
     // Every user may create directories in `C:\ProgramData`. A link there would
     // choose which directory this account takes over.
     for link in directory.ancestors().filter(|path| path.is_symlink()) {
         let owner = owner(link)?;
-        if ![user.as_str(), SYSTEM, ADMINISTRATORS].contains(&owner.as_str()) {
+        if !is_trusted(&owner) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} is a link of another account: {owner} | expected: {user}", link.display()),
@@ -188,8 +189,9 @@ pub fn make_private(directory: &Path) -> io::Result<()> {
         ))?;
     }
     let mut parts = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-    // An owner may always change the list, but not always the owner.
-    if owner(directory)? != user {
+    // An owner may always change the list, but not always the owner. What an
+    // administrator creates may belong to all of them.
+    if !is_trusted(&owner(directory)?) {
         parts |= OWNER_SECURITY_INFORMATION;
     }
     // SAFETY: the path ends with a zero, and the descriptor outlives the call.
