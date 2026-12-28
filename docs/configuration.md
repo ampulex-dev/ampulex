@@ -185,7 +185,11 @@ rebind_protection = true
 rebind_exceptions = ["plex.direct", "home.example.com"]
 ```
 
-The query log shows a refused name as blocked, with the address. Exceptions to blocking and a pause do not turn this
+A mail server that uses DNS blocklists needs their zones there, such as `zen.spamhaus.org`. They say "listed" with an
+address like `127.0.0.2`, and without it every sender looks clean.
+
+The query log shows a refused name as blocked, with the address. `0.0.0.0` or `::` usually means that the upstream server
+blocked the name. Exceptions to blocking and a pause do not turn this
 off. The protection cannot know which public IPv6 addresses belong to your network.
 
 `dns.block.mode` is `null` (`0.0.0.0` and `::`), `nxdomain`, `nodata`, `refused` or `address` with `addresses`.
@@ -223,7 +227,8 @@ fallback = "none"
 ```
 
 Then `/etc/init.d/tipitid restart`. dnsmasq refuses public names that lead to private addresses, and this ends when Tipiti
-takes the port. To keep it, also set `rebind_protection = true` below `[dns]`.
+takes the port. For the same in Tipiti, set `rebind_protection = true` below `[dns]` and copy the domains of dnsmasq's
+`rebind_domain` to `rebind_exceptions`. Unlike dnsmasq there, Tipiti also refuses `127.0.0.0/8`.
 
 ## Lists, policies and devices
 

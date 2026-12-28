@@ -8,7 +8,7 @@ import { ticks } from '../src/chart.tsx';
 import { ago, bytes, duration, milliseconds, parseBytes, percent } from '../src/format.ts';
 import { fromDetail, toDetail } from '../src/pages/dns.tsx';
 import { uniqueId } from '../src/pages/filters.tsx';
-import { isRebinding, passes, withArrivals, withRule } from '../src/pages/queries.tsx';
+import { isBlockedUpstream, isRebinding, passes, withArrivals, withRule } from '../src/pages/queries.tsx';
 import { getPath, normalizePath, setPath } from '../src/store.ts';
 
 const root = join(import.meta.dir, '../..');
@@ -137,6 +137,12 @@ test('a refused private address is told from a blocked name', () => {
   expect(isRebinding(entry(['dns.rebind_protection']))).toBe(true);
   expect(isRebinding(entry(['custom']))).toBe(false);
   expect(isRebinding({} as QueryEntry)).toBe(false);
+  const refused = (rule: string) => ({ reason: { lists: ['dns.rebind_protection'], rule } }) as QueryEntry;
+  expect(['0.0.0.0', '::', '192.168.1.1'].map((rule) => isBlockedUpstream(refused(rule)))).toEqual([
+    true,
+    true,
+    false,
+  ]);
 });
 
 test('ids are unique and never reserved', () => {

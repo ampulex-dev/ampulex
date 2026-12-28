@@ -57,6 +57,10 @@ const setRule = (domain: string, allow: boolean) =>
 export const isRebinding = (entry: QueryEntry) =>
   entry.reason?.lists.includes('dns.rebind_protection') ?? false;
 
+/** Many upstream servers block a name with such an address, and then an exception does not help. */
+export const isBlockedUpstream = (entry: QueryEntry) =>
+  isRebinding(entry) && ['0.0.0.0', '::'].includes(entry.reason?.rule ?? '');
+
 const allowPrivate = (domain: string) =>
   store.apply((config) => ({
     ...config,
@@ -280,7 +284,9 @@ function Row({ entry, open, toggle }: { entry: QueryEntry; open: boolean; toggle
               <dt>Client</dt>
               <dd>{entry.client}</dd>
             </dl>
-            {isRebinding(entry) ? (
+            {isBlockedUpstream(entry) ? (
+              <p class="help">The upstream server probably blocked this name.</p>
+            ) : isRebinding(entry) ? (
               <Action run={() => allowPrivate(entry.domain)}>
                 Allow private addresses for {entry.domain}
               </Action>
