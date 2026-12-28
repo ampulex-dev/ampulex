@@ -24,6 +24,8 @@ timeout_ms = 5000
 local_names = ["lan", "local", "internal", "home.arpa", "localhost", "onion", "invalid", "test"]
 block_ipv6 = false
 keep_browsers_local = true
+rebind_protection = false
+rebind_exceptions = []
 route = []
 record = []
 
@@ -172,6 +174,20 @@ name = "*.apps.lan"
 value = "192.168.1.3"
 ```
 
+**`dns.rebind_protection`** refuses public names that lead to an address of the local network, with which a web page could
+reach your router or other devices (DNS rebinding). It is off by default, because some services use such names on purpose:
+Plex, for example, or a public name for a server at home. Names with a route or record still work, and
+`dns.rebind_exceptions` takes other domains, with their subdomains:
+
+```toml
+[dns]
+rebind_protection = true
+rebind_exceptions = ["plex.direct", "home.example.com"]
+```
+
+The query log shows a refused name as blocked, with the address. Exceptions to blocking and a pause do not turn this
+off. The protection cannot know which public IPv6 addresses belong to your network.
+
 `dns.block.mode` is `null` (`0.0.0.0` and `::`), `nxdomain`, `nodata`, `refused` or `address` with `addresses`.
 
 ## OpenWrt
@@ -206,8 +222,8 @@ pool = "dnsmasq"
 fallback = "none"
 ```
 
-Then `/etc/init.d/tipitid restart`. dnsmasq refuses public names that resolve to private addresses (`rebind_protection`);
-Tipiti does not, so this protection ends when Tipiti takes the port.
+Then `/etc/init.d/tipitid restart`. dnsmasq refuses public names that lead to private addresses, and this ends when Tipiti
+takes the port. To keep it, also set `rebind_protection = true` below `[dns]`.
 
 ## Lists, policies and devices
 

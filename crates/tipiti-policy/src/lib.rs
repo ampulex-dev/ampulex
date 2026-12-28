@@ -12,6 +12,9 @@ use tipiti_protocol::{
 const DEFAULT_EXCLUSIONS: &str = include_str!("exclusions.txt");
 /// Name shown for the user's own rules.
 pub const CUSTOM_LIST: &str = "custom";
+/// Stands for a list in the reason of [`Verdict::Rebinding`]. No list can have
+/// this id, because of the dot.
+pub const REBIND_PROTECTION: &str = "dns.rebind_protection";
 
 /// Lowercases a host and drops the trailing dot.
 pub fn normalize_host(host: &str) -> String {
@@ -89,6 +92,8 @@ pub enum Verdict {
     Default,
     Allowed(Source, Hit),
     Blocked(Source, Hit),
+    /// A public name led to this address of the local network.
+    Rebinding(IpAddr),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +105,7 @@ pub enum Source {
 
 impl Verdict {
     pub fn is_blocked(&self) -> bool {
-        matches!(self, Self::Blocked(..))
+        matches!(self, Self::Blocked(..) | Self::Rebinding(_))
     }
 
     fn from_hit(source: Source, hit: Hit) -> Self {
@@ -330,6 +335,10 @@ impl PolicyEngine {
     pub fn reason(&self, rules: &DomainRules, verdict: Verdict, name: &str) -> Option<Reason> {
         let (source, hit) = match verdict {
             Verdict::Default => return None,
+            Verdict::Rebinding(address) => {
+                let rule = address.to_canonical().to_string();
+                return Some(Reason { lists: vec![REBIND_PROTECTION.into()], rule });
+            }
             Verdict::Allowed(source, hit) | Verdict::Blocked(source, hit) => (source, hit),
         };
         let (set, lists) = match source {

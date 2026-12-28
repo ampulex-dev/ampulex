@@ -53,6 +53,16 @@ const setRule = (domain: string, allow: boolean) =>
     filter: { ...config.filter, rules: withRule(config.filter.rules, domain, allow) },
   }));
 
+/** Whether the protection against DNS rebinding refused it, which custom rules do not change. */
+export const isRebinding = (entry: QueryEntry) =>
+  entry.reason?.lists.includes('dns.rebind_protection') ?? false;
+
+const allowPrivate = (domain: string) =>
+  store.apply((config) => ({
+    ...config,
+    dns: { ...config.dns, rebind_exceptions: [...new Set([...config.dns.rebind_exceptions, domain])] },
+  }));
+
 /** Leaves a site alone: no URL rules, hidden elements or scriptlets. */
 const stopInspecting = (host: string) =>
   store.apply((config) => ({
@@ -270,9 +280,15 @@ function Row({ entry, open, toggle }: { entry: QueryEntry; open: boolean; toggle
               <dt>Client</dt>
               <dd>{entry.client}</dd>
             </dl>
-            <Action run={() => setRule(entry.domain, blocked)}>
-              {blocked ? 'Always allow' : 'Always block'} {entry.domain}
-            </Action>{' '}
+            {isRebinding(entry) ? (
+              <Action run={() => allowPrivate(entry.domain)}>
+                Allow private addresses for {entry.domain}
+              </Action>
+            ) : (
+              <Action run={() => setRule(entry.domain, blocked)}>
+                {blocked ? 'Always allow' : 'Always block'} {entry.domain}
+              </Action>
+            )}{' '}
             {(entry.outcome === 'inspected' || entry.url) && (
               <Action run={() => stopInspecting(entry.domain)}>Never inspect {entry.domain}</Action>
             )}

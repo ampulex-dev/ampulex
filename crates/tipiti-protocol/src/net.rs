@@ -19,6 +19,21 @@ pub fn is_private(ip: IpAddr) -> bool {
     }
 }
 
+/// Addresses with which a public name can lead a browser to devices of the
+/// local network. `0.0.0.0` and `::` reach the browser's own machine, and
+/// `64:ff9b::/96` is the way to an IPv4 address through NAT64.
+pub fn is_internal(ip: IpAddr) -> bool {
+    match canonical(ip) {
+        IpAddr::V4(v4) => is_private(ip) || v4.octets()[0] == 0,
+        IpAddr::V6(v6) => match v6.segments() {
+            [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
+                is_internal(Ipv4Addr::from(u32::from(high) << 16 | u32::from(low)).into())
+            }
+            _ => is_private(ip) || v6.is_unspecified(),
+        },
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Cidr {
     pub address: IpAddr,
@@ -253,6 +268,32 @@ mod tests {
             prefix: 24,
             index,
             up: true,
+        }
+    }
+
+    #[test]
+    fn internal_addresses() {
+        for ip in [
+            "192.168.1.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "::",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::192.168.1.1",
+            "64:ff9b::0.0.0.0",
+        ] {
+            assert!(is_internal(ip.parse().unwrap()), "{ip} is public | expected: internal");
+        }
+        for ip in ["9.9.9.9", "172.32.0.1", "100.64.0.1", "2620:fe::fe", "::ffff:9.9.9.9", "64:ff9b::9.9.9.9"]
+        {
+            assert!(!is_internal(ip.parse().unwrap()), "{ip} is internal | expected: public");
         }
     }
 

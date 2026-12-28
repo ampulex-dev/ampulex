@@ -178,7 +178,8 @@ api_types! {
 
     /// Why a domain was blocked or allowed.
     pub struct Reason {
-        /// List ids; `custom` for the user's own rules and `policy:<name>` for policy domains.
+        /// List ids; `custom` for the user's own rules, `policy:<name>` for policy domains and
+        /// `dns.rebind_protection` for that setting, whose `rule` is the address.
         pub lists: Vec<String>,
         pub rule: String,
     }

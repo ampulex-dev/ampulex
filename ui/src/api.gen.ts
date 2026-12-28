@@ -162,6 +162,10 @@ export interface DnsConfig {
   port: number;
   /** Queries per second for each client; 0 disables the limit. */
   rate_limit: number;
+  /** Domains, with their subdomains, that `rebind_protection` leaves alone. Names with a route or record need no entry. */
+  rebind_exceptions: string[];
+  /** Refuse public names that lead to addresses of the local network. */
+  rebind_protection: boolean;
   record: RecordConfig[];
   route: RouteConfig[];
   /** How long a query may wait for all upstreams together. */
@@ -415,7 +419,7 @@ export interface RawConfig {
 
 /** Why a domain was blocked or allowed. */
 export interface Reason {
-  /** List ids; `custom` for the user's own rules and `policy:<name>` for policy domains. */
+  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains and `dns.rebind_protection` for that setting, whose `rule` is the address. */
   lists: string[];
   rule: string;
 }

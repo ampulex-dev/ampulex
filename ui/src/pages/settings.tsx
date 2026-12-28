@@ -121,6 +121,23 @@ export function Settings() {
         />
       </Card>
 
+      <Card
+        title="DNS rebinding"
+        help="A web page can use a public name that leads to a private address to reach your router and other devices."
+      >
+        <Toggle
+          path="dns.rebind_protection"
+          label="Refuse public names that lead to private addresses"
+          help="Some services need such names, for example Plex. Names with a record or route still work."
+        />
+        <Lines
+          path="dns.rebind_exceptions"
+          label="Domains that may lead to private addresses"
+          placeholder="plex.direct"
+          help="With their subdomains."
+        />
+      </Card>
+
       <Password />
       <Tokens />
       <Raw />

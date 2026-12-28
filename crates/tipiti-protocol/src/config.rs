@@ -86,6 +86,11 @@ config_types! {
         pub block_ipv6: bool,
         /// Tell Firefox and iCloud Private Relay to keep using this resolver.
         pub keep_browsers_local: bool,
+        /// Refuse public names that lead to addresses of the local network.
+        pub rebind_protection: bool,
+        /// Domains, with their subdomains, that `rebind_protection` leaves
+        /// alone. Names with a route or record need no entry.
+        pub rebind_exceptions: Vec<String>,
         pub cache: CacheConfig,
         pub block: BlockConfig,
         pub pool: Vec<PoolConfig>,
@@ -398,6 +403,8 @@ impl Default for DnsConfig {
             ]),
             block_ipv6: false,
             keep_browsers_local: true,
+            rebind_protection: false,
+            rebind_exceptions: Vec::new(),
             cache: CacheConfig::default(),
             block: BlockConfig::default(),
             pool: vec![
@@ -795,6 +802,9 @@ impl Config {
         for (n, name) in dns.local_names.iter().enumerate() {
             i.check(format!("dns.local_names[{n}]"), host_name(name));
         }
+        for (n, name) in dns.rebind_exceptions.iter().enumerate() {
+            i.check(format!("dns.rebind_exceptions[{n}]"), host_name(name));
+        }
         if dns.cache.min_ttl > dns.cache.max_ttl {
             i.add(
                 "dns.cache.min_ttl",
@@ -1121,6 +1131,14 @@ mod tests {
             issue_paths(&config),
             ["dns.pool[0].fallback", "device[0].policy", "device[0].match", "panel.port"]
         );
+    }
+
+    #[test]
+    fn rebind_protection_is_off_and_its_exceptions_are_names() {
+        let mut config = Config::default();
+        assert!(!config.dns.rebind_protection);
+        config.dns.rebind_exceptions = vec!["plex.direct".into(), "192.168.1.0/24".into()];
+        assert_eq!(issue_paths(&config), ["dns.rebind_exceptions[1]"]);
     }
 
     #[test]
