@@ -127,7 +127,7 @@ fn check(text: impl Read, limit: u64) -> io::Result<(u64, Inspection)> {
     Ok((limit - text.get_ref().remaining, found))
 }
 
-/// Opens a stored list, or the plain text of an earlier version. A damaged
+/// Opens a stored list; a file without `.gz` is read as it is. A damaged
 /// compressed file fails while it is read, at its end at the latest.
 pub fn open(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
     let file = BufReader::new(File::open(path)?);
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_files_of_earlier_versions_open() {
+    fn a_file_without_gz_is_read_as_it_is() {
         let file = TestFile::new("plain.txt");
         fs::write(&file.0, "||a.com^\n").unwrap();
         assert_eq!(file.read().unwrap(), "||a.com^\n");

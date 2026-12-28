@@ -36,18 +36,17 @@ struct Meta {
     checked: u64,
     /// Unix seconds of the last new text, even if only comments changed.
     updated: u64,
-    /// Hash of the domain rules. Earlier versions counted downloads instead.
+    /// Hash of the domain rules.
     #[serde(default)]
     version: u64,
-    /// Hash of the rules for the URL engine; 0 if an earlier version saved the
-    /// list.
+    /// Hash of the rules for the URL engine.
     #[serde(default)]
     url_version: u64,
     /// Size of the text.
     bytes: u64,
-    /// Size of the file. Earlier versions saved the text as it is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    file_bytes: Option<u64>,
+    /// Size of the file.
+    #[serde(default)]
+    file_bytes: u64,
     domains: u64,
     skipped: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,19 +217,9 @@ impl Lists {
         ))
     }
 
-    fn compressed_file(&self, id: &str) -> PathBuf {
-        self.directory.join(format!("{id}.txt.gz"))
-    }
-
-    /// Where earlier versions saved the text of a list.
-    fn plain_file(&self, id: &str) -> PathBuf {
-        self.directory.join(format!("{id}.txt"))
-    }
-
-    /// The saved file of a list, if it has one.
+    /// The saved file of a list.
     fn file(&self, id: &str) -> PathBuf {
-        let (compressed, plain) = (self.compressed_file(id), self.plain_file(id));
-        if compressed.is_file() || !plain.is_file() { compressed } else { plain }
+        self.directory.join(format!("{id}.txt.gz"))
     }
 
     /// Waits for the disk, so call it off the async threads.
@@ -249,9 +238,8 @@ impl Lists {
     /// another size than when it was saved. A power loss can cut off the end of
     /// a file.
     fn is_damaged(&self, id: &str, meta: &Meta) -> bool {
-        let (is_downloaded, size) = (meta.updated > 0, meta.file_bytes.unwrap_or(meta.bytes));
-        let is_whole = || fs::metadata(self.file(id)).is_ok_and(|file| file.len() == size);
-        is_downloaded && (meta.is_unreadable || !is_whole())
+        let is_whole = || fs::metadata(self.file(id)).is_ok_and(|file| file.len() == meta.file_bytes);
+        meta.updated > 0 && (meta.is_unreadable || !is_whole())
     }
 
     /// Whether a list has to be downloaded although it may not have changed.
@@ -277,18 +265,14 @@ impl Lists {
     /// if they are not known, as in a file left from another address.
     ///
     /// The engine often has the rules of a damaged file already. If not, it
-    /// notices the damage, except in the plain text of an earlier version.
+    /// notices the damage.
     #[cfg(feature = "proxy")]
     pub fn files(&self, config: &Config) -> Vec<(String, u64, PathBuf)> {
         let state = self.state();
         let lists = config.filter.list.iter().filter(|l| l.enabled && l.kind == ListKind::Block);
         lists
             .map(|l| (l, state.index.meta(l)))
-            .filter(|(l, meta)| {
-                !meta.is_some_and(|m| {
-                    m.is_unreadable || m.has_no_file || m.url_version == 0 && self.is_damaged(&l.id, m)
-                })
-            })
+            .filter(|(_, meta)| !meta.is_some_and(|m| m.is_unreadable || m.has_no_file))
             .map(|(l, meta)| (l.id.clone(), meta.map_or(0, |m| m.url_version), self.file(&l.id)))
             .filter(|(_, version, path)| *version != 0 || path.is_file())
             .collect()
@@ -394,7 +378,7 @@ impl Lists {
             let name = entry.file_name();
             // Ids have no dots.
             let Some((id, end)) = name.to_str().and_then(|name| name.split_once('.')) else { continue };
-            if ["txt.gz", "txt", "tmp"].contains(&end) && !is_configured(id) {
+            if ["txt.gz", "tmp"].contains(&end) && !is_configured(id) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -514,9 +498,7 @@ impl Lists {
         let (rules, text_bytes) = {
             let state = self.state();
             let lists = new.iter().filter_map(|(_, input)| state.index.lists.get(&input.0));
-            lists.fold((0, 0), |(rules, bytes), m| {
-                (rules + m.domains, bytes + m.file_bytes.unwrap_or(m.bytes))
-            })
+            lists.fold((0, 0), |(rules, bytes), m| (rules + m.domains, bytes + m.file_bytes))
         };
         let takes = deletes && compiler.surely_fits(new.len() as u32, rules);
         let has_room = |needed| {
@@ -559,9 +541,7 @@ impl Lists {
             if let Some(meta) = state.index.lists.get_mut(id) {
                 meta.has_no_file = true;
             }
-            for file in [self.compressed_file(id), self.plain_file(id)] {
-                let _ = fs::remove_file(file);
-            }
+            let _ = fs::remove_file(self.file(id));
         }
     }
 
@@ -683,7 +663,7 @@ impl Lists {
                     version: found.domain_hash,
                     url_version: found.url_hash,
                     bytes,
-                    file_bytes: Some(file_bytes),
+                    file_bytes,
                     domains: found.count.domains,
                     skipped: found.count.skipped,
                     etag: validators.etag,
@@ -696,12 +676,9 @@ impl Lists {
                     self.keep_file(&list.id, new);
                     Ok(None)
                 } else {
-                    let (stored, current) = (temporary.clone(), self.compressed_file(&list.id));
-                    let plain = self.plain_file(&list.id);
+                    let (stored, current) = (temporary.clone(), self.file(&list.id));
                     let replaced = off_thread(move || {
-                        replace(&stored, &current).map_err(|e| format!("cannot save the list: {e}"))?;
-                        let _ = fs::remove_file(plain);
-                        Ok(())
+                        replace(&stored, &current).map_err(|e| format!("cannot save the list: {e}"))
                     });
                     replaced.await.map(|()| Some(new))
                 }
@@ -1007,10 +984,6 @@ mod tests {
         assert!(blocks(&set, "d.com") && !blocks(&set, "a.com"));
         assert!(fixture.lists.compile(&fixture.config, 5).is_none(), "compiled again without a reason");
         warns(&fixture, "Some rules are missing");
-        // Nothing would tell the proxy that half of a plain text is missing.
-        fixture.lists.state().index.lists.get_mut("list0").unwrap().url_version = 0;
-        #[cfg(feature = "proxy")]
-        assert_eq!(fixture.lists.files(&fixture.config).iter().map(|f| &f.0).collect::<Vec<_>>(), ["list1"]);
 
         // Lists that are not in use need no file.
         fixture.config.filter.list[0].enabled = false;
@@ -1048,40 +1021,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_files_of_earlier_versions_stay_in_use_until_the_list_changes() {
-        let fixture = Fixture::new("plain", &["||a.com^\n||b.com^\n"]);
+    async fn a_shortened_file_replaces_no_set_of_another_parser() {
+        let fixture = Fixture::new("shortened", &["||a.com^\n||b.com^\n"]);
         drop(fixture.update(1).await.unwrap());
-        let (compressed, plain) = (fixture.lists.file("list0"), fixture.lists.plain_file("list0"));
-        fs::remove_file(&compressed).unwrap();
-        fs::write(&plain, "||a.com^\n||b.com^\n").unwrap();
-        fixture.lists.state().index.lists.get_mut("list0").unwrap().file_bytes = None;
-        fixture.lists.state().index.compiled = Compiled::default();
-        fixture.lists.save_index();
-
-        let data = fixture.directory.join("data");
-        let upgraded = Lists::open(data, true).unwrap();
-        let set = turn(&upgraded, &fixture, 2).await.expect("a set of the plain file");
-        assert!(blocks(&set, "a.com") && blocks(&set, "b.com"));
-        assert!(plain.exists() && !compressed.exists(), "an unchanged list was downloaded again");
-
-        fixture.rewrite(0, "||c.com^\n");
-        upgraded.request_update(None);
-        assert!(blocks(&turn(&upgraded, &fixture, 3).await.unwrap(), "c.com"));
-        assert!(!plain.exists() && compressed.exists(), "expected only the compressed file of the new list");
-    }
-
-    /// Nothing but its size shows that a plain text lost its end.
-    #[tokio::test]
-    async fn a_shortened_plain_file_replaces_no_set_of_an_earlier_version() {
-        let fixture = Fixture::new("upgrade", &["||a.com^\n||b.com^\n"]);
-        drop(fixture.update(1).await.unwrap());
-        fs::remove_file(fixture.lists.compressed_file("list0")).unwrap();
-        fs::write(fixture.lists.plain_file("list0"), "||a.com^\n").unwrap();
-        {
-            let mut state = fixture.lists.state();
-            state.index.lists.get_mut("list0").unwrap().file_bytes = None;
-            state.index.compiled.parser = 0;
-        }
+        let file = fixture.lists.file("list0");
+        let bytes = fs::read(&file).unwrap();
+        fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+        fixture.lists.state().index.compiled.parser = 0;
         assert!(fixture.lists.compile(&fixture.config, 2).is_none(), "half a list replaced a whole one");
         assert!(blocks(&fixture.lists.open_compiled(), "b.com"), "the previous set is gone");
         let warnings = fixture.lists.warnings(&fixture.config);
@@ -1511,7 +1457,7 @@ mod tests {
         let fixture = Fixture::new("keep-file", &["||a.com^\n"]);
         fixture.update(1).await;
         let meta = || fixture.lists.state().index.lists["list0"].clone();
-        let edition = |bytes| Meta { bytes, file_bytes: Some(1), ..meta() };
+        let edition = |bytes| Meta { bytes, file_bytes: 1, ..meta() };
         let file_bytes = meta().file_bytes;
         fixture.lists.keep_file("list0", edition(500));
         assert_eq!((meta().bytes, meta().file_bytes), (500, file_bytes), "the file is the previous one");
@@ -1610,7 +1556,7 @@ mod tests {
         let stored = store::store(text, false, Limits { text: 1 << 20, file: 1 << 20 }, &file).unwrap();
         {
             let mut state = fixture.lists.state();
-            state.index.lists.get_mut("list0").unwrap().file_bytes = Some(stored.file_bytes);
+            state.index.lists.get_mut("list0").unwrap().file_bytes = stored.file_bytes;
             state.index.compiled.parser = PARSER_REVISION - 1;
         }
         let set = fixture.lists.compile(&fixture.config, 2).expect("a set although no list changed");
@@ -1636,7 +1582,6 @@ mod tests {
         // A crash can leave part of a download.
         let partial = fixture.directory.join("data").join("list0.tmp");
         fs::write(&partial, "||a").unwrap();
-        fs::write(fixture.lists.plain_file("list0"), "||a.com^\n").unwrap();
         let removed = fixture.config.filter.list.remove(0);
         fixture.config.filter.list[0].enabled = false;
 
@@ -1644,7 +1589,6 @@ mod tests {
         assert!(!blocks(&set, "a.com") && !blocks(&set, "b.com") && blocks(&set, "c.com"));
         let left = ["list0", "list1", "list2"].map(|id| fixture.lists.file(id).exists());
         assert_eq!(left, [false, true, true], "files of a removed, a disabled and an active list");
-        assert!(!fixture.lists.plain_file("list0").exists(), "the file of an earlier version is still there");
         assert!(!partial.exists(), "a partial download of a removed list is still there");
         let reopened = Lists::open(fixture.directory.join("data"), true).unwrap();
         let known: Vec<_> = reopened.state().index.lists.keys().cloned().collect();

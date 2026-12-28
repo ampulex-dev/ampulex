@@ -3,10 +3,9 @@
 use super::{
     Age,
     block::{Entry, MAX_BLOCK, OpenBlock, Wanted},
-    lines, lock, pieces,
+    lock, pieces,
 };
 use std::{
-    cmp::Reverse,
     collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -71,25 +70,6 @@ struct Files {
 struct Segment {
     first_id: u64,
     size: u64,
-    format: Format,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Format {
-    /// See [`lines`]. Such files are only read.
-    Lines,
-    /// See [`pieces`]. Another format needs another file extension, because older
-    /// versions skip files with one they do not know.
-    Pieces,
-}
-
-impl Format {
-    fn extension(self) -> &'static str {
-        match self {
-            Self::Lines => "jsonl",
-            Self::Pieces => "blocks",
-        }
-    }
 }
 
 impl Segment {
@@ -97,22 +77,17 @@ impl Segment {
     /// without any has the id of its name.
     fn last_id(&self, directory: &Path) -> io::Result<u64> {
         let mut file = File::open(self.path(directory))?;
-        let last = match self.format {
-            Format::Lines => lines::last_id(&mut file),
-            Format::Pieces => pieces::last_id(&mut file),
-        };
-        Ok(last?.unwrap_or(self.first_id))
+        Ok(pieces::last_id(&mut file)?.unwrap_or(self.first_id))
     }
 
     fn path(&self, directory: &Path) -> PathBuf {
-        directory.join(format!("queries-{:016}.{}", self.first_id, self.format.extension()))
+        directory.join(format!("queries-{:016}.blocks", self.first_id))
     }
 
     fn of_file(file: &fs::DirEntry) -> Option<Self> {
         let name = file.file_name().into_string().ok()?;
-        let (first_id, extension) = name.strip_prefix("queries-")?.split_once('.')?;
-        let format = [Format::Lines, Format::Pieces].into_iter().find(|f| f.extension() == extension)?;
-        Some(Self { first_id: first_id.parse().ok()?, size: file.metadata().ok()?.len(), format })
+        let first_id = name.strip_prefix("queries-")?.strip_suffix(".blocks")?;
+        Some(Self { first_id: first_id.parse().ok()?, size: file.metadata().ok()?.len() })
     }
 }
 
@@ -183,36 +158,12 @@ impl DiskLog {
             (files.directory.clone(), files.segments.clone())
         };
         // Newest first. What was read of a file before an error still counts.
-        let files_of = |format| {
-            let older = segments.iter().rev().filter(move |s| s.format == format && s.first_id < before);
-            older.filter_map(|segment| File::open(segment.path(&directory)).ok())
-        };
-        let known = entries.len();
-        for mut file in files_of(Format::Pieces) {
+        let older = segments.iter().rev().filter(|segment| segment.first_id < before);
+        for mut file in older.filter_map(|segment| File::open(segment.path(&directory)).ok()) {
             if entries.len() >= filter.limit {
                 break;
             }
             let _ = pieces::read(&mut file, wanted, before, entries);
-        }
-
-        // After a downgrade, an older version may have written lines that are newer
-        // than some pieces.
-        let filter = QueryFilter { limit: filter.limit - known, ..filter.clone() };
-        let mut found = Vec::new();
-        for mut file in files_of(Format::Lines) {
-            let is_full = entries.len() - known >= filter.limit;
-            let is_older = |oldest: &QueryEntry| {
-                lines::last_id(&mut file).ok().flatten().is_none_or(|last| last < oldest.id)
-            };
-            if found.len() >= filter.limit || is_full && entries.last().is_some_and(is_older) {
-                break;
-            }
-            let _ = lines::read(&mut file, &filter, before, &mut found);
-        }
-        if !found.is_empty() {
-            entries.append(&mut found);
-            entries[known..].sort_unstable_by_key(|entry| Reverse(entry.id));
-            entries.truncate(known + filter.limit);
         }
     }
 
@@ -330,17 +281,11 @@ impl Files {
 
     /// Ids must keep growing across restarts, even if the clock went back.
     fn last_id(&self) -> u64 {
-        // Either format can have the newest entry, see [`DiskLog::search`].
-        let newest = [Format::Lines, Format::Pieces]
-            .into_iter()
-            .filter_map(|format| self.segments.iter().rfind(|segment| segment.format == format));
-        newest.map(|segment| segment.last_id(&self.directory).unwrap_or(segment.first_id)).max().unwrap_or(0)
+        self.segments.back().map_or(0, |segment| segment.last_id(&self.directory).unwrap_or(segment.first_id))
     }
 
-    /// The files that have only entries from before `cutoff`. An older version may
-    /// have written to an older file last, so any of them can be the one with
-    /// newer entries. So can one that cannot be read now, for example because too
-    /// many files are open.
+    /// The files that have only entries from before `cutoff`. One that cannot be
+    /// read now, for example because too many files are open, may have newer ones.
     fn expired(&self, cutoff: u64) -> Vec<Segment> {
         let is_expired = |segment: &&Segment| {
             segment.first_id < cutoff
@@ -389,14 +334,11 @@ impl Files {
         write_all: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
     ) {
         let most = self.limit / SEGMENTS;
-        let has_room = |segment: &Segment| {
-            segment.format == Format::Pieces
-                && segment.size < most
-                && !self.age.is_split_due(segment.first_id, first_id)
-        };
+        let has_room =
+            |segment: &Segment| segment.size < most && !self.age.is_split_due(segment.first_id, first_id);
         if !self.segments.back().is_some_and(has_room) {
             self.current = None;
-            self.segments.push_back(Segment { first_id, size: 0, format: Format::Pieces });
+            self.segments.push_back(Segment { first_id, size: 0 });
         }
         let Some(segment) = self.segments.back_mut() else { return };
         if self.current.is_none() {
@@ -623,98 +565,21 @@ mod tests {
         writer.abort();
     }
 
-    /// Lines of an older version stay as they are, also with a line that a crash
-    /// cut off, and new entries go to another file.
     #[test]
-    fn files_of_older_versions_stay_readable() {
-        let mut test = TestJournal::new("older", |c| c.limits.log_disk = ByteSize::mib(1));
+    fn a_file_with_another_extension_is_left_alone() {
+        let mut test = TestJournal::new("leftover", |c| c.limits.log_disk = ByteSize::mib(1));
         fs::create_dir_all(&test.directory).unwrap();
-        let lines = |ids: std::ops::Range<u64>| {
-            ids.flat_map(|id| line(&entry(id, &format!("{id}.example")))).collect::<Vec<u8>>()
-        };
-        let segment = |first_id, format| Segment { first_id, size: 0, format }.path(&test.directory);
-        let (old, newest) = (lines(100..4_000), [lines(4_000..4_100), b"{\"id\":41".to_vec()].concat());
-        fs::write(segment(100, Format::Lines), &old).unwrap();
-        fs::write(segment(4_000, Format::Lines), &newest).unwrap();
-        fs::write(test.directory.join("queries-9.other"), "not ours").unwrap();
+        // As a build from before the first release left it.
+        let leftover = test.directory.join("queries-9999999999999999.jsonl");
+        fs::write(&leftover, "{\"id\":9999999999999999}\n").unwrap();
 
         test.journal = Journal::new(test.directory.clone(), &test.config);
-        assert_eq!(test.journal.disk_used(), (old.len() + newest.len()) as u64, "bytes of the old files");
-        assert_eq!(test.journal.disk.last_id(), 4_099);
+        assert_eq!((test.journal.disk_used(), test.journal.disk.last_id()), (0, 0), "bytes and last id");
         test.add("new.example", Outcome::Cached);
         test.journal.flush();
-        let expected: Vec<_> =
-            (100..4_100).map(|id| format!("{id}.example")).chain(["new.example".to_owned()]).collect();
-        assert!(
-            test.on_disk() == expected,
-            "{} entries | expected: {}",
-            test.on_disk().len(),
-            expected.len()
-        );
-        assert_eq!(fs::read(segment(4_000, Format::Lines)).unwrap(), newest, "the newest old file");
-        let last = lock(&test.journal.disk.files).segments.back().copied().unwrap();
-        assert_eq!(last.format, Format::Pieces, "the format of a new file");
-
-        // New files count together with the old ones, which leave first.
-        for n in 0..40_000 {
-            test.add(&format!("{n}.{}.example", "x".repeat(20)), Outcome::Cached);
-        }
-        test.journal.flush();
-        assert!(!segment(100, Format::Lines).exists(), "the oldest file after the limit was reached");
-        assert!(test.journal.disk_used() <= 1 << 20);
+        assert_eq!(test.on_disk(), ["new.example"]);
         test.journal.clear().unwrap();
-        let left: Vec<_> = fs::read_dir(&test.directory).unwrap().map(|f| f.unwrap().file_name()).collect();
-        assert_eq!(left, ["queries-9.other"], "files after clearing");
-    }
-
-    /// An older version goes on with its last file and does not see the new ones,
-    /// so both formats can have entries from the same time.
-    #[test]
-    fn entries_stay_in_order_after_a_downgrade_and_an_update() {
-        let test = TestJournal::new("downgrade", |c| c.limits.log_disk = ByteSize::mib(64));
-        let mut old = Vec::new();
-        for id in 1..=9_000 {
-            let domain = format!("{id}.{}.example", if id % 7 == 0 { "rare" } else { "usual" });
-            // The versions take turns, for 1,000 entries each.
-            if id / 1_000 % 2 == 0 {
-                old.extend(line(&entry(id, &domain)));
-            } else {
-                write(&test.journal.disk, id, &domain);
-                if id % 100 == 0 {
-                    test.journal.flush();
-                }
-            }
-        }
-        test.journal.flush();
-        let path = Segment { first_id: 1, size: 0, format: Format::Lines }.path(&test.directory);
-        fs::write(path, old).unwrap();
-        let journal = Journal::new(test.directory.clone(), &test.config);
-        assert_eq!(journal.disk.last_id(), 9_000, "the last id, which is in the {:?}", Format::Pieces);
-        for (limit, search) in [(7, "rare"), (100, ""), (1_500, "usual"), (1_500, "nowhere"), (20_000, "")] {
-            let mut filter = QueryFilter { limit, search: search.into(), ..Default::default() };
-            let mut received = Vec::new();
-            loop {
-                let page = journal.queries(&filter);
-                received.extend(page.entries.iter().map(|entry| entry.id));
-                filter.before = page.next;
-                if page.next.is_none() {
-                    break;
-                }
-            }
-            let is_wanted = |id: &u64| match search {
-                "rare" => id.is_multiple_of(7),
-                "usual" => !id.is_multiple_of(7),
-                other => other.is_empty(),
-            };
-            let expected: Vec<u64> = (1..=9_000).rev().filter(is_wanted).collect();
-            let same = received.iter().zip(&expected).take_while(|(a, b)| a == b).count();
-            assert!(
-                received == expected,
-                "pages of {limit} for {search:?}: {} entries, the first {same} are right | expected: {}",
-                received.len(),
-                expected.len()
-            );
-        }
+        assert!(leftover.exists(), "a file that is not part of the log was deleted");
     }
 
     /// A disk with room for so many bytes more.
@@ -782,22 +647,18 @@ mod tests {
         write(&test.journal.disk, last, "b.example");
         test.journal.flush();
         let newest = lock(&test.journal.disk.files).segments[0];
-        let pieces = fs::read(newest.path(&test.directory)).unwrap();
-        let old = [line(&entry(last - 1, "a.example")), line(&entry(last, "b.example"))].concat();
+        let whole = fs::read(newest.path(&test.directory)).unwrap();
         fs::remove_file(newest.path(&test.directory)).unwrap();
-        for (format, whole) in [(Format::Pieces, pieces), (Format::Lines, old)] {
-            let path = Segment { first_id: 5, size: 0, format }.path(&test.directory);
-            for damage in [Vec::new(), b"{\"id\":11529".to_vec(), vec![0; 200_000], whole[..20].to_vec()] {
-                fs::write(&path, [whole.clone(), damage.clone()].concat()).unwrap();
-                let reopened = DiskLog::open(test.directory.clone(), 1 << 20, Age::default());
-                assert_eq!(reopened.last_id(), last, "{format:?} after {} bytes of damage", damage.len());
-            }
-            for content in ["", "no entry here"] {
-                fs::write(&path, content).unwrap();
-                let reopened = DiskLog::open(test.directory.clone(), 1 << 20, Age::default());
-                assert_eq!(reopened.last_id(), 5, "a file with {content:?} has only the id in its name");
-            }
-            fs::remove_file(path).unwrap();
+        let path = Segment { first_id: 5, size: 0 }.path(&test.directory);
+        for damage in [Vec::new(), b"not a piece".to_vec(), vec![0; 200_000], whole[..20].to_vec()] {
+            fs::write(&path, [whole.clone(), damage.clone()].concat()).unwrap();
+            let reopened = DiskLog::open(test.directory.clone(), 1 << 20, Age::default());
+            assert_eq!(reopened.last_id(), last, "after {} bytes of damage", damage.len());
+        }
+        for content in ["", "no entry here"] {
+            fs::write(&path, content).unwrap();
+            let reopened = DiskLog::open(test.directory.clone(), 1 << 20, Age::default());
+            assert_eq!(reopened.last_id(), 5, "a file with {content:?} has only the id in its name");
         }
     }
 }

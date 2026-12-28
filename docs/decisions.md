@@ -72,8 +72,7 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   Otherwise the kernel would end Tipiti, which would start again and run out of memory again, without DNS in between.
 - **The query log on disk** (`queries-*.blocks`) has the same blocks, each with its length and a checksum. Every write is a
   block of its own, so a crash costs the last one at most. An entry takes 13 to 40 bytes instead of about 214 as JSON, and
-  half of what `gzip` for each write would take. Files with JSON lines from older versions stay readable until a limit
-  removes them. An older version ignores the new files after a downgrade: it does not show, count or delete them.
+  half of what `gzip` for each write would take.
 - **Compiled URL rules** are a memory-mapped file too. `adblock` does not check the offsets in it, and a checksum finds
   damage but no forgery, so the file is only as trustworthy as its place: a directory that only the proxy's user can enter,
   next to the CA key. The key of the file covers the lists, the user's rules, the resources, the included scriptlets and the

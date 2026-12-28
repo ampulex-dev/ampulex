@@ -107,9 +107,6 @@ mod linux {
         match core_user {
             None => eprintln!("tipitid: running as root, because the user \"tipiti\" does not exist"),
             Some(user) => {
-                if proxy_user.is_some() {
-                    keep_ca_from_core(paths, user);
-                }
                 for directory in [&paths.data, paths.cache()] {
                     give_directory(directory, user)
                         .map_err(|e| format!("cannot prepare {}: {e}", directory.display()))?;
@@ -128,26 +125,6 @@ mod linux {
         // Children die with the thread that started them, so there is only one.
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
         runtime.map_err(|e| format!("cannot start the runtime: {e}"))?.block_on(supervisor.serve(arguments))
-    }
-
-    /// Handles a CA from the time before the proxy had its own user, which is
-    /// inside the data directory that the core is about to get.
-    fn keep_ca_from_core(paths: &Paths, core: User) {
-        use std::os::unix::fs::MetadataExt;
-        let (old, new) = (paths.proxy(false), paths.proxy(true));
-        if old == new || !old.is_dir() {
-            return;
-        }
-        // Root alone could read it until now, so moving it is enough.
-        let was_private = std::fs::metadata(&paths.data).is_ok_and(|m| m.uid() != core.uid);
-        if was_private && !new.exists() && std::fs::rename(&old, &new).is_ok() {
-            return;
-        }
-        eprintln!(
-            "tipitid: {} contains an old CA that the DNS process can read. Remove its certificate from your \
-             devices and delete the directory.",
-            old.display()
-        );
     }
 
     fn describe(status: std::io::Result<ExitStatus>) -> String {

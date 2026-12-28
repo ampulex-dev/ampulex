@@ -3,7 +3,6 @@
 
 mod block;
 mod disk;
-mod lines;
 mod memory;
 mod pieces;
 mod stats;
@@ -59,12 +58,6 @@ pub struct ProxyEntry {
     pub duration_us: u32,
     pub reason: Option<Reason>,
     pub url: Option<String>,
-}
-
-fn matches(filter: &QueryFilter, domain: &str, client: &str, device: Option<&str>, outcome: Outcome) -> bool {
-    filter.outcome.is_none_or(|wanted| wanted == outcome)
-        && (filter.search.is_empty() || domain.contains(&filter.search))
-        && (filter.client.is_empty() || client == filter.client || device == Some(&filter.client))
 }
 
 #[derive(Clone, Copy)]

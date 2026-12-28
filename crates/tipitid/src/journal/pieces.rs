@@ -207,8 +207,7 @@ mod tests {
     use super::{
         super::{
             block::{MAX_BLOCK, OpenBlock},
-            matches,
-            tests::{Dice, Sample},
+            tests::{Dice, Sample, matches},
         },
         *,
     };
