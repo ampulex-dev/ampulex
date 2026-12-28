@@ -185,13 +185,32 @@ fn show_queries(page: &Value) -> String {
         let client = entry["device"].as_str().or(entry["client"].as_str()).unwrap_or_default();
         let rule = entry["reason"]["rule"].as_str().unwrap_or_default();
         out + &format!(
-            "{:<10} {:<6} {:<24} {} {rule}\n",
+            "{}  {:<10} {:<6} {:<24} {} {rule}\n",
+            utc(entry["time"].as_u64().unwrap_or(0)),
             text(&entry["outcome"]),
             text(&entry["kind"]),
             client,
             text(&entry["domain"])
         )
     })
+}
+
+/// Date and time of a moment in milliseconds since 1970. The command has no
+/// time zone database, so it says UTC.
+fn utc(unix_ms: u64) -> String {
+    let seconds = unix_ms / 1000;
+    let (days, second) = (seconds / 86_400, seconds % 86_400);
+    // Howard Hinnant's algorithm, for years from 1970. It counts from 1 March
+    // of the year 0, so that the leap day ends a year.
+    let days = days + 719_468;
+    let (era, of_era) = (days / 146_097, days % 146_097);
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!("{year}-{month:02}-{day:02} {:02}:{:02}:{:02}Z", second / 3600, second / 60 % 60, second % 60)
 }
 
 fn show_check(check: &Value) -> String {
@@ -259,6 +278,21 @@ mod tests {
             shown.contains("paused for 30") && shown.contains("25.0%") && shown.contains("warning: careful"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn queries_show_when_they_came() {
+        let page = json!({ "entries": [{ "time": 1_830_000_000_123_u64, "outcome": "blocked", "kind": "A",
+            "client": "10.0.0.2", "domain": "x.com" }] });
+        assert!(show_queries(&page).starts_with("2027-12-28 13:20:00Z  blocked "), "{}", show_queries(&page));
+        for (unix_ms, expected) in [
+            (0, "1970-01-01 00:00:00Z"),
+            (951_827_696_000, "2000-02-29 12:34:56Z"),
+            (4_107_542_399_999, "2100-02-28 23:59:59Z"),
+            (4_107_542_400_000, "2100-03-01 00:00:00Z"),
+        ] {
+            assert_eq!(utc(unix_ms), expected, "{unix_ms}");
+        }
     }
 
     #[test]

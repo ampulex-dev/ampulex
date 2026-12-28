@@ -1,7 +1,7 @@
 import type { FunctionComponent } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Capabilities, Info, Profile } from './api.gen.ts';
-import { ApiFailure, connect, post, setUnauthorizedHandler, startSession } from './api.ts';
+import { ApiFailure, connect, post, reachability, setUnauthorizedHandler, startSession } from './api.ts';
 import { Devices } from './pages/devices.tsx';
 import { Dns } from './pages/dns.tsx';
 import { Filters } from './pages/filters.tsx';
@@ -31,12 +31,15 @@ export function App() {
   const [info, setInfo] = useState<Info | null>(null);
   const [error, setError] = useState('');
   const [path, setPath] = useState(currentPath);
+  const [down, setDown] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const shown = useRef(path);
 
   const start = async () => {
     try {
       const next = await connect();
-      if (next.authenticated) await store.load();
-      document.title = next.name;
+      // A session can end while something is being edited. That stays.
+      if (next.authenticated && !store.dirty) await store.load();
       setInfo(next);
       setError('');
     } catch (failure) {
@@ -47,8 +50,17 @@ export function App() {
     const navigate = () => setPath(currentPath());
     addEventListener('hashchange', navigate);
     setUnauthorizedHandler(() => setInfo((old) => old && { ...old, authenticated: false }));
+    const stopWatching = reachability.watch(setDown);
+    const warn = (event: Event) => {
+      if (store.dirty) event.preventDefault();
+    };
+    addEventListener('beforeunload', warn);
     void start();
-    return () => removeEventListener('hashchange', navigate);
+    return () => {
+      removeEventListener('hashchange', navigate);
+      removeEventListener('beforeunload', warn);
+      stopWatching();
+    };
   }, []);
   // The daemon may be restarting; keep trying quietly.
   useEffect(() => {
@@ -56,6 +68,15 @@ export function App() {
     const timer = setTimeout(start, 3000);
     return () => clearTimeout(timer);
   }, [error]);
+  const [, title, Page] = PAGES.find(([name]) => name === path) ?? ['', 'Overview', Overview];
+  useEffect(() => {
+    if (info) document.title = info.authenticated ? `${title} · ${info.name}` : info.name;
+  }, [info, title]);
+  // The next key press or screen reader goes on from the new page.
+  useEffect(() => {
+    if (shown.current !== path) heading.current?.focus();
+    shown.current = path;
+  }, [path]);
 
   if (error)
     return (
@@ -66,7 +87,6 @@ export function App() {
   if (!info) return <main class="gate" aria-busy="true" />;
   if (!info.authenticated) return <Gate info={info} onDone={start} />;
 
-  const [, title, Page] = PAGES.find(([name]) => name === path) ?? ['', 'Overview', Overview];
   return (
     <div class="shell">
       <nav aria-label="Main">
@@ -96,7 +116,10 @@ export function App() {
         <p class="version">Tipiti {info.version}</p>
       </nav>
       <main>
-        <h1>{title}</h1>
+        <div role="status">{down && <p class="card issue">The server cannot be reached.</p>}</div>
+        <h1 ref={heading} tabIndex={-1}>
+          {title}
+        </h1>
         <Page capabilities={info.capabilities} />
       </main>
       <SaveBar />
@@ -104,49 +127,79 @@ export function App() {
   );
 }
 
-function SaveBar() {
+export function SaveBar() {
   const store = useStore();
   const [warnings, setWarnings] = useState<string[]>([]);
   useEffect(() => {
     if (store.warnings.length > 0) setWarnings(store.warnings);
   }, [store.warnings]);
-  if (!store.dirty && !store.error && warnings.length === 0) return null;
-  const elsewhere = store.issues.filter((issue) => !document.querySelector('.invalid') && issue.path);
+  const visible = store.dirty || !!store.error || warnings.length > 0 || store.moved !== null;
+  const save = () => {
+    // Its value is not in the draft, so saving would send another one.
+    const invalid = document.querySelector<HTMLElement>('main [aria-invalid="true"]');
+    if (!invalid) return void store.save();
+    for (let at = invalid.closest('details'); at; at = at.parentElement?.closest('details') ?? null)
+      at.open = true;
+    invalid.focus();
+  };
+  const reload = () => {
+    if (window.confirm('Load the configuration file again? Unsaved changes are lost.')) void store.reload();
+  };
+  // The region is there before its text, or screen readers miss the first one.
   return (
-    <div class="savebar" role="status">
-      <div>
-        {store.error ? <span class="issue">{store.error}</span> : store.dirty && 'You have unsaved changes.'}
-        {elsewhere.map((issue) => (
-          <p key={issue.path} class="issue">
-            {issue.path}: {issue.message}
-          </p>
-        ))}
-        {!store.dirty &&
-          warnings.map((warning) => (
-            <p key={warning} class="help">
-              Saved, but: {warning}
-            </p>
-          ))}
-      </div>
-      {store.dirty || store.error ? (
+    <div class={visible ? 'savebar' : undefined} role="status">
+      {visible && (
         <>
-          <button type="button" onClick={() => (store.error ? store.load() : store.discard())}>
-            Discard
-          </button>
-          <button type="button" class="primary" disabled={store.saving} onClick={() => store.save()}>
-            Save
-          </button>
+          <div>
+            {store.error ? (
+              <span class="issue">{store.error}</span>
+            ) : (
+              store.dirty && 'You have unsaved changes.'
+            )}
+            {store.issues
+              .filter((issue) => issue.path)
+              .map((issue) => (
+                <p key={issue.path} class="issue">
+                  {issue.path}: {issue.message}
+                </p>
+              ))}
+            {!store.dirty &&
+              warnings.map((warning) => (
+                <p key={warning} class="help">
+                  Saved, but: {warning}
+                </p>
+              ))}
+            {store.moved && (
+              <p>
+                The panel is now at <a href={store.moved}>{store.moved}</a>
+              </p>
+            )}
+          </div>
+          {store.conflict ? (
+            <button type="button" class="primary" onClick={reload}>
+              Reload the configuration
+            </button>
+          ) : store.dirty || store.error ? (
+            <>
+              <button type="button" onClick={() => (store.error ? store.load() : store.discard())}>
+                Discard
+              </button>
+              <button type="button" class="primary" disabled={store.saving} onClick={save}>
+                Save
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setWarnings([]);
+                store.dismiss();
+              }}
+            >
+              Dismiss
+            </button>
+          )}
         </>
-      ) : (
-        <button
-          type="button"
-          onClick={() => {
-            store.warnings = [];
-            setWarnings([]);
-          }}
-        >
-          Dismiss
-        </button>
       )}
     </div>
   );

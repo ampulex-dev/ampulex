@@ -1,0 +1,520 @@
+import { beforeEach, describe, expect, test } from 'bun:test';
+import { act } from 'preact/test-utils';
+import type { Config, ListenerStatus, QueryEntry } from '../src/api.gen.ts';
+import { listen, Reachability } from '../src/api.ts';
+import { App, SaveBar } from '../src/app.tsx';
+import { Lines, Num, Size } from '../src/fields.tsx';
+import { moment } from '../src/format.ts';
+import { Devices } from '../src/pages/devices.tsx';
+import { Dns } from '../src/pages/dns.tsx';
+import { Filters } from '../src/pages/filters.tsx';
+import { dnsServer } from '../src/pages/overview.tsx';
+import { Queries } from '../src/pages/queries.tsx';
+import { Settings } from '../src/pages/settings.tsx';
+import { panelAddress, store } from '../src/store.ts';
+import { Meter } from '../src/ui.tsx';
+import { browser, button, click, FakeEventSource, find, Refusal, settle, show, type } from './dom.ts';
+
+const page = browser();
+
+const config = () =>
+  ({
+    server: { name: 'tipiti' },
+    panel: { enabled: true, port: 8053, tls: 'auto', hosts: [], bind: ['lan'], allow: [] },
+    dns: {
+      port: 53,
+      pool: [{ name: 'main', strategy: 'weighted', upstreams: ['udp://9.9.9.9'] }],
+      route: [],
+      record: [],
+      block: { mode: 'null', ttl: 10, addresses: [] },
+      cache: {},
+      bind: ['lan'],
+      allow: ['private'],
+      rate_limit_exempt: [],
+      bootstrap: [],
+      local_names: [],
+      rebind_exceptions: [],
+    },
+    filter: {
+      enabled: true,
+      update_hours: 24,
+      rules: [],
+      list: [{ id: 'ads', name: 'Ads', url: 'https://ads.example/list', enabled: true, kind: 'block' }],
+    },
+    limits: { dns_cache: '8MiB' },
+    log: { exclude: [] },
+    policy: [],
+    device: [],
+    proxy: { exclude: [] },
+  }) as unknown as Config;
+
+/** A document as the daemon sends it. */
+const document_ = (value: Config, revision = 'r1') => ({ config: value, defaults: config(), revision });
+
+beforeEach(() => {
+  const draft = config();
+  Object.assign(store, {
+    saved: draft,
+    draft,
+    defaults: config(),
+    issues: [],
+    error: '',
+    conflict: false,
+    warnings: [],
+    moved: null,
+  });
+});
+
+const input = (selector = 'input') => find<HTMLInputElement>(page.root, selector);
+
+describe('number fields', () => {
+  test('can be emptied and typed again', async () => {
+    await show(page, <Num path="dns.port" label="Port" min={1} />);
+    await type(input(), '');
+    expect(input().value).toBe('');
+    expect(input().getAttribute('aria-invalid')).toBe('true');
+    expect(page.root.textContent).toContain('Write a whole number.');
+    expect(store.value('dns.port')).toBe(53);
+    await type(input(), '5353');
+    expect(store.value('dns.port')).toBe(5353);
+    expect(input().getAttribute('aria-invalid')).toBe('false');
+  });
+
+  test('follow the default and a discarded draft again', async () => {
+    await show(page, <Num path="dns.port" label="Port" />);
+    await type(input(), '54');
+    // Leaving the field and coming back keeps the 54.
+    await act(() => void input().dispatchEvent(new Event('focus')));
+    await type(input(), '');
+    await click(button(page.root, 'Use default'));
+    expect(input().value).toBe('53');
+    await type(input(), '');
+    await act(() => store.discard());
+    expect(input().value).toBe('53');
+  });
+
+  test('the weight of a server can be emptied', async () => {
+    page.daemon.on('GET /upstreams', () => []);
+    page.daemon.on('GET /interfaces', () => []);
+    await show(page, <Dns />);
+    const weight = () => input('.items input[type="number"]');
+    await type(weight(), '');
+    expect(weight().value).toBe('');
+    await type(weight(), '3');
+    expect(store.value('dns.pool.0.upstreams.0')).toEqual({ url: 'udp://9.9.9.9', weight: 3 });
+  });
+});
+
+describe('a field that cannot be read', () => {
+  /** Types 853 over the port, erases it, and changes another setting. */
+  async function halfErase() {
+    await show(
+      page,
+      <>
+        <main>
+          <details>
+            <Num path="dns.port" label="Port" />
+          </details>
+        </main>
+        <SaveBar />
+      </>,
+    );
+    for (const text of ['853', '85', '8', '']) await type(input(), text);
+    await act(() => store.set('server.name', 'x'));
+  }
+
+  test('leaves no half erased number in the draft', async () => {
+    await halfErase();
+    expect(store.value('dns.port')).toBe(53);
+    expect(input().value).toBe('');
+  });
+
+  test('a size gets its value back too', async () => {
+    await show(page, <Size path="limits.dns_cache" label="DNS cache" minimum="256KiB" />);
+    for (const text of ['16M', '16', '']) await type(input(), text);
+    expect(store.value('limits.dns_cache')).toBe('8MiB');
+  });
+
+  test('keeps the save from going out and is shown', async () => {
+    await halfErase();
+    await click(button(page.root, 'Save'));
+    expect(page.daemon.requests).toEqual([]);
+    expect(find<HTMLDetailsElement>(page.root, 'details').open).toBe(true);
+    expect(page.window.document.activeElement as unknown).toBe(input());
+  });
+});
+
+test('a new device stays open while its address is typed', async () => {
+  page.daemon.on('GET /devices', () => []);
+  await show(page, <Devices capabilities={{} as never} />);
+  await click(button(page.root, 'Add device'));
+  await type(find(page.root, 'textarea'), '192.168.1.20');
+  expect(find<HTMLDetailsElement>(page.root, 'details').open).toBe(true);
+});
+
+test('a conflict offers to load the file again', async () => {
+  let asked = '';
+  page.daemon.on('PUT /config', () => new Refusal(409, 'the file was edited; reload it first'));
+  page.daemon.on('POST /config/reload', () => ({ revision: 'r2', warnings: [] }));
+  page.daemon.on('GET /config', () => document_(config(), 'r2'));
+  await show(page, <SaveBar />);
+  await act(() => store.set('server.name', 'x'));
+  await click(button(page.root, 'Save'));
+  expect(page.root.textContent).toContain('the file was edited; reload it first');
+  expect([...page.root.querySelectorAll('button')].map((b) => b.textContent)).toEqual([
+    'Reload the configuration',
+  ]);
+  Object.assign(page.window, {
+    confirm: (message: string) => {
+      asked = message;
+      return true;
+    },
+  });
+  await click(button(page.root, 'Reload'));
+  expect(asked).toContain('Unsaved changes are lost');
+  expect(page.daemon.requests.slice(1)).toEqual(['POST /config/reload', 'GET /config']);
+  expect([store.dirty, store.error, store.conflict]).toEqual([false, '', false]);
+});
+
+test('the configuration file asks before it drops unsaved settings', async () => {
+  const asked: string[] = [];
+  page.daemon.on('GET /config/raw', () => ({ revision: 'r1', toml: '' }));
+  page.daemon.on('GET /status', () => new Promise(() => {}));
+  page.daemon.on('GET /tokens', () => []);
+  page.daemon.on('GET /interfaces', () => []);
+  await show(page, <Settings />);
+  Object.assign(page.window, {
+    confirm: (message: string) => {
+      asked.push(message);
+      return false;
+    },
+  });
+  await click(button(page.root, 'Edit as text'));
+  await act(() => store.set('server.name', 'x'));
+  await type(find(page.root, 'textarea.code'), '# new');
+  await click(button(page.root, 'Save file'));
+  await click(button(page.root, 'Reload from disk'));
+  expect(asked).toHaveLength(2);
+  expect(page.daemon.requests.filter((r) => r.startsWith('PUT') || r.startsWith('POST'))).toEqual([]);
+});
+
+test('controls point at their help and errors', async () => {
+  store.issues = [{ path: 'dns.port', message: 'in use' }];
+  await show(page, <Num path="dns.port" label="Port" help="Where DNS listens." />);
+  const described = (input().getAttribute('aria-describedby') ?? '').split(' ');
+  const texts = described.map((id) => page.window.document.getElementById(id)?.textContent);
+  expect(texts).toEqual(['in use', 'Where DNS listens.']);
+});
+
+test('a size points at what it says below', async () => {
+  await show(page, <Size path="limits.dns_cache" label="DNS cache" minimum="256KiB" />);
+  const id = input().getAttribute('aria-describedby') ?? '';
+  expect(page.window.document.getElementById(id)?.textContent).toContain('Minimum 256KiB.');
+});
+
+test('errors of single lines appear below their field', async () => {
+  store.issues = [{ path: 'filter.list[0].rules[1]', message: 'not a rule' }];
+  await show(page, <Lines path="filter.rules" label="Rules" />);
+  expect(page.root.textContent).not.toContain('not a rule');
+  store.issues = [{ path: 'filter.rules[1]', message: 'not a rule' }];
+  await show(page, <Lines path="filter.rules" label="Rules" />);
+  expect(page.root.textContent).toContain('not a rule');
+  // A field inside a list, which the panel names with dots.
+  store.draft = { policy: [{ block: ['x'] }] } as unknown as Config;
+  store.issues = [{ path: 'policy[0].block[0]', message: 'not a name' }];
+  await show(page, <Lines path="policy.0.block" label="Always block" />);
+  expect(page.root.textContent).toContain('not a name');
+});
+
+test('a list stays the same element while its id is typed', async () => {
+  page.daemon.on('GET /lists', () => []);
+  await show(page, <Filters />);
+  const item = find(page.root, '.items li');
+  await act(() => store.set('filter.list.0.id', 'ads2'));
+  expect(find(page.root, '.items li')).toBe(item);
+});
+
+describe('saving', () => {
+  test('keeps what is typed while the request is on its way', async () => {
+    let answer = (_: unknown) => {};
+    page.daemon.on('PUT /config', () => new Promise((done) => (answer = done)));
+    page.daemon.on('GET /config', () => document_({ ...config(), server: { name: 'one' } } as Config, 'r2'));
+    store.set('server.name', 'one');
+    const saved = store.save();
+    store.set('server.name', 'one and two');
+    answer({ revision: 'r2', warnings: [] });
+    expect(await saved).toBe(true);
+    expect(store.value('server.name')).toBe('one and two');
+    expect(store.dirty).toBe(true);
+  });
+
+  test('links to the new address after a change of port or encryption', async () => {
+    const next = config();
+    next.panel.port = 9000;
+    page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: [] }));
+    // The old listener is gone, so the configuration cannot be read back.
+    store.set('panel.port', 9000);
+    await show(page, <SaveBar />);
+    await act(async () => void (await store.save()));
+    expect(store.error).toBe('');
+    expect(find(page.root, '.savebar a').getAttribute('href')).toBe('https://192.168.1.2:9000/');
+    await click(button(page.root, 'Dismiss'));
+    expect(page.root.querySelector('.savebar')).toBeNull();
+  });
+
+  test('knows when the panel stays where it is', () => {
+    const { panel } = config();
+    expect(panelAddress(panel, panel)).toBeNull();
+    expect(panelAddress(panel, { ...panel, tls: 'off' })).toBe('http://192.168.1.2:8053/');
+    expect(panelAddress(panel, { ...panel, port: 1, enabled: false })).toBeNull();
+  });
+
+  test('every error is listed, and the region waits for them', async () => {
+    await show(page, <SaveBar />);
+    const region = find(page.root, '[role="status"]');
+    expect(region.textContent).toBe('');
+    await act(() => {
+      // Another field with an error does not hide this one.
+      page.root.insertAdjacentHTML('beforeend', '<div class="invalid"></div>');
+      store.issues = [{ path: 'dns.port', message: 'in use' }];
+      store.set('server.name', 'x');
+    });
+    expect(find(page.root, '[role="status"]')).toBe(region);
+    expect(region.textContent).toContain('dns.port: in use');
+  });
+});
+
+describe('the whole panel', () => {
+  function daemon(authenticated: () => boolean) {
+    page.daemon.on('GET /info', () => ({
+      name: 'Tipiti',
+      version: '1',
+      setup_required: false,
+      authenticated: authenticated(),
+      capabilities: {},
+    }));
+    page.daemon.on('GET /session', () => ({ csrf: 'c' }));
+    page.daemon.on('GET /config', () => document_(config(), 'r2'));
+    page.daemon.on('GET /devices', () => []);
+    page.daemon.on('GET /lists', () => []);
+  }
+
+  test('a login does not load over unsaved changes', async () => {
+    daemon(() => true);
+    location.hash = '#devices';
+    store.set('server.name', 'not saved');
+    await show(page, <App />);
+    expect(page.daemon.requests).not.toContain('GET /config');
+    expect(store.value('server.name')).toBe('not saved');
+  });
+
+  test('leaving asks first while there are unsaved changes', async () => {
+    daemon(() => true);
+    location.hash = '#devices';
+    await show(page, <App />);
+    const leave = () => {
+      const event = new Event('beforeunload', { cancelable: true });
+      dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(leave()).toBe(false);
+    await act(() => store.set('server.name', 'x'));
+    expect(leave()).toBe(true);
+  });
+
+  test('each page has its title and takes the focus', async () => {
+    daemon(() => true);
+    location.hash = '#devices';
+    await show(page, <App />);
+    expect(page.window.document.title).toBe('Devices · Tipiti');
+    expect(page.window.document.activeElement).toBe(page.window.document.body);
+    location.hash = '#filters';
+    await act(() => void dispatchEvent(new Event('hashchange')));
+    await settle();
+    expect(page.window.document.title).toBe('Filters · Tipiti');
+    expect(page.window.document.activeElement?.textContent).toBe('Filters');
+  });
+});
+
+describe('a daemon that does not answer', () => {
+  /** Timers that run when the test says so. */
+  class ManualTimers {
+    waiting: (() => void)[] = [];
+    later = (run: () => void) => this.waiting.push(run);
+    cancel = () => {
+      this.waiting = [];
+    };
+    async run() {
+      for (const run of this.waiting.splice(0)) run();
+      for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+    }
+  }
+
+  test('is reported after a second failure, until it answers', async () => {
+    const timers = new ManualTimers();
+    let up = true;
+    const probe = async () => {
+      if (!up) throw new Error('down');
+    };
+    const reachability = new Reachability(probe, timers.later, timers.cancel);
+    const seen: boolean[] = [];
+    reachability.watch((down) => seen.push(down));
+    // A short interruption: it answers again when asked.
+    reachability.failed();
+    await timers.run();
+    up = false;
+    reachability.failed();
+    expect(seen).toEqual([false]);
+    await timers.run();
+    await timers.run();
+    expect(seen).toEqual([false, true]);
+    up = true;
+    await timers.run();
+    expect(seen).toEqual([false, true, false]);
+    expect(timers.waiting).toEqual([]);
+  });
+
+  test('a refused event stream asks why and connects again', async () => {
+    page.daemon.on('GET /session', () => ({ csrf: 'c' }));
+    const stop = listen('status', () => {});
+    const source = FakeEventSource.opened[0] as FakeEventSource;
+    source.readyState = FakeEventSource.CLOSED;
+    source.onerror?.();
+    await settle();
+    expect(page.daemon.requests).toEqual(['GET /session']);
+    await settle(3000);
+    expect(FakeEventSource.opened).toHaveLength(2);
+    stop();
+  });
+});
+
+describe('the query log', () => {
+  const entry = (id: number, over: Partial<QueryEntry> = {}) =>
+    ({
+      id,
+      time: 0,
+      client: '10.0.0.2',
+      domain: `d${id}.example`,
+      kind: 'A',
+      outcome: 'forwarded',
+      duration_us: 1,
+      ...over,
+    }) as QueryEntry;
+  const ids = () =>
+    [...page.root.querySelectorAll('td.domain')].map((cell) => Number(cell.textContent?.match(/\d+/)?.[0]));
+  const stream = () => FakeEventSource.opened.at(-1) as FakeEventSource;
+  const range = (from: number, to: number) =>
+    Array.from({ length: from - to + 1 }, (_, n) => entry(from - n));
+
+  test('loads again on each connection of the stream', async () => {
+    let log = [entry(1)];
+    page.daemon.on('GET /queries', () => ({ entries: log, next: null }));
+    await show(page, <Queries />);
+    await settle(200);
+    expect(ids()).toEqual([1]);
+    // The connection was lost for a while.
+    log = [entry(2), entry(1)];
+    await act(() => stream().onopen?.());
+    await settle(200);
+    expect(ids()).toEqual([2, 1]);
+  });
+
+  test('rows that live entries push out stay reachable', async () => {
+    let log = range(500, 1);
+    page.daemon.on('GET /queries', (path) =>
+      String(path).includes('before=') ? { entries: [entry(1)] } : { entries: log, next: null },
+    );
+    await show(page, <Queries />);
+    await settle(200);
+    log = [];
+    await act(() => stream().send('query', entry(501)));
+    await settle(500);
+    expect(ids()).toHaveLength(500);
+    await click(button(page.root, 'Show older'));
+    expect(page.daemon.requests.at(-1)).toContain('before=2');
+    expect(ids().slice(-2)).toEqual([2, 1]);
+  });
+
+  describe('older entries', () => {
+    let log: QueryEntry[] = [];
+    let older = (_: unknown) => {};
+
+    async function askForOlder() {
+      log = range(600, 101);
+      page.daemon.on('GET /queries', (path) =>
+        String(path).includes('before=')
+          ? new Promise((done) => (older = done))
+          : { entries: log, next: 101 },
+      );
+      await show(page, <Queries />);
+      await settle(200);
+      await click(button(page.root, 'Show older'));
+    }
+
+    test('leave no gap when entries arrive meanwhile', async () => {
+      await askForOlder();
+      await act(() => stream().send('query', entry(601)));
+      await settle(500);
+      older({ entries: range(100, 1), next: null });
+      await settle();
+      const shown = ids();
+      expect(shown).toEqual(range(shown[0] ?? 0, shown.at(-1) ?? 0).map((e) => e.id));
+      expect(shown.at(-1)).toBe(1);
+    });
+
+    test('are dropped when the log is loaded again meanwhile', async () => {
+      await askForOlder();
+      log = [entry(700)];
+      await act(() => stream().onopen?.());
+      await settle(200);
+      older({ entries: range(100, 1), next: null });
+      await settle();
+      // Nothing from the older page after what was loaded again.
+      expect(ids()[0]).toBe(700);
+      expect(ids()).not.toContain(1);
+    });
+  });
+
+  test('says that a rule was saved and may take a while', async () => {
+    page.daemon.on('GET /queries', () => ({ entries: [entry(1, { outcome: 'blocked' })] }));
+    page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: [] }));
+    page.daemon.on('GET /config', () => document_(config(), 'r2'));
+    await show(page, <Queries />);
+    await settle(200);
+    await click(button(page.root, 'd1.example'));
+    await click(button(page.root, 'Always allow'));
+    expect(page.root.textContent).toContain('Saved. Devices may remember the old answer for up to 10 s.');
+  });
+
+  test('gives the date of entries that are not from today', () => {
+    const now = new Date(2027, 0, 15, 12).getTime();
+    expect(moment(new Date(2027, 0, 15, 1, 2, 3).getTime(), now)).toBe('01:02:03');
+    // The date is written as the language of the browser does it.
+    const yesterday = moment(new Date(2027, 0, 14, 23, 0, 0).getTime(), now);
+    expect(yesterday).toContain('14');
+    expect(yesterday).toEndWith(', 23:00:00');
+  });
+});
+
+test('only limits that refuse something turn red', async () => {
+  const meter = (mayRunOut: boolean) => (
+    <Meter label="x" used={99} limit={100} show={String} mayRunOut={mayRunOut} />
+  );
+  await show(page, meter(false));
+  expect(find(page.root, 'progress').className).toBe('');
+  await show(page, meter(true));
+  expect(find(page.root, 'progress').className).toBe('full');
+});
+
+test('the address for devices is one that they can reach', () => {
+  const listeners = (...addresses: string[]) =>
+    addresses.map((address) => ({ service: 'DNS (UDP)', address }) as ListenerStatus);
+  // A container knows only its wildcard address.
+  expect(dnsServer(listeners('0.0.0.0:53', '[::]:53'), '192.168.1.2').addresses).toEqual(['192.168.1.2']);
+  expect(dnsServer(listeners('0.0.0.0:53'), 'dns.home.example').addresses).toEqual([]);
+  expect(dnsServer(listeners('127.0.0.1:53', '10.0.0.1:5353'), 'localhost')).toEqual({
+    addresses: ['10.0.0.1'],
+    port: 53,
+  });
+  expect(dnsServer(listeners('[fd00::1]:53'), '[fd00::1]').addresses).toEqual(['fd00::1']);
+});

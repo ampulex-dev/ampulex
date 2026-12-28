@@ -12,6 +12,66 @@ export class ApiFailure extends Error {
   }
 }
 
+const RETRY_MS = 3000;
+
+/**
+ * Tells whether the daemon stopped answering. A short interruption says
+ * nothing, so after a failed request it asks again a moment later.
+ */
+export class Reachability {
+  private timer: unknown;
+  private down = false;
+  private watchers = new Set<(down: boolean) => void>();
+
+  constructor(
+    private probe: () => Promise<unknown>,
+    private later: (run: () => void, ms: number) => unknown = (run, ms) => setTimeout(run, ms),
+    private cancel: (timer: unknown) => void = (timer) => clearTimeout(timer as number),
+  ) {}
+
+  watch(watcher: (down: boolean) => void): () => void {
+    this.watchers.add(watcher);
+    watcher(this.down);
+    return () => {
+      this.watchers.delete(watcher);
+    };
+  }
+
+  /** A request got no answer. */
+  failed() {
+    this.timer ??= this.later(() => this.ask(), RETRY_MS);
+  }
+
+  /** The daemon answered. */
+  reached() {
+    this.cancel(this.timer);
+    this.timer = undefined;
+    this.report(false);
+  }
+
+  private async ask() {
+    const timer = this.timer;
+    try {
+      await this.probe();
+      this.reached();
+    } catch {
+      // Another request may have got an answer meanwhile.
+      if (timer !== this.timer) return;
+      this.timer = undefined;
+      this.report(true);
+      this.failed();
+    }
+  }
+
+  private report(down: boolean) {
+    if (down === this.down) return;
+    this.down = down;
+    for (const watcher of this.watchers) watcher(down);
+  }
+}
+
+export const reachability = new Reachability(() => fetch('/api/v1/info'));
+
 export function setUnauthorizedHandler(handler: () => void) {
   onUnauthorized = handler;
 }
@@ -28,8 +88,10 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   } catch {
+    reachability.failed();
     throw new ApiFailure(0, { error: 'The server cannot be reached.' });
   }
+  reachability.reached();
   const content = await response.json().catch(() => ({ error: `HTTP status ${response.status}` }));
   if (!response.ok) {
     if (response.status === 401 && path !== '/login' && path !== '/setup') onUnauthorized();
@@ -75,9 +137,43 @@ export function whileVisible(start: () => () => void): () => void {
   };
 }
 
-/** Subscribes to one kind of live event. Returns the function that ends it. */
-export function listen<K extends keyof Events>(name: K, handler: (event: Events[K]) => void): () => void {
-  const source = new EventSource(`/api/v1/events?only=${name}`);
-  source.addEventListener(name, (event) => handler(JSON.parse((event as MessageEvent<string>).data)));
-  return () => source.close();
+/**
+ * Subscribes to one kind of live event. `opened` runs on every connection,
+ * also after a lost one. Returns the function that ends it.
+ */
+export function listen<K extends keyof Events>(
+  name: K,
+  handler: (event: Events[K]) => void,
+  opened?: () => void,
+): () => void {
+  let source: EventSource;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  const open = () => {
+    source = new EventSource(`/api/v1/events?only=${name}`);
+    source.addEventListener(name, (event) => handler(JSON.parse((event as MessageEvent<string>).data)));
+    source.onopen = () => {
+      reachability.reached();
+      opened?.();
+    };
+    source.onerror = () => {
+      // The browser tries again by itself, unless the answer refused it.
+      if (source.readyState !== EventSource.CLOSED) {
+        reachability.failed();
+        return;
+      }
+      // Ask why: a 401 opens the login.
+      get('/session')
+        .catch(() => {})
+        .then(() => {
+          if (!stopped) retry = setTimeout(open, RETRY_MS);
+        });
+    };
+  };
+  open();
+  return () => {
+    stopped = true;
+    clearTimeout(retry);
+    source.close();
+  };
 }

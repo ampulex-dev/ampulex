@@ -328,6 +328,9 @@ label.field input {
   font-weight: 400;
   margin-top: 0.25rem;
 }
+h1:focus:not(:focus-visible) {
+  outline: none;
+}
 .field .help,
 .field .issue {
   margin-top: 0.25rem;

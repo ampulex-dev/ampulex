@@ -2,7 +2,7 @@
 // save bar sends all changes together.
 import { useEffect, useState } from 'preact/hooks';
 import type { Applied, Config, ConfigDocument, ConfigIssue } from './api.gen.ts';
-import { ApiFailure, call, get, whileVisible } from './api.ts';
+import { ApiFailure, call, get, post, whileVisible } from './api.ts';
 
 /** `dns.pool[0].name` and `dns.pool.0.name` are the same setting. */
 export const normalizePath = (path: string) => path.replace(/\[(\d+)\]/g, '.$1');
@@ -26,14 +26,26 @@ export function setPath<T>(value: T, path: string, next: unknown): T {
 
 export const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
+/** The new address of the panel, when its port or encryption changed. */
+export function panelAddress(before?: Config['panel'], after?: Config['panel']): string | null {
+  if (!before || !after?.enabled || (before.port === after.port && before.tls === after.tls)) return null;
+  return `${after.tls === 'off' ? 'http' : 'https'}://${location.hostname}:${after.port}/`;
+}
+
 class Store {
   saved: Config | null = null;
   draft: Config | null = null;
   defaults: Config | null = null;
   issues: ConfigIssue[] = [];
   error = '';
+  /** The daemon refused the draft because the configuration moved on. */
+  conflict = false;
   warnings: string[] = [];
   saving = false;
+  /** Counts the times the draft was replaced, for inputs that keep their own text. */
+  resets = 0;
+  /** Where the panel is after a change of its port or encryption. */
+  moved: string | null = null;
   private revision = '';
   private listeners = new Set<() => void>();
 
@@ -52,14 +64,33 @@ class Store {
     return this.draft !== this.saved && !same(this.draft, this.saved);
   }
 
-  async load() {
+  /** With `sent`, edits made since it was sent stay in the draft. */
+  async load(sent?: Config | null) {
     const document = await get<ConfigDocument>('/config');
-    this.saved = this.draft = document.config;
+    this.moved = panelAddress(this.saved?.panel, document.config.panel) ?? this.moved;
+    this.saved = document.config;
+    if (sent === undefined || this.draft === sent) {
+      this.draft = document.config;
+      this.resets++;
+    }
     this.defaults = document.defaults ?? null;
     this.revision = document.revision;
     this.issues = [];
     this.error = '';
+    this.conflict = false;
     this.changed();
+  }
+
+  /** Reads the file again, which may have been edited by hand, and drops the draft. */
+  async reload() {
+    try {
+      this.warnings = (await post<Applied>('/config/reload')).warnings;
+      await this.load();
+    } catch (error) {
+      if (!(error instanceof ApiFailure)) throw error;
+      this.error = error.message;
+      this.changed();
+    }
   }
 
   value<T>(path: string): T {
@@ -75,8 +106,10 @@ class Store {
 
   discard() {
     this.draft = this.saved;
+    this.resets++;
     this.issues = [];
     this.error = '';
+    this.conflict = false;
     this.changed();
   }
 
@@ -85,21 +118,40 @@ class Store {
     return this.issues.find(({ path: p }) => normalizePath(p) === path)?.message;
   }
 
+  /** The message for a line or an entry inside a setting. */
+  issueBelow(path: string): string | undefined {
+    return this.issues.find(({ path: p }) => normalizePath(p).startsWith(`${path}.`))?.message;
+  }
+
+  /** Closes the notes about the last save. */
+  dismiss() {
+    this.warnings = [];
+    this.moved = null;
+    this.changed();
+  }
+
   async save(): Promise<boolean> {
     this.saving = true;
     this.changed();
     try {
-      const applied = await call<Applied>('PUT', '/config', { revision: this.revision, config: this.draft });
+      const sent = this.draft;
+      const applied = await call<Applied>('PUT', '/config', { revision: this.revision, config: sent });
       this.warnings = applied.warnings;
-      await this.load();
+      const moved = panelAddress(this.saved?.panel, sent?.panel);
+      try {
+        await this.load(sent);
+      } catch (error) {
+        // The panel left this address, so the link is all that helps.
+        if (!moved) throw error;
+        this.saved = sent;
+        this.moved = moved;
+      }
       return true;
     } catch (error) {
       if (!(error instanceof ApiFailure)) throw error;
       this.issues = error.body.issues ?? [];
-      this.error =
-        error.status === 409
-          ? 'The configuration changed somewhere else. Discard your changes to load it.'
-          : error.message;
+      this.error = error.message;
+      this.conflict = error.status === 409;
       return false;
     } finally {
       this.saving = false;

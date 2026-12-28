@@ -115,3 +115,4 @@ All licenses are compatible with GPL-3.0; `deny.toml` enforces the list, and CI 
 | `if-addrs`, `socket2`, `libc`, `windows-sys` | MIT, BSD-3-Clause or Apache-2.0 | System interfaces | Own bindings |
 | `utoipa` | MIT or Apache-2.0 | OpenAPI; not part of the program | Writing the description by hand |
 | `preact` | MIT | Panel | Svelte, React |
+| `happy-dom` | MIT | Tests of panel components; not part of the program | `linkedom`; smaller, but it lacks much of how forms and events behave |

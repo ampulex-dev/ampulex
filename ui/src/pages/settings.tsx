@@ -263,6 +263,8 @@ function Raw() {
   useEffect(() => {
     if (raw && text === raw.toml) load().catch(() => {});
   }, [store.saved]);
+  // Both buttons below load the configuration, which drops what was not saved.
+  const lost = store.dirty ? 'Unsaved changes of the settings above are lost. Continue?' : '';
   return (
     <Card title="Configuration file" help="Everything above in one file. Invalid content is never applied.">
       {raw === null ? (
@@ -281,6 +283,7 @@ function Raw() {
             <Action
               kind="primary"
               disabled={text === raw.toml}
+              confirm={lost}
               run={async () => {
                 await call<Applied>('PUT', '/config/raw', { revision: raw.revision, toml: text });
                 await store.load();
@@ -293,6 +296,7 @@ function Raw() {
               Close
             </button>
             <Action
+              confirm={lost}
               run={async () => {
                 await post('/config/reload');
                 await store.load();

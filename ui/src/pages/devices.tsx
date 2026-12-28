@@ -3,7 +3,7 @@ import type { PageProps } from '../app.tsx';
 import { Lines, Select, Text } from '../fields.tsx';
 import { ago, number, percent } from '../format.ts';
 import { usePolling, useStore } from '../store.ts';
-import { Card, Empty } from '../ui.tsx';
+import { Card, Details, Empty } from '../ui.tsx';
 import { uniqueId } from './filters.tsx';
 
 export const LEVELS: [Level, string][] = [
@@ -52,7 +52,7 @@ export function Devices({ capabilities }: PageProps) {
             const path = `device.${index}`;
             return (
               <li key={index}>
-                <details open={device.match.length === 0}>
+                <Details open={device.match.length === 0}>
                   <summary>
                     <strong>{device.name || device.id}</strong>{' '}
                     <span class="help">
@@ -92,7 +92,7 @@ export function Devices({ capabilities }: PageProps) {
                   >
                     Remove device
                   </button>
-                </details>
+                </Details>
               </li>
             );
           })}

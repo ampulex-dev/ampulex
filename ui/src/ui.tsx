@@ -81,6 +81,12 @@ export function Chip(props: {
   );
 }
 
+/** A section that starts open or closed and then stays as the user leaves it. */
+export function Details(props: { open: boolean; children: ComponentChildren }) {
+  const [open] = useState(props.open);
+  return <details open={open}>{props.children}</details>;
+}
+
 export function Empty(props: { children: ComponentChildren }) {
   return <p class="empty">{props.children}</p>;
 }
@@ -90,9 +96,11 @@ export function Meter(props: {
   used: number;
   limit: number;
   show: (value: number) => string;
+  /** Reaching the limit refuses something. A cache or a log is meant to be full. */
+  mayRunOut: boolean;
 }) {
   const share = props.limit === 0 ? 0 : Math.min(1, props.used / props.limit);
-  const level = share > 0.95 ? 'full' : share > 0.8 ? 'high' : '';
+  const level = !props.mayRunOut ? '' : share > 0.95 ? 'full' : share > 0.8 ? 'high' : '';
   return (
     <div class="meter">
       <div>

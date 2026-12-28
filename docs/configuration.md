@@ -134,6 +134,11 @@ port = 8443
 `dns.allow` and `panel.allow` say which clients get an answer: `private`, `onlink` (networks attached to this machine),
 `any`, or a network such as `203.0.113.0/24`. The proxy follows `dns.allow`.
 
+`private` is loopback, link-local, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and unique-local IPv6. The IPv4
+addresses that Tailscale gives its devices, `100.64.0.0/10`, are not part of it, and `onlink` does not cover them either.
+To answer them, add the network: `allow = ["private", "100.64.0.0/10"]` under `dns`, and under `panel` if they may open
+the panel.
+
 `dns.rate_limit` is the number of queries per second for each client; an IPv6 network of the size `/64` counts as one. A
 router or server that forwards for many devices is a single client to Tipiti. `dns.rate_limit_exempt` takes its address or
 network, such as `["192.168.1.2", "fd00:1::/64"]`. Queries over loopback never have a limit.
