@@ -133,7 +133,7 @@ port = 8443
 
 `dns.rate_limit` is the number of queries per second for each client; an IPv6 network of the size `/64` counts as one. A
 router or server that forwards for many devices is a single client to Tipiti. `dns.rate_limit_exempt` takes its address or
-network, such as `["192.168.1.2", "fd00:1::/64"]`. This machine itself never has a limit.
+network, such as `["192.168.1.2", "fd00:1::/64"]`. Queries over loopback never have a limit.
 
 ## DNS
 

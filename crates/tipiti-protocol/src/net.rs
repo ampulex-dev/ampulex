@@ -82,7 +82,13 @@ impl FromStr for Cidr {
         if prefix > max {
             return Err(invalid());
         }
-        Ok(Self { address, prefix })
+        // `contains` sees clients like `::ffff:192.0.2.1` as IPv4.
+        match canonical(address) {
+            v4 @ IpAddr::V4(_) if address.is_ipv6() && prefix >= 96 => {
+                Ok(Self { address: v4, prefix: prefix - 96 })
+            }
+            _ => Ok(Self { address, prefix }),
+        }
     }
 }
 
@@ -305,6 +311,18 @@ mod tests {
             "64:ff9b::9.9.9.9",
         ] {
             assert!(!is_internal(ip.parse().unwrap()), "{ip} is internal | expected: public");
+        }
+    }
+
+    #[test]
+    fn mapped_networks_are_for_ipv4() {
+        for (text, inside, outside) in [
+            ("::ffff:192.0.2.1", "192.0.2.1", "192.0.2.2"),
+            ("::ffff:192.0.2.0/120", "::ffff:192.0.2.9", "192.0.3.9"),
+        ] {
+            let network: Cidr = text.parse().unwrap();
+            assert!(network.contains(inside.parse().unwrap()), "{text} has no {inside}");
+            assert!(!network.contains(outside.parse().unwrap()), "{text} has {outside}");
         }
     }
 
