@@ -7,7 +7,7 @@
 use aws_lc_rs::digest;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SerialNumber,
 };
 use rustls::{
     crypto::aws_lc_rs::sign::any_ecdsa_type,
@@ -271,10 +271,22 @@ impl Authority {
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
+        // rcgen derives the number from the key, which all leaves share.
+        // Browsers refuse two certificates of one issuer with the same number.
+        params.serial_number = Some(random_serial()?);
         let certificate = params.signed_by(&self.leaf_key, &self.issuer).map_err(failed("a certificate"))?;
         let chain = vec![certificate.der().clone(), self.intermediate.clone()];
         Ok(Leaf { certified: Arc::new(CertifiedKey::new(chain, self.leaf_signer.clone())), expires })
     }
+}
+
+/// 16 bytes, positive and never zero.
+fn random_serial() -> Result<SerialNumber, CaError> {
+    let mut bytes = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| "cannot create a serial number: no random bytes")?;
+    // The clear top bit keeps it positive, the next one keeps all 16 bytes.
+    bytes[0] = bytes[0] & 0x7f | 0x40;
+    Ok(SerialNumber::from_slice(&bytes))
 }
 
 fn is_host(host: &str) -> bool {
@@ -334,6 +346,32 @@ mod tests {
         assert_eq!(authority.fingerprint().len(), 95);
         for bad in ["", "a..b", "a/b", "x\ny"] {
             assert!(authority.leaf(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Firefox refuses a second certificate with the issuer and serial of
+    /// one that it has seen.
+    #[test]
+    fn every_leaf_has_a_serial_number_of_its_own() {
+        let directory = TestDirectory::new("serials");
+        let authority = Authority::open(&directory.0, "Home").unwrap();
+        let serial = |host: &str| {
+            let leaf = authority.leaf(host).unwrap();
+            let (_, parsed) = x509_parser::parse_x509_certificate(&leaf.cert[0]).unwrap();
+            parsed.raw_serial().to_vec()
+        };
+        let first = serial("example.com");
+        let other = serial("example.net");
+        authority.leaves.lock().unwrap().clear();
+        let renewed = serial("example.com");
+        assert!(
+            first != other && first != renewed,
+            "serials of one host, another and the first again: {first:?}, {other:?}, {renewed:?} | \
+             expected: three different ones"
+        );
+        for serial in [first, other, renewed] {
+            // A set top bit would add a byte for the sign.
+            assert_eq!(serial.len(), 16, "{serial:?}");
         }
     }
 
