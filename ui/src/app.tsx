@@ -170,8 +170,11 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
     }
     setBusy(true);
     try {
-      if (setup) await startSession('/setup', { token, password, ...(profile ? { profile } : {}) });
-      else await startSession('/login', { password });
+      if (setup) {
+        const warning = await startSession('/setup', { token, password, ...(profile ? { profile } : {}) });
+        // The save bar shows it.
+        if (warning) store.warnings = [warning];
+      } else await startSession('/login', { password });
       if (location.hash.startsWith('#setup')) location.hash = '#overview';
       await onDone();
     } catch (failure) {

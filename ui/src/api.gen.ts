@@ -469,6 +469,8 @@ export interface ServerConfig {
 export interface Session {
   /** Send as `X-Tipiti-CSRF` with every request that changes something. */
   csrf: string;
+  /** What the request that started the session could not do as asked. */
+  warning?: string | null;
 }
 
 export interface SetupRequest {

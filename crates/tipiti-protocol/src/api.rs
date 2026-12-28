@@ -69,6 +69,9 @@ api_types! {
     pub struct Session {
         /// Send as `X-Tipiti-CSRF` with every request that changes something.
         pub csrf: String,
+        /// What the request that started the session could not do as asked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub warning: Option<String>,
     }
 
     pub struct Status {

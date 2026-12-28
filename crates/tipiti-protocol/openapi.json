@@ -1842,6 +1842,13 @@
           "csrf": {
             "description": "Send as `X-Tipiti-CSRF` with every request that changes something.",
             "type": "string"
+          },
+          "warning": {
+            "description": "What the request that started the session could not do as asked.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

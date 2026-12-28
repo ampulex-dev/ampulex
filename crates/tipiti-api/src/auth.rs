@@ -8,7 +8,7 @@ use std::{
     fs, io,
     net::{IpAddr, Ipv6Addr},
     num::NonZeroU32,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -26,7 +26,7 @@ const FREE_ATTEMPTS: u32 = 5;
 const MAX_LOCKOUT: Duration = Duration::from_secs(300);
 const MAX_TRACKED: usize = 1024;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Stored {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password: Option<PasswordHash>,
@@ -41,7 +41,7 @@ struct PasswordHash {
     hash: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct StoredToken {
     id: String,
     name: String,
@@ -75,7 +75,14 @@ pub struct Auth {
     /// Token of the local command-line client.
     local_token: String,
     state: Mutex<State>,
+    /// Held while the file is written, which can take long. Every change of the
+    /// stored credentials holds it, so changes are saved in the order made.
+    saving: Mutex<()>,
+    write: Writer,
 }
+
+/// Replaces the credential file. Tests pass their own disk.
+type Writer = Box<dyn Fn(&Path, &[u8]) -> io::Result<()> + Send + Sync>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthError {
@@ -122,7 +129,19 @@ pub fn same(a: &str, b: &str) -> bool {
     verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Slow password derivations made by this thread.
+    static DERIVATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn count_derivation() {
+    #[cfg(test)]
+    DERIVATIONS.with(|count| count.set(count.get() + 1));
+}
+
 fn hash_password(password: &str) -> PasswordHash {
+    count_derivation();
     let salt = secret::<16>();
     let mut hash = [0; 32];
     pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, ITERATIONS, salt.as_bytes(), password.as_bytes(), &mut hash);
@@ -130,6 +149,7 @@ fn hash_password(password: &str) -> PasswordHash {
 }
 
 fn verify_password(password: &str, stored: &PasswordHash) -> bool {
+    count_derivation();
     let (salt, hash) = (stored.salt.as_bytes(), unhex(&stored.hash));
     password.len() <= MAX_PASSWORD
         && pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, stored.iterations, salt, password.as_bytes(), &hash)
@@ -155,7 +175,14 @@ impl Auth {
         };
         let setup_token = stored.password.is_none().then(secret::<16>);
         let state = State { stored, setup_token, ..State::default() };
-        Ok(Self { path, local_token: secret::<32>(), state: Mutex::new(state) })
+        let write: Writer = Box::new(tipiti_platform::files::write_private);
+        Ok(Self {
+            path,
+            local_token: secret::<32>(),
+            state: Mutex::new(state),
+            saving: Mutex::default(),
+            write,
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -166,16 +193,42 @@ impl Auth {
         &self.local_token
     }
 
+    /// Whether this is the token of the command-line client on this machine.
+    pub fn is_local_token(&self, token: &str) -> bool {
+        same(&self.local_token, token)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_writer(
+        &mut self,
+        write: impl Fn(&Path, &[u8]) -> io::Result<()> + Send + Sync + 'static,
+    ) {
+        self.write = Box::new(write);
+    }
+
     /// Present until the first password is set.
     pub fn setup_token(&self) -> Option<String> {
         self.state().setup_token.clone()
     }
 
-    fn save(&self, state: &State) -> Result<(), AuthError> {
-        let bytes =
-            serde_json::to_vec_pretty(&state.stored).map_err(|e| AuthError::Storage(e.to_string()))?;
-        tipiti_platform::files::write_private(&self.path, &bytes)
-            .map_err(|e| AuthError::Storage(e.to_string()))
+    /// Changes a copy of the stored credentials, writes it and only then puts
+    /// it in use. `state` is free during the write, so sessions and tokens are
+    /// still checked. `change` returns `None` when there is nothing to save,
+    /// and `commit` runs together with the swap.
+    fn update<T>(
+        &self,
+        change: impl FnOnce(&mut Stored) -> Option<T>,
+        commit: impl FnOnce(&mut State),
+    ) -> Result<Option<T>, AuthError> {
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut stored = self.state().stored.clone();
+        let Some(result) = change(&mut stored) else { return Ok(None) };
+        let bytes = serde_json::to_vec_pretty(&stored).map_err(|e| AuthError::Storage(e.to_string()))?;
+        (self.write)(&self.path, &bytes).map_err(|e| AuthError::Storage(e.to_string()))?;
+        let mut state = self.state();
+        state.stored = stored;
+        commit(&mut state);
+        Ok(Some(result))
     }
 
     fn check_lock(state: &State, client: IpAddr) -> Result<(), AuthError> {
@@ -258,20 +311,34 @@ impl Auth {
         Ok(Self::start_session(&mut self.state(), lifetime))
     }
 
+    /// Replaces the password after a check of the current one. All sessions
+    /// end and a new one starts. Slow by design, like [`login`](Self::login).
+    pub fn change_password(
+        &self,
+        client: IpAddr,
+        current: &str,
+        new: &str,
+        lifetime: Duration,
+    ) -> Result<NewSession, AuthError> {
+        self.login(client, current, lifetime)?;
+        self.set_password(new)?;
+        Ok(Self::start_session(&mut self.state(), lifetime))
+    }
+
     /// Replaces the password and ends all sessions.
     pub fn set_password(&self, password: &str) -> Result<(), AuthError> {
         if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&password.len()) {
             return Err(AuthError::Weak);
         }
         let hash = hash_password(password);
-        let mut state = self.state();
-        let previous = state.stored.password.replace(hash);
-        if let Err(error) = self.save(&state) {
-            state.stored.password = previous;
-            return Err(error);
-        }
-        state.setup_token = None;
-        state.sessions.clear();
+        let replace = |stored: &mut Stored| {
+            stored.password = Some(hash);
+            Some(())
+        };
+        self.update(replace, |state| {
+            state.setup_token = None;
+            state.sessions.clear();
+        })?;
         Ok(())
     }
 
@@ -299,36 +366,33 @@ impl Auth {
 
     /// `None` when there are too many tokens already.
     pub fn create_token(&self, name: &str) -> Result<Option<CreatedToken>, AuthError> {
-        let mut state = self.state();
-        if state.stored.tokens.len() >= MAX_TOKENS {
-            return Ok(None);
-        }
-        let (id, token) = (secret::<4>(), format!("tpt_{}", secret::<32>()));
-        let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let name = name.chars().filter(|c| !c.is_control()).take(64).collect();
-        state.stored.tokens.push(StoredToken { id: id.clone(), name, created, hash: sha256(&token) });
-        if let Err(error) = self.save(&state) {
-            state.stored.tokens.pop();
-            return Err(error);
-        }
-        Ok(Some(CreatedToken { id, token }))
+        let add = |stored: &mut Stored| {
+            if stored.tokens.len() >= MAX_TOKENS {
+                return None;
+            }
+            let (id, token) = (secret::<4>(), format!("tpt_{}", secret::<32>()));
+            let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let name = name.chars().filter(|c| !c.is_control()).take(64).collect();
+            stored.tokens.push(StoredToken { id: id.clone(), name, created, hash: sha256(&token) });
+            Some(CreatedToken { id, token })
+        };
+        self.update(add, |_| {})
     }
 
     pub fn delete_token(&self, id: &str) -> Result<bool, AuthError> {
-        let mut state = self.state();
-        let before = state.stored.tokens.len();
-        state.stored.tokens.retain(|t| t.id != id);
-        let removed = state.stored.tokens.len() != before;
-        if removed {
-            self.save(&state)?;
-        }
-        Ok(removed)
+        let remove = |stored: &mut Stored| {
+            let before = stored.tokens.len();
+            stored.tokens.retain(|t| t.id != id);
+            (stored.tokens.len() != before).then_some(())
+        };
+        Ok(self.update(remove, |_| {})?.is_some())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     const WEEK: Duration = Duration::from_secs(7 * 86_400);
 
@@ -445,5 +509,80 @@ mod tests {
             test.auth.delete_token(&created.id).unwrap() && !test.auth.delete_token(&created.id).unwrap()
         );
         assert!(!test.auth.is_token(&created.token));
+    }
+
+    /// A disk whose writes wait until the test lets them finish.
+    struct ParkedDisk {
+        writing: mpsc::Receiver<()>,
+        finish: mpsc::Sender<()>,
+    }
+
+    impl ParkedDisk {
+        fn install(auth: &mut Auth) -> Self {
+            let (started, writing) = mpsc::channel();
+            let (finish, finished) = mpsc::channel::<()>();
+            let finished = Mutex::new(finished);
+            auth.set_writer(move |_, _| {
+                started.send(()).unwrap();
+                finished.lock().unwrap().recv().map_err(io::Error::other)
+            });
+            Self { writing, finish }
+        }
+    }
+
+    #[test]
+    fn sessions_and_tokens_are_checked_while_the_file_is_written() {
+        let mut test = TestAuth::ready("parked");
+        let disk = ParkedDisk::install(&mut test.auth);
+        let auth = &test.auth;
+        type Change = fn(&Auth);
+        let changes: [(&str, Change); 3] = [
+            ("a new password", |auth| auth.set_password("battery staple").unwrap()),
+            ("a new token", |auth| drop(auth.create_token("x").unwrap())),
+            ("a removed token", |auth| {
+                let id = auth.tokens()[0].id.clone();
+                auth.delete_token(&id).unwrap();
+            }),
+        ];
+        for (what, change) in changes {
+            std::thread::scope(|scope| {
+                // Owned here, so that a failed check also ends the write.
+                let finish = disk.finish.clone();
+                scope.spawn(move || change(auth));
+                disk.writing.recv().unwrap();
+                let is_free = auth.state.try_lock().is_ok();
+                finish.send(()).unwrap();
+                assert!(
+                    is_free,
+                    "{what} | expected the state to be free during the write | received: locked"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_saved_is_not_used() {
+        let mut test = TestAuth::ready("full-disk");
+        let kept = test.auth.create_token("kept").unwrap().unwrap();
+        let session = test.auth.login(ip(1), "correct horse", WEEK).unwrap();
+        test.auth.set_writer(|_, _| Err(io::Error::from(io::ErrorKind::StorageFull)));
+        assert!(matches!(test.auth.set_password("battery staple"), Err(AuthError::Storage(_))));
+        assert!(matches!(test.auth.create_token("lost"), Err(AuthError::Storage(_))));
+        assert!(matches!(test.auth.delete_token(&kept.id), Err(AuthError::Storage(_))));
+        assert!(test.auth.session(&session.cookie).is_some(), "no password change, so the session stays");
+        assert!(test.auth.is_token(&kept.token));
+        assert_eq!(test.auth.tokens().len(), 1);
+        assert!(test.auth.login(ip(1), "correct horse", WEEK).is_ok());
+    }
+
+    #[test]
+    fn a_password_change_derives_one_hash_for_each_password() {
+        let test = TestAuth::ready("change");
+        let change = |current: &str| test.auth.change_password(ip(1), current, "battery staple", WEEK);
+        assert_eq!(change("wrong").err(), Some(AuthError::Wrong));
+        let before = DERIVATIONS.with(std::cell::Cell::get);
+        let session = change("correct horse").unwrap();
+        assert_eq!(DERIVATIONS.with(std::cell::Cell::get) - before, 2, "check the current, hash the new");
+        assert_eq!(test.auth.session(&session.cookie), Some(session.csrf));
     }
 }
