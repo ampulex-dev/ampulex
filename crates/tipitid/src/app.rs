@@ -104,6 +104,20 @@ fn filter(config: &Config, compiled: Arc<DomainSet>) -> Filter {
     Filter { policy, rules, enabled: config.filter.enabled }
 }
 
+/// Own rules that do nothing. The proxy knows more kinds of rules, so with it
+/// this cannot tell.
+fn rule_warnings(config: &Config) -> Vec<String> {
+    if config.proxy.enabled {
+        return Vec::new();
+    }
+    let ignored = config.filter.rules.iter().filter(|rule| !tipiti_filter::parse_line(rule, |_| {}));
+    ignored
+        .map(|rule| {
+            format!("The rule {rule:?} has no effect | expected: a rule for names, such as ||example.com^")
+        })
+        .collect()
+}
+
 impl From<ConfigError> for ApiFailure {
     fn from(error: ConfigError) -> Self {
         match error {
@@ -304,11 +318,12 @@ impl App {
         self.journal.configure(config);
         let revision = new.revision();
         let restart = config.server.workers != old.config.server.workers;
+        let mut warnings = rule_warnings(config);
         write(&self.document, new);
         self.configured.notify_waiters();
         // Compiles or downloads whatever the new settings need.
         self.lists.wake();
-        let mut warnings: Vec<_> = self.listener_warnings();
+        warnings.extend(self.listener_warnings());
         if restart {
             warnings.push("server.workers takes effect after a restart".into());
         }
@@ -436,6 +451,7 @@ impl App {
         warnings.extend(read(&self.panel_problem));
         warnings.extend(self.lists.warnings(config));
         warnings.extend(self.proxy.warnings(config));
+        warnings.extend(rule_warnings(config));
         let limits = &config.limits;
         let total = limits.dns_cache.bytes() + limits.lists.bytes() + limits.log_memory.bytes();
         // Part of the limits is already in use and counted as unavailable.
@@ -754,6 +770,21 @@ mod tests {
     }
 
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    #[test]
+    fn own_rules_without_effect_are_named() {
+        let mut config = Config::default();
+        config.filter.rules =
+            ["||ads.example^", "shop.example", "||a.example^$third-party", "a b"].map(String::from).into();
+        let warnings = rule_warnings(&config);
+        let has = |rule: &str| warnings.iter().any(|warning| warning.contains(rule));
+        assert!(
+            warnings.len() == 2 && has("\"||a.example^$third-party\"") && has("\"a b\""),
+            "warnings: {warnings:?} | expected: one for each of the last two rules"
+        );
+        config.proxy.enabled = true;
+        assert_eq!(rule_warnings(&config), [""; 0], "the proxy may apply them");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_work_rests_until_the_configuration_needs_it() {
