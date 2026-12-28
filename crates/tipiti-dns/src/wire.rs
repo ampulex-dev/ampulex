@@ -1,7 +1,11 @@
 //! The parts of the DNS message format a forwarder needs. Answers stay in
 //! their original bytes; only ids, flags, TTLs and EDNS are rewritten.
 
-use std::{fmt, net::IpAddr, sync::Arc};
+use std::{
+    fmt,
+    net::{IpAddr, Ipv6Addr},
+    sync::Arc,
+};
 
 pub const HEADER: usize = 12;
 /// Largest message with a 16-bit length prefix.
@@ -29,6 +33,14 @@ pub mod qtype {
     pub const HTTPS: u16 = 65;
     pub const CAA: u16 = 257;
     pub const ANY: u16 = 255;
+}
+
+/// Keys of the parameters of HTTPS and SVCB records (RFC 9460).
+pub mod parameter {
+    /// The keys that a client has to know to use the record.
+    pub const MANDATORY: u16 = 0;
+    pub const ECH: u16 = 5;
+    pub const IPV6HINT: u16 = 6;
 }
 
 pub mod rcode {
@@ -135,7 +147,7 @@ impl Name {
 
     /// Dotted name without the trailing dot; empty for the root.
     pub fn as_str(&self) -> &str {
-        // Only printable ASCII is stored, see `push`.
+        // Only whole labels of UTF-8 are stored, see `push`.
         std::str::from_utf8(self.as_bytes()).unwrap_or_default()
     }
 
@@ -153,11 +165,14 @@ impl Name {
         if dot == 1 {
             self.bytes[start] = b'.';
         }
-        for (slot, &byte) in self.bytes[start + dot..end].iter_mut().zip(label) {
-            // A dot or control byte inside a label could imitate another name.
-            if !byte.is_ascii_graphic() || byte == b'.' {
-                return Err(WireError::BadName);
-            }
+        // Names of services can have spaces and other scripts. A dot or control
+        // character inside a label could imitate another name.
+        let is_text =
+            std::str::from_utf8(label).is_ok_and(|text| !text.chars().any(|c| c == '.' || c.is_control()));
+        if !is_text {
+            return Err(WireError::BadName);
+        }
+        for (slot, byte) in self.bytes[start + dot..end].iter_mut().zip(label) {
             *slot = byte.to_ascii_lowercase();
         }
         self.len = end as u8;
@@ -478,7 +493,9 @@ impl Answer {
                 if record.section != Section::Additional {
                     return Err(WireError::MisplacedEdns);
                 }
-                bogus = has_bogus_error(&message[record.data..record.end]);
+                // With another code, the client has an answer: resolvers add
+                // these errors when asked not to validate (CD).
+                bogus = code == rcode::SERVFAIL && has_bogus_error(&message[record.data..record.end]);
                 // OPT describes one hop, so it is not stored. Anything after
                 // it is optional and goes with it, which keeps offsets valid.
                 end = record.start;
@@ -504,8 +521,9 @@ impl Answer {
         out.truncate(end);
         let ttl = match code {
             rcode::NOERROR if answered => ttl,
-            // Without an SOA record a negative answer must not be cached.
-            rcode::NOERROR | rcode::NXDOMAIN => negative.unwrap_or(0).min(limits.negative),
+            // Without an SOA record a negative answer must not be cached. An
+            // alias before it can change sooner than that record says.
+            rcode::NOERROR | rcode::NXDOMAIN => negative.unwrap_or(0).min(limits.negative).min(ttl),
             _ => 0,
         };
         Ok(Self { message: out.into(), code, ttl, has_cname, truncated: flags & 0x0200 != 0, bogus })
@@ -601,7 +619,8 @@ pub enum Age {
 fn finish_reply(out: &mut Vec<u8>, request: &[u8], query: &Query, age: Option<Age>, limit: usize) {
     out[..2].copy_from_slice(&query.id.to_be_bytes());
     let keep_ad = query.authentic_data || query.dnssec_ok();
-    out[2] = 0x80 | u8::from(query.recursion_desired);
+    // TC stays: an upstream can cut an answer short on any transport.
+    out[2] = 0x80 | (out[2] & 0x02) | u8::from(query.recursion_desired);
     out[3] = 0x80 | (out[3] & if keep_ad { 0x2f } else { 0x0f }) | u8::from(query.checking_disabled) << 4;
     // Some clients compare the question byte by byte, including letter case.
     // A name may be compressed in only one of the two messages, so the end
@@ -720,11 +739,10 @@ pub fn write_format_error(out: &mut Vec<u8>, request: &[u8], error: WireError) -
     Some(())
 }
 
-/// Removes Encrypted Client Hello keys from HTTPS and SVCB records, so that a
-/// proxied device keeps sending a readable server name. Returns `None` when
-/// there is nothing to remove.
-pub fn strip_ech(message: &[u8]) -> Option<Vec<u8>> {
-    const ECH: u16 = 5;
+/// Removes the parameters with these keys from HTTPS and SVCB records, also
+/// from the list of mandatory keys. Returns `None` when there is nothing to
+/// remove.
+pub fn strip_parameters(message: &[u8], keys: &[u16]) -> Option<Vec<u8>> {
     let is_service =
         |r: &Record| r.section == Section::Answer && matches!(r.rtype, qtype::HTTPS | qtype::SVCB);
     let parameters = |r: &Record| skip_name(message, r.data + 2).ok().filter(|&at| at <= r.end);
@@ -742,8 +760,11 @@ pub fn strip_ech(message: &[u8]) -> Option<Vec<u8>> {
             while at < record.end {
                 let end = at + 4 + usize::from(u16_at(message, at + 2).ok()?);
                 let parameter = message.get(at..end).filter(|_| end <= record.end)?;
-                if u16_at(message, at).ok()? == ECH {
+                let key = u16_at(message, at).ok()?;
+                if keys.contains(&key) {
                     found = true;
+                } else if key == parameter::MANDATORY {
+                    keep_mandatory(&mut data, &parameter[4..], keys);
                 } else {
                     data.extend_from_slice(parameter);
                 }
@@ -776,6 +797,39 @@ pub fn strip_ech(message: &[u8]) -> Option<Vec<u8>> {
         out.extend_from_slice(&data);
     }
     Some(out)
+}
+
+/// A record is invalid when a mandatory key is missing, and the list of them
+/// must not be empty.
+fn keep_mandatory(data: &mut Vec<u8>, value: &[u8], removed: &[u16]) {
+    let keys = value.as_chunks::<2>().0.iter();
+    let kept: Vec<u8> =
+        keys.filter(|key| !removed.contains(&u16::from_be_bytes(**key))).flatten().copied().collect();
+    if !kept.is_empty() {
+        data.extend_from_slice(&parameter::MANDATORY.to_be_bytes());
+        data.extend_from_slice(&(kept.len() as u16).to_be_bytes());
+        data.extend_from_slice(&kept);
+    }
+}
+
+/// The first address of the range that a name of a reverse zone is about:
+/// `1.168.192.in-addr.arpa`, and names below it such as those of service
+/// discovery, are about addresses that begin with `192.168.1`.
+pub fn reverse_range(name: &str) -> Option<IpAddr> {
+    if let Some(labels) = name.strip_suffix(".in-addr.arpa") {
+        let mut octets = [0u8; 4];
+        let numbers = labels.rsplit('.').map_while(|label| label.parse().ok());
+        octets.iter_mut().zip(numbers).for_each(|(octet, number)| *octet = number);
+        return Some(IpAddr::from(octets));
+    }
+    let labels = name.strip_suffix(".ip6.arpa")?;
+    let mut address = 0u128;
+    let nibbles =
+        labels.rsplit('.').map_while(|label| u8::from_str_radix(label, 16).ok().filter(|_| label.len() == 1));
+    for (place, nibble) in nibbles.take(32).enumerate() {
+        address |= u128::from(nibble) << (124 - 4 * place);
+    }
+    Some(Ipv6Addr::from(address).into())
 }
 
 /// The address a reverse-lookup name stands for.
@@ -1051,6 +1105,60 @@ mod tests {
     }
 
     #[test]
+    fn validation_errors_count_only_with_servfail() {
+        let query = query("example.com", qtype::A);
+        for code in [rcode::NOERROR, rcode::NXDOMAIN] {
+            // Resolvers add them to answers they did not validate, as asked.
+            let mut raw = response(&query, code, &[], &[]);
+            let length_at = raw.len() - 2;
+            raw[length_at..].copy_from_slice(&[0, 6]);
+            raw.extend_from_slice(&[0, 15, 0, 2, 0, 6]);
+            assert!(!Answer::parse(&raw, &query, LIMITS).unwrap().bogus, "{}", code_name(code));
+        }
+    }
+
+    #[test]
+    fn a_negative_answer_behind_an_alias_lasts_no_longer_than_the_alias() {
+        let query = query("www.example.com", qtype::A);
+        for code in [rcode::NOERROR, rcode::NXDOMAIN] {
+            let alias = [(qtype::CNAME, 30, wire_name("gone.example.com"))];
+            let raw = response(&query, code, &alias, &[(qtype::SOA, 3600, soa(600))]);
+            assert_eq!(Answer::parse(&raw, &query, LIMITS).unwrap().ttl, 30, "{}", code_name(code));
+        }
+    }
+
+    #[test]
+    fn the_truncation_flag_of_an_upstream_answer_stays() {
+        let query = query("example.com", qtype::A);
+        let mut raw = response(&query, rcode::NOERROR, &[(qtype::A, 60, vec![192, 0, 2, 1])], &[]);
+        raw[2] |= 0x02;
+        let answer = Answer::parse(&raw, &query, LIMITS).unwrap();
+        let mut out = Vec::new();
+        write_reply(&mut out, &answer.message, &query.encode(1, false), &query, Age::Fresh(0), 1232);
+        assert_eq!(out[2] & 0x02, 0x02, "TC flag | received flags: {:#04x}", out[2]);
+    }
+
+    #[test]
+    fn spaces_and_utf8_are_part_of_names() {
+        for (label, expected) in [("My Printer", "my printer.lan"), ("Caf\u{e9}", "caf\u{e9}.lan")] {
+            let mut message = vec![0; HEADER];
+            message.push(label.len() as u8);
+            message.extend_from_slice(label.as_bytes());
+            message.extend_from_slice(b"\x03lan\x00");
+            let name = Name::read(&message, HEADER).map(|(name, _)| name);
+            assert_eq!(name.as_ref().map(Name::as_str), Ok(expected), "{label:?}");
+        }
+        // Control characters, also those of two bytes, and bytes that are no UTF-8.
+        for bad in
+            [&b"\x01\x00\x00"[..], b"\x01\x1f\x00", b"\x01\x7f\x00", b"\x02\xc2\x85\x00", b"\x01\xff\x00"]
+        {
+            let mut message = vec![0; HEADER];
+            message.extend_from_slice(bad);
+            assert_eq!(Name::read(&message, HEADER), Err(WireError::BadName), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn local_answers() {
         let query = query("nas.lan", qtype::A);
         let request = query.encode(0, false);
@@ -1082,14 +1190,52 @@ mod tests {
             (qtype::HTTPS, 60, service(&[&alpn[..], &hint, &ech].concat())),
         ];
         let answer = Answer::parse(&response(&query, 0, &records, &[]), &query, LIMITS).unwrap();
-        let stripped = strip_ech(&answer.message).unwrap();
+        let stripped = strip_parameters(&answer.message, &[parameter::ECH]).unwrap();
         let expected = service(&[&alpn[..], &hint].concat());
         let records: Vec<_> = Records::new(&stripped).unwrap().map(|r| r.unwrap()).collect();
         assert_eq!(records.len(), 2);
         assert_eq!(&stripped[records[1].data..records[1].end], expected);
         assert_eq!(cname_targets(&stripped).next().unwrap().as_str(), "cdn.example.net");
         assert_eq!(address_hints(&stripped), ["1.2.3.4".parse::<IpAddr>().unwrap()]);
-        assert_eq!(strip_ech(&stripped), None);
+        assert_eq!(strip_parameters(&stripped, &[parameter::ECH]), None);
+    }
+
+    #[test]
+    fn a_removed_parameter_is_no_longer_mandatory() {
+        let query = query("www.example.com", qtype::HTTPS);
+        let service = |parameters: &[u8]| [&[0, 1, 0][..], parameters].concat();
+        let alpn = [0, 1, 0, 3, 2, b'h', b'2'];
+        let ech = [0, 5, 0, 1, 9];
+        // mandatory=alpn,ech and mandatory=ech.
+        for (mandatory, expected) in
+            [(&[0, 0, 0, 4, 0, 1, 0, 5][..], &[0, 0, 0, 2, 0, 1][..]), (&[0, 0, 0, 2, 0, 5][..], &[][..])]
+        {
+            let data = service(&[mandatory, &alpn, &ech].concat());
+            let raw = response(&query, 0, &[(qtype::HTTPS, 60, data)], &[]);
+            let stripped = strip_parameters(&raw, &[parameter::ECH]).unwrap();
+            let record = Records::new(&stripped).unwrap().next().unwrap().unwrap();
+            assert_eq!(
+                &stripped[record.data..record.end],
+                service(&[expected, &alpn].concat()),
+                "{mandatory:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ranges_of_reverse_names() {
+        for (name, expected) in [
+            ("1.168.192.in-addr.arpa", "192.168.1.0"),
+            ("lb._dns-sd._udp.0.1.168.192.in-addr.arpa", "192.168.1.0"),
+            ("x.4.3.2.1.in-addr.arpa", "1.2.3.4"),
+            ("10.in-addr.arpa", "10.0.0.0"),
+            ("d.f.ip6.arpa", "fd00::"),
+            ("lb._udp.8.e.f.ip6.arpa", "fe80::"),
+        ] {
+            assert_eq!(reverse_range(name), Some(expected.parse().unwrap()), "{name}");
+        }
+        assert_eq!(reverse_range("example.com"), None);
+        assert_eq!(reverse_range("in-addr.arpa"), None);
     }
 
     #[test]
@@ -1151,7 +1297,7 @@ mod tests {
             let _ = write_format_error(&mut out, &message, WireError::BadName);
             if let Ok(answer) = Answer::parse(&message, &query, LIMITS) {
                 write_reply(&mut out, &answer.message, &seed, &query, Age::Fresh(1), 1232);
-                let _ = strip_ech(&answer.message);
+                let _ = strip_parameters(&answer.message, &[parameter::ECH, parameter::IPV6HINT]);
                 let _ = address_hints(&answer.message);
                 let _ = cname_targets(&answer.message).count();
             }

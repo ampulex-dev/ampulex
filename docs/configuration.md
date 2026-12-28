@@ -182,6 +182,13 @@ name = "*.apps.lan"
 value = "192.168.1.3"
 ```
 
+A record says where its name leads: Tipiti answers A and AAAA queries from it, and HTTPS and SVCB queries get no data, so
+that no other address gets past it. Other types, such as MX and TXT, are asked upstream for the name, unless the name
+stays on this network, as one without a dot does unless a route names it. A name with a record always exists, so it gets
+an answer without data instead of "no such name". Reverse lookups find the names of exact records, not of wildcards.
+
+`dns.block_ipv6` answers AAAA queries without data and removes the IPv6 hints from HTTPS and SVCB answers.
+
 **Services with their own DNS** ask the network first. `dns.keep_browsers_local` keeps Firefox on Tipiti, unless its user
 turned on DNS over HTTPS. `dns.block_private_relay` tells Apple devices that iCloud Private Relay is not available. With
 `false`, those that use it are no longer filtered in Safari.
