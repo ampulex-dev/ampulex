@@ -116,19 +116,25 @@ pub(crate) fn canonical(written: &str) -> Option<String> {
     (is_valid && key(text.as_bytes()).is_some()).then_some(text)
 }
 
+/// Whether [`Table::parse`] accepts a pattern.
+pub(crate) fn is_intact(text: &str) -> bool {
+    canonical(&written(text)).as_deref() == Some(text)
+}
+
 /// The rule as lists write it.
 pub(crate) fn written(text: &str) -> String {
+    // Without the `*`, a whole address would mean only itself.
+    let end = |rest: &str| if rest.parse::<IpAddr>().is_ok() { "*" } else { "" };
     if let Some(rest) = text.strip_prefix("|.") {
         if is_for_addresses(text) {
-            // Without the `*`, a whole address would mean only itself.
-            let end = if rest.parse::<IpAddr>().is_ok() { "*" } else { "" };
-            return format!("||{rest}{end}");
+            return format!("||{rest}{}", end(rest));
         }
         format!("|{rest}")
     } else if let Some(rest) = text.strip_prefix('.') {
         format!("||{rest}")
     } else {
-        text.trim_start_matches('*').to_owned()
+        let rest = text.trim_start_matches('*');
+        format!("{rest}{}", end(rest))
     }
 }
 
@@ -253,7 +259,7 @@ impl Table {
             let is_intact = record.section < sections
                 && record.key >= last
                 && key(record.text) == Some(record.key)
-                && canonical(&written(text)).as_deref() == Some(text);
+                && is_intact(text);
             if !is_intact {
                 return None;
             }
@@ -495,6 +501,23 @@ mod tests {
             let text = canonical(pattern).unwrap_or_else(|| panic!("{pattern:?} is no pattern"));
             assert!(!is_for_addresses(&text), "{pattern:?} is for addresses | expected: for names");
         }
+    }
+
+    /// A set refuses a file with a pattern that does not survive this.
+    #[test]
+    fn every_pattern_survives_being_written() {
+        const PARTS: [&str; 13] =
+            ["", "||", "|", "://", "*", "1.2.3.4", "1.2.", "::1", "2001:db8:", "a", ".", "^", "-ads"];
+        let mut count = 0;
+        for n in 0..PARTS.len().pow(5) {
+            let rule: String = (0..5).map(|place| PARTS[n / PARTS.len().pow(place) % PARTS.len()]).collect();
+            if let Some(text) = canonical(&rule) {
+                count += 1;
+                let again = canonical(&written(&text));
+                assert_eq!(again.as_ref(), Some(&text), "{rule:?}, written as {:?}", written(&text));
+            }
+        }
+        assert!(count > 10_000, "{count} patterns | expected: more than 10,000");
     }
 
     #[test]

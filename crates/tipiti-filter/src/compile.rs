@@ -1,6 +1,6 @@
 use crate::{
     parse::{PARSER_REVISION, Rule, Scope, is_domain_rule, parse_line},
-    pattern::{MAX_PATTERNS, RECORD, Record, canonical, key, max_size},
+    pattern::{MAX_PATTERNS, RECORD, Record, canonical, is_intact, key, max_size},
     regex::{MAX_REGEXES, MAX_SIZE, size},
     set::{
         CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, KEY_BITS, Keys, LAST_KEY, MAGIC, PRECEDENCE,
@@ -257,12 +257,15 @@ impl Compiler {
     /// needed. Writes nothing.
     pub fn plan(mut self) -> Result<Plan, CompileError> {
         self.apply_cancelled();
-        // An expression that no automaton can have would spoil the whole set.
+        // One pattern that a set refuses would cost all its rules.
         let mut regex_size = 0;
         self.patterns.retain(|pattern, _| {
-            let Some(text) = str::from_utf8(&pattern.text).ok().filter(|text| text.starts_with('/')) else {
-                return true;
+            let Some(text) = str::from_utf8(&pattern.text).ok().filter(|text| is_intact(text)) else {
+                return false;
             };
+            if !text.starts_with('/') {
+                return true;
+            }
             let size = size(text);
             regex_size += size.unwrap_or(0);
             size.is_some() && regex_size <= MAX_SIZE
@@ -995,17 +998,17 @@ mod tests {
     /// Only the automaton refuses some of them, and that would cost the set.
     #[test]
     fn an_invalid_regular_expression_costs_only_itself() {
-        let text = "||good.com^\n/(?u)\\bads\\b/\n/(/\n/^ok[.]/\n";
+        let text = "||good.com^\n1.2.3.4*\n/(?u)\\bads\\b/\n/(/\n/^ok[.]/\n";
         assert_eq!(
             inspect_list(text.as_bytes()).unwrap().count,
-            ListCount { domains: 2, skipped: 2, is_list: true }
+            ListCount { domains: 3, skipped: 2, is_list: true }
         );
         let mut compiler = Compiler::new(1, vec!["own".into()]);
         for line in text.lines() {
             parse_line(line, |rule| compiler.add_rule(0, rule));
         }
         for set in [compile(&[text]), compiler.build().unwrap()] {
-            assert_eq!(set.len(), 2);
+            assert_eq!(set.len(), 3);
             assert!(set.lookup(b"good.com", ALL).is_some() && set.lookup(b"ok.com", ALL).is_some());
         }
         let page = "<html>\n<script>\n//////////////////\nfoo();\n";

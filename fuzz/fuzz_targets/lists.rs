@@ -31,7 +31,7 @@ fuzz_target!(|list: &[u8]| {
             // Another line may have cancelled the rule, and what a regular
             // expression matches is not known here.
             // The same goes for rules that are for addresses.
-            let is_address = |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b'*' | b'|' | b'^');
+            let is_address = |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b'*' | b'|' | b'^' | b':' | b'/');
             let is_for_addresses = rule.domain.contains("::")
                 || rule.domain.matches(':').count() > 1
                 || rule.domain.bytes().all(is_address);
