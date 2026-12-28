@@ -25,6 +25,8 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   and the expired answer stays unused.
 - **Encrypted Client Hello** keys are removed from DNS answers for devices at level `connection` or `inspect`; otherwise the
   proxy could not see the server name. Devices at level `dns` keep them.
+- **Discovery of encrypted resolvers** (`resolver.arpa`, RFC 9462) gets an answer without data. The upstream would name its
+  own endpoints, and clients that go there are no longer filtered.
 - **Certificates for inspected hosts use P-256**, because the proxy signs every handshake with that key and P-384 needs
   several times the work. P-256 has a strength of 128 bits, like the X25519 key exchange, and is common on public sites.
   Root and intermediate stay on P-384. The key is new at each start and never written to disk.
