@@ -26,7 +26,7 @@ use tipiti_policy::{Client, DomainRules, PolicyEngine, Verdict};
 use tipiti_protocol::{
     api::Outcome,
     config::{BlockMode, Config, Level, NO_FALLBACK},
-    net::{Cidr, Network, canonical, is_private},
+    net::{Cidr, Network, canonical, is_internal, is_private},
 };
 use tokio::{sync::watch, time::timeout};
 
@@ -92,6 +92,8 @@ struct Settings {
     prefetch: bool,
     block_ipv6: bool,
     canaries: bool,
+    rebind_protection: bool,
+    rebind_exceptions: HashSet<String>,
     block_mode: BlockMode,
     block_addresses: Vec<IpAddr>,
     block_ttl: u32,
@@ -128,6 +130,8 @@ impl Settings {
             prefetch: dns.cache.prefetch,
             block_ipv6: dns.block_ipv6,
             canaries: dns.keep_browsers_local,
+            rebind_protection: dns.rebind_protection,
+            rebind_exceptions: dns.rebind_exceptions.iter().map(|n| lower(n)).collect(),
             block_mode: dns.block.mode,
             block_addresses: dns.block.addresses.iter().filter_map(|a| a.parse().ok()).collect(),
             block_ttl: dns.block.ttl,
@@ -186,6 +190,15 @@ impl Settings {
             return None;
         }
         suffixes(name).find_map(|suffix| self.routes.get(suffix)).copied()
+    }
+
+    /// Whether a name must not lead to the local network. The user already
+    /// decided about names with a route or record.
+    fn is_public_only(&self, name: &str) -> bool {
+        self.rebind_protection
+            && self.record(name).is_none()
+            && self.route(name).is_none()
+            && !suffixes(name).any(|suffix| self.rebind_exceptions.contains(suffix))
     }
 
     /// Where to resolve a name, or `None` when it must stay on this network.
@@ -845,6 +858,18 @@ impl Resolver {
                 return self.report(filter, asked, Outcome::Blocked, code, None, verdict, &matched);
             }
         }
+        // Neither an exception to blocking nor a pause is about this, so they
+        // do not matter here.
+        if settings.is_public_only(query.name.as_str()) {
+            let mut servers = wire::addresses(out).into_iter().chain(wire::address_hints(out));
+            if let Some(server) = servers.find(|server| is_internal(*server)) {
+                // Not the usual answer for blocked names: 0.0.0.0 is internal, too.
+                let (code, data) = (rcode::NOERROR, LocalData::Empty);
+                wire::write_local(out, request, query, code, data, settings.block_ttl, *limit);
+                let verdict = Verdict::Rebinding(server);
+                return self.report(filter, asked, Outcome::Blocked, code, None, verdict, &query.name);
+            }
+        }
         if alias {
             let addresses = wire::addresses(out);
             wire::write_local(out, request, query, code, LocalData::Addresses(&addresses), STALE_TTL, *limit);
@@ -885,7 +910,19 @@ impl Resolver {
         });
     }
 
-    /// Resolves a host for the server itself or its proxy, without policy or logging.
+    /// Resolves a host for a client of the proxy. The error is the reason to
+    /// refuse the connection.
+    pub async fn addresses_for_client(self: &Arc<Self>, host: &str) -> Result<Vec<IpAddr>, Verdict> {
+        let addresses = self.addresses(host).await;
+        // An address instead of a name cannot be rebound.
+        let is_checked = host.parse::<IpAddr>().is_err() && self.settings.load().is_public_only(&lower(host));
+        match addresses.iter().find(|address| is_checked && is_internal(**address)) {
+            Some(address) => Err(Verdict::Rebinding(*address)),
+            None => Ok(addresses),
+        }
+    }
+
+    /// Resolves a host for the server itself, without policy or logging.
     pub async fn addresses(self: &Arc<Self>, host: &str) -> Vec<IpAddr> {
         if let Ok(ip) = host.parse() {
             return vec![ip];
@@ -1398,6 +1435,74 @@ mod tests {
         assert_eq!(reverse.code, rcode::NOERROR);
         assert!(reverse.message.windows(4).any(|w| w == b"\x03nas"));
         assert_eq!(bench.resolver.addresses("nas.lan").await, ["192.168.1.2".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn public_names_cannot_lead_to_the_local_network() {
+        const V6: [u8; 16] = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        // Priority 1, no other name, and a hint: ipv4hint=192.168.1.1.
+        const HINT: [u8; 11] = [0, 1, 0, 0, 4, 0, 4, 192, 168, 1, 1];
+        type Records = &'static [(u16, &'static [u8])];
+        const CASES: [(u16, Records); 4] = [
+            (qtype::A, &[(qtype::A, &[192, 168, 1, 1])]),
+            // One public address does not make the other harmless.
+            (qtype::A, &[(qtype::A, &[9, 9, 9, 9]), (qtype::A, &[0, 0, 0, 0])]),
+            (qtype::AAAA, &[(qtype::AAAA, &V6)]),
+            (qtype::HTTPS, &[(qtype::HTTPS, &HINT)]),
+        ];
+        for (qtype, records) in CASES {
+            for is_protected in [false, true] {
+                let bench = bench(|c| c.dns.rebind_protection = is_protected);
+                bench.main.set(Behavior::Records(records));
+                // The second answer comes from the cache.
+                for wanted in [Outcome::Forwarded, Outcome::Cached] {
+                    let answer = bench.ask("evil.com", qtype).await;
+                    let received =
+                        wire::addresses(&answer.message).len() + wire::address_hints(&answer.message).len();
+                    let expected = if is_protected { (0, Outcome::Blocked) } else { (records.len(), wanted) };
+                    assert_eq!((received, bench.last_outcome()), expected, "{records:?}");
+                    assert_eq!(answer.code, rcode::NOERROR);
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebind_protection_leaves_public_and_chosen_names_alone() {
+        let bench = bench(|c| {
+            c.dns.rebind_protection = true;
+            c.dns.rebind_exceptions = vec!["Plex.direct".into()];
+            c.dns.record = vec![record("nas.example", "192.168.1.2"), record("cloud.example", "dyn.example")];
+            c.dns.route = vec![RouteConfig {
+                domains: vec!["corp.example".into()],
+                pool: "router".into(),
+                fallback: None,
+            }];
+        });
+        // The fakes answer with 10.0.0.1 and 10.0.0.2.
+        assert_eq!(bench.address("evil.com").await, "NOERROR");
+        assert_eq!(bench.address("notplex.direct").await, "NOERROR");
+        assert_eq!(bench.address("a.plex.direct").await, "10.0.0.1");
+        assert_eq!(bench.address("wiki.corp.example").await, "10.0.0.2");
+        assert_eq!(bench.address("nas.example").await, "192.168.1.2");
+        assert_eq!(bench.address("cloud.example").await, "10.0.0.1");
+        bench.resolver.pause(60);
+        assert_eq!(bench.address("evil.com").await, "NOERROR", "a pause is only for blocking");
+
+        // The proxy resolves names for its clients.
+        let address = |text: &str| text.parse::<IpAddr>().unwrap();
+        let resolver = &bench.resolver;
+        assert_eq!(
+            resolver.addresses_for_client("evil.com").await,
+            Err(Verdict::Rebinding(address("10.0.0.1")))
+        );
+        for (host, expected) in [("a.plex.direct", "10.0.0.1"), ("10.0.0.7", "10.0.0.7")] {
+            assert_eq!(resolver.addresses_for_client(host).await, Ok(vec![address(expected)]), "{host}");
+        }
+        assert_eq!(resolver.addresses("evil.com").await, [address("10.0.0.1")], "for the server itself");
+
+        bench.main.set(Behavior::Records(&[(qtype::A, &[9, 9, 9, 9])]));
+        assert_eq!(bench.address("public.com").await, "9.9.9.9");
     }
 
     #[tokio::test(start_paused = true)]

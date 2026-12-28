@@ -731,10 +731,10 @@ impl ProxyModule {
         let host = tipiti_policy::normalize_host(host);
         let filter = self.resolver.filter();
         let who = self.resolver.identify(client);
-        let verdict = self.resolver.decide(&filter, who, host.as_bytes());
+        let mut verdict = self.resolver.decide(&filter, who, host.as_bytes());
         let failed_before = lock(&self.pairs.current).contains(&self.device(client), &host);
         let is_off = !filter.enabled || self.resolver.paused_seconds() > 0;
-        let action = if resolve && verdict.is_blocked() {
+        let mut action = if resolve && verdict.is_blocked() {
             // The proxy resolves names for its clients, so it must not be a
             // way around the DNS filter, whatever the level of the device.
             Action::Block
@@ -749,7 +749,10 @@ impl ProxyModule {
         };
         let mut addresses = Vec::new();
         if resolve && action != Action::Block {
-            addresses = self.resolver.addresses(&host).await;
+            match self.resolver.addresses_for_client(&host).await {
+                Ok(found) => addresses = found,
+                Err(refusal) => (action, verdict) = (Action::Block, refusal),
+            }
             let local = self.local.read().unwrap_or_else(PoisonError::into_inner);
             addresses.retain(|ip| local.is_reachable(canonical(client), *ip));
         }
@@ -1128,6 +1131,66 @@ mod tests {
         assert!((9.5..12.0).contains(&silence), "replaced after {silence} s | expected: 10");
         assert!(matches!(next_request(&mut received).await.0, Request::StopProxy));
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Answers each question for an IPv4 address with 192.168.1.5.
+    async fn private_upstream() -> String {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("udp://{}", socket.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut buffer = [0; 1500];
+            while let Ok((length, client)) = socket.recv_from(&mut buffer).await {
+                let name_end = 12 + buffer[12..length].iter().position(|byte| *byte == 0).unwrap();
+                let mut reply = buffer[..name_end + 5].to_vec();
+                let is_v4 = reply[name_end + 1..name_end + 3] == [0, 1];
+                reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(is_v4), 0, 0, 0, 0]);
+                if is_v4 {
+                    reply.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 0, 0, 4, 192, 168, 1, 5]);
+                }
+                let _ = socket.send_to(&reply, client).await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn the_proxy_is_no_way_around_the_rebind_protection() {
+        let nas = IpAddr::from([192, 168, 1, 5]);
+        let upstream = private_upstream().await;
+        for (is_protected, expected) in [(false, (Action::Pass, vec![nas])), (true, (Action::Block, vec![]))]
+        {
+            let directory =
+                std::env::temp_dir().join(format!("tipitid-rebind-{is_protected}-{}", std::process::id()));
+            let mut config = Config::default();
+            config.dns.rebind_protection = is_protected;
+            config.dns.pool.truncate(1);
+            config.dns.pool[0].fallback = None;
+            config.dns.pool[0].upstreams =
+                vec![tipiti_protocol::config::UpstreamConfig::Url(upstream.clone())];
+            let journal = Journal::new(directory.join("log"), &config);
+            let policy = tipiti_policy::PolicyEngine::new(&config);
+            let rules = policy.domain_rules(Arc::default());
+            // The protection is not a part of blocking.
+            let filter = tipiti_dns::Filter { policy, rules, enabled: false };
+            let resources = tipiti_dns::Resources::new(Vec::new(), tipiti_dns::Resources::public_roots());
+            let resolver = Resolver::new(&config, &resources, filter, journal.clone()).unwrap();
+            let launcher = Launcher::direct(directory.join("ca"));
+            let module = ProxyModule::new(launcher, resolver, journal, &directory);
+            *module.local.write().unwrap() =
+                Local { addresses: HashSet::new(), networks: vec!["192.168.1.0/24".parse().unwrap()] };
+            let client = IpAddr::from([192, 168, 1, 9]);
+            let decision = module.decide(client, "evil.example", true, true, true).await;
+            assert_eq!((decision.action, decision.addresses), expected, "protected: {is_protected}");
+            let entry = module
+                .journal
+                .queries(&tipiti_api::QueryFilter { limit: 1, ..Default::default() })
+                .entries
+                .remove(0);
+            let reason = entry.reason.map(|reason| (reason.lists.join(","), reason.rule));
+            let wanted = is_protected.then(|| ("dns.rebind_protection".into(), "192.168.1.5".into()));
+            assert_eq!(reason, wanted, "in the log, protected: {is_protected}");
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 
     #[test]

@@ -586,6 +586,8 @@ pub(crate) mod testing {
         Alias {
             target: &'static str,
         },
+        /// These records: type and data.
+        Records(&'static [(u16, &'static [u8])]),
         Bogus,
         /// Fails to validate its answer and does not say why.
         Unverified,
@@ -653,6 +655,11 @@ pub(crate) mod testing {
                         let alias = (qtype::CNAME, 300, crate::wire::testing::wire_name(target));
                         let address = (qtype::A, 300, vec![10, 0, 0, self.0.address]);
                         Ok(response(query, 0, &[alias, address], &[]))
+                    }
+                    Behavior::Records(records) => {
+                        let own = records.iter().filter(|(rtype, _)| *rtype == query.qtype);
+                        let records: Vec<_> = own.map(|(rtype, data)| (*rtype, 300, data.to_vec())).collect();
+                        Ok(response(query, 0, &records, &[]))
                     }
                     Behavior::Bogus => {
                         let mut raw = response(query, rcode::SERVFAIL, &[], &[]);

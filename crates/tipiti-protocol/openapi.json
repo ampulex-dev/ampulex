@@ -343,6 +343,8 @@
               ],
               "port": 53,
               "rate_limit": 200,
+              "rebind_exceptions": [],
+              "rebind_protection": false,
               "record": [],
               "route": [],
               "timeout_ms": 5000
@@ -743,6 +745,19 @@
             "format": "int32",
             "minimum": 0,
             "type": "integer"
+          },
+          "rebind_exceptions": {
+            "default": [],
+            "description": "Domains, with their subdomains, that `rebind_protection` leaves\nalone. Names with a route or record need no entry.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rebind_protection": {
+            "default": false,
+            "description": "Refuse public names that lead to addresses of the local network.",
+            "type": "boolean"
           },
           "record": {
             "default": [],
@@ -1660,7 +1675,7 @@
         "description": "Why a domain was blocked or allowed.",
         "properties": {
           "lists": {
-            "description": "List ids; `custom` for the user's own rules and `policy:<name>` for policy domains.",
+            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains and\n`dns.rebind_protection` for that setting, whose `rule` is the address.",
             "items": {
               "type": "string"
             },
