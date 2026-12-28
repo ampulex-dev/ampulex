@@ -524,8 +524,9 @@ impl Cache {
 
 /// How long a refresh may keep a client waiting before it gets the stale answer.
 pub const STALE_AFTER: Duration = Duration::from_millis(400);
-/// After no upstream could be reached, expired answers do not wait for this long.
-pub const RETRY_WAITING_AFTER: Duration = Duration::from_secs(30);
+/// After no upstream could be reached, clients wait less for this long, unless
+/// one answers. Every query still looks for them in the background.
+pub const RETRY_WAITING_AFTER: Duration = Duration::from_secs(300);
 /// TTL of stale answers, as RFC 8767 recommends.
 pub const STALE_TTL: u32 = 30;
 

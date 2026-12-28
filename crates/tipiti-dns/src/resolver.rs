@@ -14,7 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -467,8 +467,12 @@ impl Resolver {
     }
 
     /// Whether the upstreams were unreachable a moment ago, so that waiting for
-    /// them would only delay an expired answer.
-    fn is_outage(&self) -> bool {
+    /// them would only delay an expired answer or an error. Only the main pool
+    /// tells: others may serve a part of the network that still works.
+    fn is_outage(&self, settings: &Settings, query: &Query) -> bool {
+        if settings.destination(query).is_none_or(|(pool, _)| pool != 0) {
+            return false;
+        }
         let outage = self.outage.lock().unwrap_or_else(PoisonError::into_inner);
         outage.is_some_and(|since| since.elapsed() < RETRY_WAITING_AFTER)
     }
@@ -631,7 +635,7 @@ impl Resolver {
             self.fly(settings, &question, asked_upstream, asked.client, is_cached)
         };
         // A flight that is dropped goes on and refreshes the answer.
-        let flight = flight.filter(|_| !is_cached || !self.is_outage());
+        let flight = flight.filter(|_| !is_cached || !self.is_outage(settings, resolved));
         let Some(flight) = flight else {
             let local = settings.destination(resolved).is_none();
             if let Some(cached) = stale.filter(|_| !local) {
@@ -742,11 +746,21 @@ impl Resolver {
     /// Waits for the upstream answer and writes the reply.
     pub async fn finish(&self, mut pending: Box<Pending>, out: &mut Vec<u8>) {
         let result = match pending.flight.take() {
-            // A slow refresh continues in the background for the next client.
-            Some(flight) if pending.stale.is_some() => {
-                timeout(STALE_AFTER, flight.land()).await.unwrap_or(None)
+            Some(flight) => {
+                // A slow flight continues in the background for the next client,
+                // and in an outage it notices the end.
+                let mut landing = pin!(flight.land());
+                loop {
+                    if let Ok(result) = timeout(STALE_AFTER, &mut landing).await {
+                        break result;
+                    }
+                    // Another query may notice the outage while this one waits.
+                    let is_outage = || !pending.alias && self.is_outage(&pending.settings, &pending.query);
+                    if pending.stale.is_some() || is_outage() {
+                        break None;
+                    }
+                }
             }
-            Some(flight) => flight.land().await,
             None => None,
         };
         let Pending { settings, filter, .. } = &*pending;
@@ -1180,6 +1194,51 @@ mod tests {
         assert!(bench.ask("three.com", qtype::A).await.ttl > 200, "the refreshed answer");
         bench.ask("one.com", qtype::A).await;
         assert_eq!(bench.last_outcome(), Outcome::Forwarded, "a name that expired after the outage");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn names_without_an_answer_fail_fast_in_a_known_outage() {
+        let bench = bench(|c| {
+            c.dns.route = vec![RouteConfig {
+                domains: vec!["lan".into()],
+                pool: "router".into(),
+                fallback: Some("none".into()),
+            }];
+        });
+        bench.main.set(Behavior::Silent);
+        let failed_after = async |name: &str| {
+            let started = tokio::time::Instant::now();
+            assert_eq!(bench.ask(name, qtype::A).await.code, rcode::SERVFAIL, "{name}");
+            started.elapsed()
+        };
+        assert!(failed_after("one.com").await > Duration::from_secs(1), "nobody knows about the outage yet");
+        assert_eq!(failed_after("two.com").await, STALE_AFTER);
+        bench.main.set(Behavior::Reply { after_ms: 1 });
+        bench.ask("up.com", qtype::A).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(bench.address("up.again").await, "10.0.0.1");
+        bench.main.set(Behavior::Silent);
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(4_000)).await;
+            failed_after("later.com").await
+        };
+        let (first, later) = tokio::join!(failed_after("first.com"), later);
+        assert!(
+            later < Duration::from_secs(2),
+            "after {later:?}, although the first knew it after {first:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        assert_eq!(failed_after("three.com").await, STALE_AFTER, "after a while without queries");
+        bench.router.set(Behavior::Reply { after_ms: 1_000 });
+        assert_eq!(bench.address("nas.lan").await, "10.0.0.2", "a slow pool that is not concerned");
+
+        // Even an answer that is too late for its own client ends it.
+        bench.main.set(Behavior::Reply { after_ms: 600 });
+        assert_eq!(failed_after("four.com").await, STALE_AFTER);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(bench.address("four.com").await, "10.0.0.1");
+        assert_eq!(bench.last_outcome(), Outcome::Cached);
+        assert_eq!(bench.address("five.com").await, "10.0.0.1", "slow, but the outage is over");
     }
 
     /// The proxy and list downloads look names up in the same cache.
