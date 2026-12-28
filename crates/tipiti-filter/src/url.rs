@@ -109,6 +109,17 @@ impl ResourceStorageBackend for Resources {
     }
 }
 
+/// The scriptlets of `resources.json`. The message of a damaged file says
+/// where the damage is.
+fn parse_resources(json: &str) -> Result<Vec<Resource>, String> {
+    serde_json::from_str(json).map_err(|error| {
+        format!(
+            "resources.json is not used: {error} | expected: a JSON array of resources in the format of \
+             adblock-rust"
+        )
+    })
+}
+
 /// Where the first `#` of a cosmetic rule is; `None` for every other line. The
 /// `adblock` crate decides in the same way, but does not offer it.
 fn cosmetic_separator(line: &str) -> Option<usize> {
@@ -332,8 +343,9 @@ impl UrlEngine {
         scriptlets: impl IntoIterator<Item = Scriptlet>,
         extra: Option<&str>,
     ) -> Self {
-        let mut resources: Vec<Resource> =
-            extra.and_then(|json| serde_json::from_str(json).ok()).unwrap_or_default();
+        let parsed = extra.map(parse_resources).transpose();
+        let mut resources =
+            parsed.inspect_err(|message| eprintln!("tipitid: {message}")).ok().flatten().unwrap_or_default();
         for scriptlet in scriptlets {
             if resources.iter().any(|r| r.name == scriptlet.name) {
                 continue;
@@ -747,6 +759,17 @@ mod tests {
         assert!(!engine.take_used(), "freeing patterns counts as use");
         ask();
         assert_eq!(compiled(), [2, 1], "patterns are compiled again when needed");
+    }
+
+    #[test]
+    fn a_damaged_resource_file_is_reported_where_it_is_damaged() {
+        let message = parse_resources("[\n  {\"name\": 1}\n]").map(drop).unwrap_err();
+        assert!(
+            message.contains("line 2 column") && message.contains("invalid type: integer `1`"),
+            "received: {message} | expected: the value and where it is"
+        );
+        // The built-in scriptlet stays.
+        assert_eq!(engine().scriptlets, 1);
     }
 
     #[test]

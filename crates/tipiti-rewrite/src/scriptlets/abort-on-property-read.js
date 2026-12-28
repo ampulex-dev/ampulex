@@ -1,6 +1,8 @@
 function tipitiAbortOnRead(path) {
   const marker = `tipiti-${Math.random()}`;
   addEventListener("error", (event) => event.error?.message === marker && event.preventDefault());
+  // Functions carry properties too, such as the settings of a library.
+  const isHolder = (value) => value !== null && (typeof value === "object" || typeof value === "function");
   const trap = (owner, keys) => {
     const [key, ...rest] = keys;
     if (rest.length === 0) {
@@ -16,7 +18,7 @@ function tipitiAbortOnRead(path) {
       return;
     }
     let current = owner[key];
-    if (current !== null && typeof current === "object") {
+    if (isHolder(current)) {
       trap(current, rest);
       return;
     }
@@ -25,7 +27,7 @@ function tipitiAbortOnRead(path) {
       get: () => current,
       set(next) {
         current = next;
-        if (next !== null && typeof next === "object") trap(next, rest);
+        if (isHolder(next)) trap(next, rest);
       },
     });
   };

@@ -1,0 +1,70 @@
+// The scriptlets that the proxy puts into pages, each run in a page of its own.
+import { describe, expect, test } from 'bun:test';
+import { createContext, runInContext } from 'node:vm';
+
+const directory = new URL('../../crates/tipiti-rewrite/src/scriptlets/', import.meta.url);
+
+/** Stands in for a page: a global object with what the scriptlets use. */
+async function fakePage(name: string, ...args: string[]) {
+  const source = await Bun.file(new URL(`${name}.js`, directory)).text();
+  const page = createContext({ addEventListener: () => {} });
+  const run = (code: string) => runInContext(code, page);
+  run('var window = globalThis; var document = { currentScript: null };');
+  return { run, install: () => run(`(${source})(...${JSON.stringify(args)})`) };
+}
+
+describe('properties of functions', () => {
+  // Libraries often hang their settings on a function, and set it up before or
+  // after the scriptlet runs.
+  const early = 'window.lib = function () {}; lib.ads = { show: true };';
+  const late = `${early} outer.lib = lib;`;
+
+  for (const [name, path, before, after] of [
+    ['abort-on-property-read', 'lib.ads.show', early, ''],
+    ['abort-on-property-read', 'lib.ads.show', '', early],
+    ['abort-on-property-read', 'outer.lib.ads.show', 'window.outer = {};', late],
+  ] as const) {
+    test(`${name} ${path}, ${after ? 'created later' : 'existing'}`, async () => {
+      const page = await fakePage(name, path);
+      page.run(before);
+      page.install();
+      page.run(after);
+      expect(() => page.run(path)).toThrow('tipiti-');
+    });
+  }
+
+  for (const before of ['window.lib = function () {};', '']) {
+    test(`set-constant, ${before ? 'existing' : 'created later'}`, async () => {
+      const page = await fakePage('set-constant', 'lib.ads', 'false');
+      page.run(before);
+      page.install();
+      if (!before) page.run('window.lib = function () {};');
+      expect(page.run('lib.ads')).toBe(false);
+    });
+  }
+
+  test('abort-on-property-write', async () => {
+    const page = await fakePage('abort-on-property-write', 'lib.ads');
+    page.run('window.lib = function () {};');
+    page.install();
+    expect(() => page.run('lib.ads = 1')).toThrow('tipiti-');
+  });
+});
+
+test('abort-current-script keeps an accessor that the object inherits', async () => {
+  const page = await fakePage('abort-current-script', 'document.cookie', 'advert');
+  // Like `document.cookie`, which `Document.prototype` defines.
+  page.run(`
+    var jar = 'a=1';
+    var prototype = { get cookie() { return jar; }, set cookie(value) { jar += '; ' + value; } };
+    document = Object.create(prototype);
+    document.currentScript = null;
+  `);
+  page.install();
+  page.run("document.cookie = 'b=2'");
+  expect(page.run('[jar, document.cookie]')).toEqual(['a=1; b=2', 'a=1; b=2']);
+  page.run("jar = 'c=3'");
+  expect(page.run('document.cookie')).toBe('c=3');
+  page.run("document.currentScript = { textContent: 'advert()' }");
+  expect(() => page.run('document.cookie')).toThrow('tipiti-');
+});

@@ -8,8 +8,12 @@ function tipitiAbortCurrentScript(path, needle) {
   const key = keys.pop();
   const owner = keys.reduce((object, name) => object?.[name], window);
   if (owner === null || (typeof owner !== "object" && typeof owner !== "function")) return;
-  const old = Object.getOwnPropertyDescriptor(owner, key);
+  let old = Object.getOwnPropertyDescriptor(owner, key);
   if (old && !old.configurable) return;
+  // Many accessors, such as `document.cookie`, are on a prototype.
+  for (let next = Object.getPrototypeOf(owner); !old && next; next = Object.getPrototypeOf(next)) {
+    old = Object.getOwnPropertyDescriptor(next, key);
+  }
   let value = owner[key];
   const check = () => {
     const script = document.currentScript;
