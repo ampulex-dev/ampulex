@@ -12,12 +12,17 @@ use rustls::{
     },
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+
+/// 2026-12-27, when this was written. A clock that shows less is wrong, and
+/// without this, it would make certificates valid again that ended before.
+const PAST: UnixTime = UnixTime::since_unix_epoch(Duration::from_secs(1_798_329_600));
 
 /// Checks certificates like the verifier inside, but never at a time before
 /// they were issued. Authorities do not issue certificates for the future, so a
 /// chain that they signed proves that the clock is behind. Everything else is
 /// checked as usual, also that no certificate had expired at that later time.
+/// One that ended after [`PAST`] passes until the clock is right.
 #[derive(Debug)]
 pub struct IssuedMeansStarted(pub Arc<WebPkiServerVerifier>);
 
@@ -32,6 +37,7 @@ impl ServerCertVerifier for IssuedMeansStarted {
     ) -> Result<ServerCertVerified, Error> {
         let verify =
             |now| self.0.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
+        now = now.max(PAST);
         let mut result = verify(now);
         // Each certificate can move the time forward once.
         for _ in 0..=intermediates.len() {
@@ -74,7 +80,6 @@ mod tests {
     use super::*;
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, date_time_ymd};
     use rustls::RootCertStore;
-    use std::time::Duration;
 
     const NAME: &str = "dns.test";
     const YEAR: u64 = 31_556_952;
@@ -117,10 +122,10 @@ mod tests {
 
     #[test]
     fn a_certificate_from_after_the_clock_is_valid() {
-        verify((2020, 2040), (2025, 2030), NAME, year(2026)).expect("the right time");
-        verify((2020, 2040), (2025, 2030), NAME, year(2022)).expect("before the leaf");
-        verify((2020, 2040), (2025, 2030), NAME, year(1971)).expect("before every certificate");
-        verify((2025, 2040), (2020, 2030), NAME, year(1971)).expect("an intermediate newer than the leaf");
+        verify((2020, 2040), (2025, 2035), NAME, year(2028)).expect("the right time");
+        verify((2020, 2040), (2030, 2035), NAME, year(2028)).expect("before the leaf");
+        verify((2028, 2040), (2030, 2035), NAME, year(1971)).expect("before every certificate");
+        verify((2030, 2040), (2028, 2035), NAME, year(1971)).expect("an intermediate newer than the leaf");
     }
 
     #[test]
@@ -131,10 +136,13 @@ mod tests {
         };
         let expired = refused((2020, 2040), (2025, 2030), NAME, year(2031));
         assert!(expired.contains("Expired"), "{expired}");
+        // Its key may have been stolen since.
+        let long_expired = refused((2010, 2040), (2015, 2020), NAME, year(1971));
+        assert!(long_expired.contains("Expired"), "{long_expired}");
         // It ended before the intermediate that signed it was issued.
-        let never_valid = refused((2025, 2040), (2020, 2024), NAME, year(2019));
+        let never_valid = refused((2032, 2040), (2028, 2031), NAME, year(2019));
         assert!(never_valid.contains("Expired"), "{never_valid}");
-        let other_name = refused((2020, 2040), (2025, 2030), "other.test", year(2022));
+        let other_name = refused((2020, 2040), (2030, 2035), "other.test", year(2028));
         assert!(other_name.contains("NotValidForName"), "{other_name}");
     }
 }
