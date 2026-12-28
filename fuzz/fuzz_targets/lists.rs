@@ -31,7 +31,19 @@ fuzz_target!(|list: &[u8]| {
             if has_badfilter {
                 return;
             }
-            let mut name = rule.domain.to_ascii_lowercase().replace('*', "x");
+            let mut name = rule.domain.to_ascii_lowercase();
+            if rule.scope == Scope::Pattern {
+                let text = name.trim_start_matches("://").trim_matches(['|', '^']);
+                name = text.replace('*', "x");
+                // Something has to come before the dot of `.example.com^`.
+                if name.starts_with('.') && !rule.domain.starts_with(['|', ':']) {
+                    name.insert(0, 'x');
+                }
+                // `||ads.` needs another label.
+                if !rule.domain.ends_with(['^', '|']) {
+                    name.push('x');
+                }
+            }
             if rule.scope == Scope::Subdomains {
                 name.insert_str(0, "a.");
             }
