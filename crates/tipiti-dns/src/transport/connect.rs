@@ -1,6 +1,6 @@
-use super::{CONNECT_TIMEOUT, TransportError, udp};
+use super::{CONNECT_TIMEOUT, TransportError, clock::IssuedMeansStarted, udp};
 use crate::wire::{Answer, Name, Query, TtlLimits, qtype};
-use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use rustls::{ClientConfig, RootCertStore, client::WebPkiServerVerifier, pki_types::ServerName};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
@@ -45,14 +45,21 @@ impl Resources {
     }
 }
 
-/// TLS client settings with a small session cache.
+/// TLS client settings with a small session cache. They also work while the
+/// clock is behind.
 pub fn client_tls(roots: Arc<RootCertStore>, alpn: &[&[u8]]) -> ClientConfig {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .unwrap_or_else(|_| unreachable!("aws-lc-rs supports the default TLS versions"))
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .unwrap_or_else(|_| unreachable!("aws-lc-rs supports the default TLS versions"));
+    let builder = match WebPkiServerVerifier::builder_with_provider(roots.clone(), provider).build() {
+        Ok(verifier) => {
+            builder.dangerous().with_custom_certificate_verifier(Arc::new(IssuedMeansStarted(verifier)))
+        }
+        // Without any authority, no certificate is valid at any time.
+        Err(_) => builder.with_root_certificates(roots),
+    };
+    let mut config = builder.with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     config.resumption = rustls::client::Resumption::in_memory_sessions(16);
     config

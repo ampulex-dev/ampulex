@@ -1,5 +1,6 @@
 //! Ways to send one query to one upstream server.
 
+mod clock;
 mod connect;
 mod https;
 #[cfg(feature = "quic")]

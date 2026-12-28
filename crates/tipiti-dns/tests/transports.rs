@@ -1,6 +1,6 @@
 //! Every transport against a real server on the loopback interface.
 
-use rcgen::{CertifiedKey, generate_simple_self_signed};
+use rcgen::{CertificateParams, CertifiedKey, KeyPair, date_time_ymd, generate_simple_self_signed};
 use rustls::{
     RootCertStore, ServerConfig,
     pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -33,6 +33,15 @@ struct Identity {
 impl Identity {
     fn new() -> Self {
         Self { certified: generate_simple_self_signed(vec![HOST.to_owned()]).unwrap() }
+    }
+
+    /// As every certificate looks to a machine whose clock is far behind.
+    fn issued_in_the_future() -> Self {
+        let mut params = CertificateParams::new(vec![HOST.to_owned()]).unwrap();
+        params.not_before = date_time_ymd(2090, 1, 1);
+        params.not_after = date_time_ymd(2091, 1, 1);
+        let signing_key = KeyPair::generate().unwrap();
+        Self { certified: CertifiedKey { cert: params.self_signed(&signing_key).unwrap(), signing_key } }
     }
 
     fn server(&self, alpn: &[u8]) -> ServerConfig {
@@ -227,6 +236,22 @@ async fn quic_uses_one_stream_per_query() {
     tokio::join!(check(&transport), check(&transport));
     check(&transport).await;
     assert_eq!(connections.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_clock_that_is_behind_does_not_stop_tls() {
+    let identity = Identity::issued_in_the_future();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(identity.server(b"dot")));
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // Without the fix, the client ends the handshake.
+        if let Ok(stream) = acceptor.accept(stream).await {
+            serve_frames(stream, 1).await;
+        }
+    });
+    check(&transport(&format!("tls://{HOST}:{port}"), &identity.resources(vec![]))).await;
 }
 
 #[tokio::test]
