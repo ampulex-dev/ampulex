@@ -48,6 +48,13 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   All inspected devices share them, so a site can tell by a ticket that two connections come through the same proxy, even
   if they belong to two devices. The common public address shows the same in most homes, and a store for each device would
   need more memory and more full handshakes. A TLS 1.3 ticket is used once, as RFC 8446 recommends.
+- **HTTP/2 origins may send 1 MiB per stream and 2 MiB per connection ahead of the client.** With a round trip of
+  100 ms, one stream reaches 53 Mbit/s instead of 15 with 256 KiB and 1 MiB. Slow clients can make the proxy hold that
+  much: 35 MiB for 32 connections with one stalled download each, and 3 MiB for one connection with 32. A larger
+  connection window makes no single download faster. Twice the stream window doubles the speed and the 35 MiB. Windows
+  that adapt to the path are faster still, but may grow to 16 MiB per connection.
+- **Changed pages are sent as `private, no-cache`** without validators, so the browser asks again each time and can
+  still show them when the user goes back. `no-store` would prevent the latter.
 - **A blocked name is blocked in the proxy too**, whatever the device's level, because the proxy resolves names for it.
 - **The redirection of transparent mode is renewed every second**, so the supervisor sends the two messages to the kernel
   itself: one transaction that restarts the timeout, and the question who listens on the proxy's port. `nft` still

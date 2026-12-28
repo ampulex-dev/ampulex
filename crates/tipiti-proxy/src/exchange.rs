@@ -315,7 +315,7 @@ async fn forward(
         // HTTP/3 would go around the proxy.
         parts.headers.remove("alt-svc");
     }
-    if let Some(engine) = rewrite.filter(|_| !is_head && parts.status != StatusCode::NOT_MODIFIED)
+    if let Some(engine) = rewrite.filter(|_| !is_head && shows_body(parts.status, &parts.headers))
         && let Some(rewriter) = prepare_rewrite(shared, route, &engine, url, &mut parts.headers)
     {
         return Ok(Response::from_parts(
@@ -324,6 +324,35 @@ async fn forward(
         ));
     }
     Ok(Response::from_parts(parts, body.map_err(Into::into).boxed_unsync()))
+}
+
+/// Whether a browser may show the body. `304` has none, and a redirect that it
+/// follows is never seen. It does show a `300`, or a redirect without a
+/// `location`, so an origin must not escape rewriting with one.
+fn shows_body(status: StatusCode, headers: &HeaderMap) -> bool {
+    match status.as_u16() {
+        304 => false,
+        301 | 302 | 303 | 307 | 308 => !headers.contains_key(header::LOCATION),
+        _ => true,
+    }
+}
+
+/// The cache headers of a changed page. The browser asks for it again each
+/// time, so the nonce stays fresh, but may show it when the user goes back,
+/// which `no-store` would prevent. Without validators, no `304` can join the
+/// old page with the policy of a new nonce.
+fn ask_again_each_time(headers: &mut HeaderMap) {
+    headers.remove(header::ETAG);
+    headers.remove(header::LAST_MODIFIED);
+    let forbids_storing = headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"));
+    if !forbids_storing {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+    }
 }
 
 /// Decides whether an HTML response is rewritten, and adapts its headers.
@@ -377,11 +406,10 @@ fn prepare_rewrite(
         headers.append(header::CONTENT_SECURITY_POLICY, policy);
     }
     // Length, encoding and checksums describe the original bytes.
-    for name in ["content-length", "content-encoding", "etag", "content-md5", "digest", "accept-ranges"] {
+    for name in ["content-length", "content-encoding", "content-md5", "digest", "accept-ranges"] {
         headers.remove(name);
     }
-    // The nonce must stay fresh, so the changed page is not stored.
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    ask_again_each_time(headers);
     let memory = usize::try_from(settings.body_buffer).unwrap_or(usize::MAX);
     Some(PageRewriter::new(injection, encoding, charset, memory))
 }
@@ -468,6 +496,51 @@ mod tests {
         );
         assert_eq!(decode_data_url("data:text/plain,hello"), None);
         assert_eq!(decode_data_url("data:text/plain;base64,!!"), None);
+    }
+
+    #[test]
+    fn only_bodies_that_a_browser_may_show_are_rewritten() {
+        for (status, has_location, expected) in [
+            (200, false, true),
+            (201, true, true),
+            (300, true, true),
+            (301, true, false),
+            (302, true, false),
+            (302, false, true),
+            (303, true, false),
+            (304, false, false),
+            (307, true, false),
+            (308, true, false),
+            (404, false, true),
+        ] {
+            let mut headers = HeaderMap::new();
+            if has_location {
+                headers.insert("location", HeaderValue::from_static("/next"));
+            }
+            let found = shows_body(StatusCode::from_u16(status).unwrap(), &headers);
+            assert_eq!(found, expected, "status {status}, with location: {has_location}");
+        }
+    }
+
+    #[test]
+    fn changed_pages_are_revalidated_without_validators() {
+        for (origin, expected) in [
+            (&[][..], &["private, no-cache"][..]),
+            (&["public, max-age=600"], &["private, no-cache"]),
+            (&["private", "max-age=0, No-Store"], &["private", "max-age=0, No-Store"]),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("etag", HeaderValue::from_static("\"a\""));
+            headers.insert("last-modified", HeaderValue::from_static("Mon, 28 Dec 2026 10:00:00 GMT"));
+            for value in origin {
+                headers.append("cache-control", HeaderValue::from_static(value));
+            }
+            ask_again_each_time(&mut headers);
+            let sent: Vec<&str> =
+                headers.get_all("cache-control").iter().map(|v| v.to_str().unwrap()).collect();
+            assert_eq!(sent, expected, "for {origin:?}");
+            assert_eq!(headers.len(), expected.len(), "validators are left: {headers:?}");
+        }
     }
 
     #[test]
