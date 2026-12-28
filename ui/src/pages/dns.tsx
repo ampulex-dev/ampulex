@@ -59,6 +59,12 @@ export function Dns() {
           <Num path="dns.rate_limit" label="Rate limit" unit="queries/s per client" help="0 turns it off." />
         </div>
         <Lines
+          path="dns.rate_limit_exempt"
+          label="Clients without a rate limit"
+          placeholder="192.168.1.2"
+          help="Addresses or networks, for example of a router or server that forwards the queries of many devices."
+        />
+        <Lines
           path="dns.allow"
           label="Clients that get answers"
           help="private, onlink, any, an address or a network such as 192.168.1.0/24. Never allow “any” on a server that the internet can reach."
