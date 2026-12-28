@@ -4,6 +4,7 @@
 pub mod api;
 pub mod config;
 pub mod net;
+pub mod paths;
 pub mod routes;
 mod size;
 

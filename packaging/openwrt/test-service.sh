@@ -47,6 +47,8 @@ changed() { if [ "$1" = "$2" ]; then echo same; else echo new; fi; }
 
 check "it serves after boot" yes "$(wait_for_service)"
 check "it has its own user" tipiti "$(inside 'ps w | awk "/[t]ipitid --data/ {print \$2}"')"
+check "set-password finds the directory of the service" yes \
+    "$(inside 'echo password-of-the-test | tipitid set-password >/dev/null; [ -s /etc/tipiti/data/auth.json ] && echo yes || echo no')"
 first=$(pid)
 inside '/etc/init.d/tipitid start'; sleep 2
 check "starting it again changes nothing" same "$(changed "$first" "$(pid)")"
