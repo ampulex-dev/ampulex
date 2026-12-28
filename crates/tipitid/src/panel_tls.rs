@@ -11,12 +11,42 @@ use std::{
     time::{Duration, SystemTime},
 };
 use time::OffsetDateTime;
-use tipiti_protocol::config::PanelConfig;
+use tipiti_protocol::config::{PanelConfig, TlsMode};
 use tokio_rustls::TlsAcceptor;
 
 /// Apple systems reject certificates valid for longer than 825 days.
 const LIFETIME: Duration = Duration::from_secs(820 * 86_400);
 const RENEW_BEFORE: Duration = Duration::from_secs(30 * 86_400);
+
+/// When the files of the configured certificate and key were written.
+pub type Written = [Option<SystemTime>; 2];
+
+pub fn written(config: &PanelConfig) -> Written {
+    [&config.cert, &config.key].map(|path| fs::metadata(path).and_then(|file| file.modified()).ok())
+}
+
+/// Loads the configured certificate again if its files are not as `loaded`, for
+/// example after an ACME client renewed it. Until it loads, every call tries.
+pub fn renewed(
+    config: &PanelConfig,
+    data: &Path,
+    name: &str,
+    loaded: &mut Written,
+) -> Option<Result<TlsAcceptor, String>> {
+    if config.tls == TlsMode::Off || config.cert.is_empty() {
+        return None;
+    }
+    // Read first, so that a change while loading is seen next time.
+    let found = written(config);
+    if found == *loaded {
+        return None;
+    }
+    let loading = acceptor(config, data, name);
+    if loading.is_ok() {
+        *loaded = found;
+    }
+    Some(loading)
+}
 
 pub fn acceptor(config: &PanelConfig, data: &Path, name: &str) -> Result<TlsAcceptor, String> {
     if config.cert.is_empty() {
@@ -84,6 +114,41 @@ fn self_signed(data: &Path, config: &PanelConfig, name: &str) -> Result<TlsAccep
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renewed_certificate_is_loaded() {
+        let data = std::env::temp_dir().join(format!("tipiti-panel-renew-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(&data).unwrap();
+        let mut config = PanelConfig::default();
+        acceptor(&config, &data, "Tipiti").unwrap();
+        let generated = fs::read(data.join("panel-tls.pem")).unwrap();
+        let path = data.join("own.pem");
+        let write = |content: &[u8], seconds| {
+            fs::write(&path, content).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+        };
+        write(&generated, 1_000);
+        config.cert = path.display().to_string();
+        config.key = config.cert.clone();
+        let mut loaded = written(&config);
+        assert!(renewed(&config, &data, "Tipiti", &mut loaded).is_none(), "loaded unchanged files");
+
+        write(&generated[..generated.len() / 2], 2_000);
+        for attempt in 1..=2 {
+            let result = renewed(&config, &data, "Tipiti", &mut loaded);
+            assert!(matches!(result, Some(Err(_))), "attempt {attempt} with half a file");
+        }
+        write(&generated, 3_000);
+        assert!(matches!(renewed(&config, &data, "Tipiti", &mut loaded), Some(Ok(_))), "a new file");
+        assert!(renewed(&config, &data, "Tipiti", &mut loaded).is_none(), "loaded it twice");
+
+        write(&generated, 4_000);
+        config.tls = TlsMode::Off;
+        assert!(renewed(&config, &data, "Tipiti", &mut loaded).is_none(), "a certificate without TLS");
+        fs::remove_dir_all(data).unwrap();
+    }
 
     #[test]
     fn certificate_is_reused_until_the_names_change() {

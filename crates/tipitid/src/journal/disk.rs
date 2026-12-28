@@ -32,6 +32,9 @@ pub(super) struct DiskLog {
     /// Locked while the disk works. Whoever needs other locks too takes this one
     /// first. That also keeps the entries in order.
     files: Mutex<Files>,
+    /// Why the last write failed. Its own lock, so that asking never waits for
+    /// the disk.
+    problem: Mutex<Option<String>>,
     /// Entries or a new limit wait for a flush.
     pub(super) is_waiting: Notify,
     /// They should not wait for more.
@@ -96,11 +99,29 @@ impl DiskLog {
         let log = Self {
             pending: Mutex::new(Pending { limit, age, ..Pending::default() }),
             files: Mutex::new(Files::open(directory)),
+            problem: Mutex::default(),
             is_waiting: Notify::new(),
             is_urgent: Notify::new(),
         };
         log.flush();
         log
+    }
+
+    pub(super) fn problem(&self) -> Option<String> {
+        lock(&self.problem).clone()
+    }
+
+    /// Prints when writing starts to fail, fails for another reason, or works again.
+    fn note(&self, written: Option<String>) {
+        let mut last = lock(&self.problem);
+        if *last == written {
+            return;
+        }
+        match &written {
+            Some(problem) => eprintln!("tipitid: {problem}"),
+            None => eprintln!("tipitid: the query log is written to disk again"),
+        }
+        *last = written;
     }
 
     pub(super) fn set_limit(&self, limit: u64) {
@@ -196,7 +217,16 @@ impl DiskLog {
             (pieces, pending.first_id, pending.limit, pending.age, std::mem::take(&mut pending.lost))
         };
         pause();
-        files.append(&pieces, first_id, limit, age);
+        match files.append(&pieces, first_id, limit, age) {
+            Some(Err(error)) => {
+                let directory = files.directory.display();
+                self.note(Some(format!("the query log cannot be written to {directory}: {error}")));
+            }
+            // With the disk log off, nothing is left to fail.
+            Some(Ok(())) => self.note(None),
+            None if limit == 0 => self.note(None),
+            None => {}
+        }
         {
             let mut pending = lock(&self.pending);
             pending.writing = 0;
@@ -312,19 +342,19 @@ impl Files {
     }
 
     /// Writes whole pieces and applies the limit. A limit of 0 means that the log
-    /// was turned off after these pieces came.
-    fn append(&mut self, pieces: &[u8], first_id: u64, limit: u64, age: Age) {
+    /// was turned off after these pieces came. `None` if there was nothing to write.
+    fn append(&mut self, pieces: &[u8], first_id: u64, limit: u64, age: Age) -> Option<io::Result<()>> {
         if limit > 0 {
             self.limit = limit;
         }
         self.age = age;
-        if !pieces.is_empty() {
-            self.write_with(pieces, first_id, |file, pieces| file.write_all(pieces));
-        }
+        let written = (!pieces.is_empty())
+            .then(|| self.write_with(pieces, first_id, |file, pieces| file.write_all(pieces)));
         self.enforce_limit();
         if limit == 0 {
             self.current = None;
         }
+        written
     }
 
     fn write_with(
@@ -332,7 +362,7 @@ impl Files {
         pieces: &[u8],
         first_id: u64,
         write_all: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
-    ) {
+    ) -> io::Result<()> {
         let most = self.limit / SEGMENTS;
         let has_room =
             |segment: &Segment| segment.size < most && !self.age.is_split_due(segment.first_id, first_id);
@@ -340,20 +370,23 @@ impl Files {
             self.current = None;
             self.segments.push_back(Segment { first_id, size: 0 });
         }
-        let Some(segment) = self.segments.back_mut() else { return };
-        if self.current.is_none() {
-            let _ = tipiti_platform::files::create_private_directory(&self.directory);
-            let path = segment.path(&self.directory);
-            self.current = OpenOptions::new().create(true).append(true).open(path).ok();
-        }
+        let Some(segment) = self.segments.back_mut() else { return Ok(()) };
+        let file = match &mut self.current {
+            Some(file) => file,
+            None => {
+                tipiti_platform::files::create_private_directory(&self.directory)?;
+                let path = segment.path(&self.directory);
+                self.current.insert(OpenOptions::new().create(true).append(true).open(path)?)
+            }
+        };
         // A full disk loses log entries, never DNS service.
-        if let Some(file) = &mut self.current {
-            segment.size = match write_all(file, pieces) {
-                Ok(()) => segment.size + pieces.len() as u64,
-                // A part may be in the file. Readers skip it.
-                Err(_) => file.metadata().map_or(segment.size, |file| file.len()),
-            };
-        }
+        let written = write_all(file, pieces);
+        segment.size = match written {
+            Ok(()) => segment.size + pieces.len() as u64,
+            // A part may be in the file. Readers skip it.
+            Err(_) => file.metadata().map_or(segment.size, |file| file.len()),
+        };
+        written
     }
 
     fn enforce_limit(&mut self) {
@@ -620,7 +653,8 @@ mod tests {
             write(log, 1, "first.example");
             log.flush();
             let disk = NearlyFullDisk { room };
-            lock(&log.files).write_with(&both, 2, |file, bytes| disk.write_all(file, bytes));
+            let written = lock(&log.files).write_with(&both, 2, |file, bytes| disk.write_all(file, bytes));
+            assert_eq!(written.is_err(), room < both.len(), "room for {room} bytes: {written:?}");
             let path = lock(&log.files).segments[0].path(&test.directory);
             let size = || fs::metadata(&path).unwrap().len();
             assert_eq!(
@@ -635,6 +669,38 @@ mod tests {
             assert_eq!(log.used(), size(), "bytes counted after the next write, room {room}");
             assert_eq!(test.on_disk(), expected, "entries after {room} of {} bytes were written", both.len());
         }
+    }
+
+    #[test]
+    fn a_write_that_fails_is_reported_until_one_works() {
+        let mut test = TestJournal::new("blocked", |c| c.limits.log_disk = ByteSize::mib(1));
+        // A file in place of the directory, so that no file can be made in it.
+        fs::write(&test.directory, "in the way").unwrap();
+        assert_eq!(test.journal.disk_problem(), None);
+        test.add("1.example", Outcome::Cached);
+        test.journal.flush();
+        let problem = test.journal.disk_problem().expect("a problem after a failed write");
+        let expected = format!("the query log cannot be written to {}: ", test.directory.display());
+        assert!(problem.starts_with(&expected), "{problem} | expected to start with: {expected}");
+        // A flush without entries tells nothing about the disk.
+        test.journal.flush();
+        assert_eq!(test.journal.disk_problem(), Some(problem));
+        fs::remove_file(&test.directory).unwrap();
+        test.add("2.example", Outcome::Cached);
+        test.journal.flush();
+        assert_eq!(test.journal.disk_problem(), None, "after a write that worked");
+
+        fs::remove_dir_all(&test.directory).unwrap();
+        fs::write(&test.directory, "in the way").unwrap();
+        lock(&test.journal.disk.files).current = None;
+        test.add("3.example", Outcome::Cached);
+        test.journal.flush();
+        assert!(test.journal.disk_problem().is_some(), "no problem after another failed write");
+        test.config.limits.log_disk = ByteSize(0);
+        test.journal.configure(&test.config);
+        test.journal.flush();
+        assert_eq!(test.journal.disk_problem(), None, "with the disk log off");
+        fs::remove_file(&test.directory).unwrap();
     }
 
     #[test]

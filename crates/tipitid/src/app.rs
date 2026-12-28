@@ -25,14 +25,17 @@ use tipiti_protocol::{
     Config,
     api::*,
     config::{ConfigIssue, Profile, TlsMode, UpstreamDetail, is_host_name},
-    net::format_mac,
+    net::{InterfaceAddress, format_mac},
 };
 use tokio::sync::{Mutex, Notify, broadcast};
+use tokio_rustls::TlsAcceptor;
 
 const INTERFACE_INTERVAL: Duration = Duration::from_secs(15);
 const NEIGHBOR_INTERVAL: Duration = Duration::from_secs(30);
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the files of the panel certificate are looked at.
+const CERTIFICATE_INTERVAL: Duration = Duration::from_secs(3600);
 /// Older entries are hidden at once, so this is only about deleting them.
 const EXPIRY_INTERVAL: Duration = Duration::from_secs(3600);
 
@@ -75,6 +78,10 @@ pub struct App {
     listeners: RwLock<Vec<ListenerStatus>>,
     /// Why the configured panel certificate is not in use.
     panel_problem: RwLock<Option<String>>,
+    /// The certificate in the panel's access rules.
+    certificate: RwLock<Certificate>,
+    /// Own rules that do nothing, found when they were applied.
+    ignored_rules: RwLock<Arc<[String]>>,
     pub resolver: Arc<Resolver>,
     pub journal: Arc<Journal>,
     pub lists: Arc<Lists>,
@@ -85,6 +92,30 @@ pub struct App {
     /// Wakes the periodic work that rests while its feature is off.
     configured: Notify,
     started: Instant,
+}
+
+#[derive(Clone, Default)]
+struct Certificate {
+    acceptor: Option<TlsAcceptor>,
+    written: panel_tls::Written,
+}
+
+/// What the panel accepts, on a machine with these interface addresses.
+fn access(config: &Config, acceptor: Option<TlsAcceptor>, addresses: &[InterfaceAddress]) -> Access {
+    let panel = &config.panel;
+    Access {
+        allow: panel.allow.iter().filter_map(|n| n.parse().ok()).collect(),
+        on_link: services::on_link(addresses),
+        tls: panel.tls,
+        acceptor,
+        hosts: panel.hosts.iter().map(|h| normalize_host(h)).collect(),
+        session: Duration::from_secs(u64::from(panel.session_hours) * 3600),
+    }
+}
+
+/// Whether the resolver has to take new settings, which empties its cache.
+fn changes_resolver(old: &Config, new: &Config) -> bool {
+    old.dns != new.dns || old.limits != new.limits
 }
 
 /// Reads or replaces a value that is only ever swapped whole.
@@ -107,10 +138,10 @@ fn filter(config: &Config, compiled: Arc<DomainSet>) -> Filter {
 }
 
 /// Own rules that do nothing. The proxy knows more kinds of rules, so with it
-/// this cannot tell.
-fn rule_warnings(config: &Config) -> Vec<String> {
+/// this cannot tell. Parses every rule, so call it only for new settings.
+fn rule_warnings(config: &Config) -> Arc<[String]> {
     if config.proxy.enabled {
-        return Vec::new();
+        return Arc::default();
     }
     let ignored = config.filter.rules.iter().filter(|rule| !tipiti_filter::is_applicable(rule));
     ignored
@@ -154,12 +185,15 @@ impl App {
         let auth =
             Auth::open(paths.data.join("auth.json")).map_err(|e| format!("cannot read auth.json: {e}"))?;
         let proxy = ProxyModule::new(launcher, resolver.clone(), journal.clone(), &paths.data);
+        let ignored_rules = RwLock::new(rule_warnings(config));
         let app = Arc::new(Self {
             file,
             document: RwLock::new(Arc::new(document)),
             services: Mutex::default(),
             listeners: RwLock::default(),
             panel_problem: RwLock::default(),
+            certificate: RwLock::default(),
+            ignored_rules,
             resolver,
             journal,
             lists: Arc::new(lists),
@@ -172,12 +206,9 @@ impl App {
             paths,
         });
         let config = app.settings();
-        let panel = Panel::new(
-            app.clone(),
-            app.auth.clone(),
-            Assets::new(app.paths.panel.clone()),
-            app.access_or_fallback(&config)?,
-        );
+        let (rules, certificate) = app.access_or_fallback(&config)?;
+        write(&app.certificate, certificate);
+        let panel = Panel::new(app.clone(), app.auth.clone(), Assets::new(app.paths.panel.clone()), rules);
         let _ = app.panel.set(panel);
         app.slots.set_limit(config.limits.tcp_connections);
         let mut services = app.services.lock().await;
@@ -204,30 +235,52 @@ impl App {
 
     /// Like [`access`](Self::access), but a certificate that cannot be used
     /// does not keep DNS from starting.
-    fn access_or_fallback(&self, config: &Config) -> Result<Access, String> {
+    fn access_or_fallback(&self, config: &Config) -> Result<(Access, Certificate), String> {
         self.access(config).or_else(|error| {
             eprintln!("tipitid: {error}; using a self-signed certificate");
             write(&self.panel_problem, Some(format!("The panel uses a self-signed certificate: {error}")));
             let mut fallback = config.clone();
             (fallback.panel.cert, fallback.panel.key) = Default::default();
-            self.access(&fallback)
+            // With the times unknown, the hourly check tries the configured one.
+            let (rules, certificate) = self.access(&fallback)?;
+            Ok((rules, Certificate { written: Default::default(), ..certificate }))
         })
     }
 
-    fn access(&self, config: &Config) -> Result<Access, String> {
+    fn access(&self, config: &Config) -> Result<(Access, Certificate), String> {
         let panel = &config.panel;
+        // Read first, so that a change while loading is seen by the hourly check.
+        let written = panel_tls::written(panel);
         let acceptor = match panel.tls {
             TlsMode::Off => None,
             _ => Some(panel_tls::acceptor(panel, &self.paths.data, &config.server.name)?),
         };
-        Ok(Access {
-            allow: panel.allow.iter().filter_map(|n| n.parse().ok()).collect(),
-            on_link: services::on_link(&interfaces::addresses().unwrap_or_default()),
-            tls: panel.tls,
-            acceptor,
-            hosts: panel.hosts.iter().map(|h| normalize_host(h)).collect(),
-            session: Duration::from_secs(u64::from(panel.session_hours) * 3600),
-        })
+        let addresses = interfaces::addresses().unwrap_or_default();
+        Ok((access(config, acceptor.clone(), &addresses), Certificate { acceptor, written }))
+    }
+
+    /// Takes a certificate that was renewed on disk. Returns whether there is one.
+    fn reload_certificate(&self, config: &Config) -> bool {
+        let mut certificate = read(&self.certificate);
+        let data = &self.paths.data;
+        match panel_tls::renewed(&config.panel, data, &config.server.name, &mut certificate.written) {
+            None => false,
+            Some(Ok(acceptor)) => {
+                certificate.acceptor = Some(acceptor);
+                write(&self.certificate, certificate);
+                write(&self.panel_problem, None);
+                true
+            }
+            Some(Err(error)) => {
+                let problem =
+                    format!("The panel cannot load its certificate and keeps the previous one: {error}");
+                if read(&self.panel_problem).as_ref() != Some(&problem) {
+                    eprintln!("tipitid: {problem}");
+                }
+                write(&self.panel_problem, Some(problem));
+                false
+            }
+        }
     }
 
     /// Binds listeners for `config` and returns the services left without any address.
@@ -282,10 +335,13 @@ impl App {
         let old = read(&self.document);
         let new = Arc::new(change(&old)?);
         let config = &*new.config;
-        let access = self.access(config).map_err(|message| {
+        let (access_rules, certificate) = self.access(config).map_err(|message| {
             ApiFailure::invalid_config(vec![ConfigIssue { path: "panel.cert".into(), message }])
         })?;
-        self.resolver.configure(config, &resources(config)).map_err(|e| ApiFailure::new(422, e))?;
+        let is_new_resolver = changes_resolver(&old.config, config);
+        if is_new_resolver {
+            self.resolver.configure(config, &resources(config)).map_err(|e| ApiFailure::new(422, e))?;
+        }
         let result = match self.bind(&mut services, config).await {
             Ok(issues) if issues.is_empty() => {
                 if save {
@@ -302,7 +358,7 @@ impl App {
         };
         if let Err(error) = result {
             let config = &*old.config;
-            if let Err(error) = self.resolver.configure(config, &resources(config)) {
+            if is_new_resolver && let Err(error) = self.resolver.configure(config, &resources(config)) {
                 eprintln!("tipitid: cannot restore the previous upstreams: {error}");
             }
             if let Err(error) = self.bind(&mut services, config).await {
@@ -311,7 +367,8 @@ impl App {
             return Err(error);
         }
         if let Some(panel) = self.panel.get() {
-            panel.set_access(access);
+            panel.set_access(access_rules);
+            write(&self.certificate, certificate);
             write(&self.panel_problem, None);
         }
         let compiled = self.resolver.filter().rules.compiled().clone();
@@ -320,7 +377,9 @@ impl App {
         self.journal.configure(config);
         let revision = new.revision();
         let restart = config.server.workers != old.config.server.workers;
-        let mut warnings = rule_warnings(config);
+        let ignored_rules = rule_warnings(config);
+        let mut warnings = ignored_rules.to_vec();
+        write(&self.ignored_rules, ignored_rules);
         write(&self.document, new);
         self.configured.notify_waiters();
         // Compiles or downloads whatever the new settings need.
@@ -345,15 +404,29 @@ impl App {
         tokio::spawn(async move {
             let mut ticks = tokio::time::interval(INTERFACE_INTERVAL);
             ticks.tick().await;
+            let mut certificate_checked = Instant::now();
             loop {
                 ticks.tick().await;
                 let mut services = app.services.lock().await;
                 let config = app.settings();
                 let retry = !app.listener_warnings().is_empty();
-                if (retry || services::follows_interfaces(&config))
+                let follows = services::follows_interfaces(&config);
+                if (retry || follows)
                     && let Err(error) = app.bind(&mut services, &config).await
                 {
                     eprintln!("tipitid: {error}");
+                }
+                let mut is_renewed = false;
+                if certificate_checked.elapsed() >= CERTIFICATE_INTERVAL {
+                    certificate_checked = Instant::now();
+                    is_renewed = app.reload_certificate(&config);
+                }
+                // Binding tells DNS about new networks; the panel needs them too.
+                if (follows || is_renewed)
+                    && let Some(panel) = app.panel.get()
+                    && let Ok(addresses) = interfaces::addresses()
+                {
+                    panel.set_access(access(&config, read(&app.certificate).acceptor, &addresses));
                 }
             }
         });
@@ -459,7 +532,8 @@ impl App {
         warnings.extend(read(&self.panel_problem));
         warnings.extend(self.lists.warnings(config));
         warnings.extend(self.proxy.warnings(config));
-        warnings.extend(rule_warnings(config));
+        warnings.extend(read(&self.ignored_rules).iter().cloned());
+        warnings.extend(self.journal.disk_problem());
         let limits = &config.limits;
         let total = limits.dns_cache.bytes() + limits.lists.bytes() + limits.log_memory.bytes();
         // Part of the limits is already in use and counted as unavailable.
@@ -791,7 +865,44 @@ mod tests {
             "warnings: {warnings:?} | expected: one for each of the last two rules"
         );
         config.proxy.enabled = true;
-        assert_eq!(rule_warnings(&config), [""; 0], "the proxy may apply them");
+        assert_eq!(rule_warnings(&config)[..], [""; 0], "the proxy may apply them");
+    }
+
+    #[test]
+    fn the_panel_knows_the_networks_of_the_current_interfaces() {
+        let mut config = Config::default();
+        config.panel.allow = vec!["onlink".into()];
+        let interface = |address: &str, prefix| InterfaceAddress {
+            interface: "eth0".into(),
+            index: 2,
+            address: address.parse().unwrap(),
+            prefix,
+            up: true,
+        };
+        for addresses in [vec![interface("192.168.1.2", 24)], vec![interface("2001:db8::2", 64)]] {
+            let found = access(&config, None, &addresses);
+            assert_eq!(found.on_link, services::on_link(&addresses), "networks of {addresses:?}");
+            assert_eq!(found.allow.len(), 1, "allow list");
+        }
+    }
+
+    #[test]
+    fn only_dns_and_limits_reach_the_resolver() {
+        let old = Config::default();
+        type Change = fn(&mut Config);
+        let changes: [(Change, bool); 6] = [
+            (|c| c.filter.rules.push("ads.example".into()), false),
+            (|c| c.panel.port += 1, false),
+            (|c| c.log.anonymize = true, false),
+            (|c| c.dns.cache.max_ttl += 1, true),
+            (|c| c.dns.pool[0].name = "other".into(), true),
+            (|c| c.limits.inflight += 1, true),
+        ];
+        for (n, (change, expected)) in changes.into_iter().enumerate() {
+            let mut new = old.clone();
+            change(&mut new);
+            assert_eq!(changes_resolver(&old, &new), expected, "change {n}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

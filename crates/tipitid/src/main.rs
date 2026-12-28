@@ -286,7 +286,7 @@ fn run(arguments: Arguments) -> Result<(), String> {
     leave_root(&[&arguments.paths.data, arguments.paths.cache()], Some(&arguments.paths.config))?;
     let runtime =
         runtime(workers(&arguments.paths.config)).map_err(|e| format!("cannot start the runtime: {e}"))?;
-    runtime.block_on(async {
+    block_on_and_leave(runtime, SHUTDOWN_GRACE, async {
         let launcher = launcher(&arguments).await?;
         let app = App::start(arguments.paths, Config::for_profile(arguments.profile), launcher).await?;
         app.spawn_background();
@@ -295,6 +295,30 @@ fn run(arguments: Arguments) -> Result<(), String> {
         app.shutdown();
         Ok(())
     })
+}
+
+/// How long work on other threads, such as compiling lists, gets to end after a
+/// signal. Service managers kill a process that stays longer.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Runs `work`, and returns without waiting long for blocking work that is left.
+fn block_on_and_leave<T>(
+    runtime: tokio::runtime::Runtime,
+    grace: std::time::Duration,
+    work: impl Future<Output = T>,
+) -> T {
+    let result = runtime.block_on(work);
+    runtime.shutdown_timeout(grace);
+    result
+}
+
+/// What to print after the reload that a signal asked for.
+#[cfg(unix)]
+fn reload_report(result: tipiti_api::ApiResult<tipiti_protocol::api::Applied>) -> Vec<String> {
+    match result {
+        Ok(applied) => std::iter::once("configuration reloaded".to_owned()).chain(applied.warnings).collect(),
+        Err(error) => vec![format!("configuration not reloaded: {}", error.body.error)],
+    }
 }
 
 /// The root key of the CA, wherever this installation keeps it.
@@ -366,9 +390,8 @@ async fn wait_for_shutdown(app: &Arc<App>) {
         tokio::select! {
             _ = interrupt.recv() => return,
             _ = terminate.recv() => return,
-            _ = hangup.recv() => match app.reload().await {
-                Ok(_) => eprintln!("tipitid: configuration reloaded"),
-                Err(error) => eprintln!("tipitid: configuration not reloaded: {}", error.body.error),
+            _ = hangup.recv() => for line in reload_report(app.reload().await) {
+                eprintln!("tipitid: {line}");
             },
         }
     }
@@ -433,6 +456,21 @@ mod tests {
             let expected = expected.map(|a| a.parse().unwrap());
             assert_eq!(local_target(&listening), expected, "{listening:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reload_prints_its_warnings() {
+        let applied = tipiti_protocol::api::Applied {
+            revision: "1".into(),
+            warnings: vec!["server.workers takes effect after a restart".into()],
+        };
+        assert_eq!(
+            reload_report(Ok(applied)),
+            ["configuration reloaded", "server.workers takes effect after a restart"]
+        );
+        let failure = tipiti_api::ApiFailure::new(422, "invalid port");
+        assert_eq!(reload_report(Err(failure)), ["configuration not reloaded: invalid port"]);
     }
 
     #[test]

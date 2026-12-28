@@ -200,6 +200,11 @@ impl Journal {
         self.disk.used()
     }
 
+    /// Why entries do not reach the disk.
+    pub fn disk_problem(&self) -> Option<String> {
+        self.disk.problem()
+    }
+
     pub fn seen(&self) -> Vec<(IpAddr, Seen)> {
         lock(&self.seen).iter().map(|(ip, seen)| (*ip, *seen)).collect()
     }

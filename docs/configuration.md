@@ -337,7 +337,8 @@ keeps its previous rules, with a warning, and Tipiti tries again after a minute,
 Other lists are still updated.
 
 DNS never waits for the disk log. If the disk is so slow that more than 1 MiB of entries waits for it (or a quarter of
-`limits.log_disk`, if that is less), new entries are not written to it, and Tipiti prints how many.
+`limits.log_disk`, if that is less), new entries are not written to it, and Tipiti prints how many. If the disk refuses
+them, for example because it is full, the panel shows a warning until a write works again.
 
 `tipitid --profile minimal|standard|full` chooses initial limits on the first start. It changes nothing when there
 is a configuration file already. The one of the OpenWrt package contains the minimal limits.
@@ -360,7 +361,9 @@ entry that came while the clock was ahead counts as new until then, and so do la
 
 `panel.tls` is `auto` (HTTPS, and plain HTTP from this machine only), `required`, or `off` behind a reverse proxy that adds
 HTTPS. `cert` and `key` are PEM files; without them Tipiti creates a certificate. A host name other than the machine's own
-addresses has to be in `panel.hosts`. With every setting, the `tipiti` command reaches the daemon over plain HTTP from the
+addresses has to be in `panel.hosts`. Within an hour after the files of `cert` or `key` change, for example after an ACME
+client renewed them, Tipiti loads them without a restart; if it cannot, it keeps the previous certificate and shows a
+warning. With every setting, the `tipiti` command reaches the daemon over plain HTTP from the
 same machine; it needs the panel to be enabled.
 
 `tipitid health` exits successfully if the running daemon answers DNS, with or without the panel. The container uses it as
