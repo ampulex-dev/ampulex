@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useId, useState } from 'preact/hooks';
 import type {
   HealthState,
   PoolConfig,
@@ -11,7 +11,7 @@ import type {
 } from '../api.gen.ts';
 import { post } from '../api.ts';
 import { Bind } from '../bind.tsx';
-import { Lines, Num, Select, Text, Toggle } from '../fields.tsx';
+import { Lines, Num, NumberInput, Select, Text, Toggle } from '../fields.tsx';
 import { milliseconds, number } from '../format.ts';
 import { usePolling, useStore } from '../store.ts';
 import { Action, Badge, Card, Empty } from '../ui.tsx';
@@ -281,6 +281,7 @@ function Upstream(props: {
   remove: () => void;
 }) {
   const { detail, status } = props;
+  const weightId = useId();
   const [result, setResult] = useState('');
   // Nothing is known about a server that was never asked.
   const unused = status?.state === 'healthy' && status.queries === 0 && status.latency_us === 0;
@@ -336,19 +337,23 @@ function Upstream(props: {
               }
             />
           </label>
-          <label class="field">
-            Weight
-            <input
-              type="number"
+          <div class="field">
+            <label for={weightId}>Weight</label>
+            <NumberInput
+              id={weightId}
+              value={detail.weight ?? 1}
               min={1}
               max={65535}
-              value={detail.weight}
-              onInput={(e) =>
-                props.change({ ...detail, weight: Math.max(1, e.currentTarget.valueAsNumber || 1) })
-              }
+              least={1}
+              describedBy={props.weighted ? undefined : `${weightId}-help`}
+              onValue={(weight) => props.change({ ...detail, weight })}
             />
-            {!props.weighted && <span class="help">Used only by the strategy “Random, by weight”.</span>}
-          </label>
+            {!props.weighted && (
+              <p class="help" id={`${weightId}-help`}>
+                Used only by the strategy “Random, by weight”.
+              </p>
+            )}
+          </div>
         </div>
       </details>
     </li>

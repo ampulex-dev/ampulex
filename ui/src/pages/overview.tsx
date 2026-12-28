@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
-import type { Count, Stats, Status } from '../api.gen.ts';
+import type { Count, ListenerStatus, Stats, Status } from '../api.gen.ts';
 import { get, listen, post, whileVisible } from '../api.ts';
 import { QueryChart } from '../chart.tsx';
 import { bytes, compact, duration, milliseconds, number, percent } from '../format.ts';
@@ -97,6 +97,8 @@ export function Overview() {
         </section>
       )}
 
+      {counters.queries === 0 && <FirstSteps listeners={status.listeners} />}
+
       <dl class="tiles">
         <Tile label="Queries" value={compact(counters.queries)} detail="since the start" />
         <Tile
@@ -150,6 +152,7 @@ export function Overview() {
               used={limit.used}
               limit={limit.limit}
               show={COUNTED.has(limit.path) ? number : bytes}
+              mayRunOut={COUNTED.has(limit.path) || limit.path === 'limits.lists'}
             />
           ))}
           <p>
@@ -182,6 +185,45 @@ const LIMIT_NAMES: Record<string, string> = {
   'proxy.max_connections': 'Proxy connections',
 };
 const COUNTED = new Set(['limits.tcp_connections', 'limits.inflight', 'proxy.max_connections']);
+
+const isLoopback = (address: string) => address === '::1' || address.startsWith('127.');
+
+/**
+ * The addresses of this server that devices can use for DNS, and the port.
+ * A container only knows its wildcard address, so the address that reaches the
+ * panel counts first.
+ */
+export function dnsServer(listeners: ListenerStatus[], hostname: string) {
+  const dns = listeners.filter((l) => l.service === 'DNS (UDP)' && !l.error);
+  const split = dns.map(({ address }) => {
+    const colon = address.lastIndexOf(':');
+    return { host: address.slice(0, colon).replace(/^\[|\]$/g, ''), port: Number(address.slice(colon + 1)) };
+  });
+  const own = hostname.replace(/^\[|\]$/g, '');
+  const isAddress = own.includes(':') || /^\d+(\.\d+){3}$/.test(own);
+  const isWildcard = (host: string) => host === '0.0.0.0' || host === '::';
+  const reaches = split.some(({ host }) => host === own || isWildcard(host));
+  const addresses =
+    isAddress && !isLoopback(own) && reaches
+      ? [own]
+      : split.map(({ host }) => host).filter((h) => !isWildcard(h) && !isLoopback(h) && !/^fe80:/i.test(h));
+  return { addresses, port: split[0]?.port ?? 53 };
+}
+
+/** What to do while no device asks yet. */
+function FirstSteps({ listeners }: { listeners: ListenerStatus[] }) {
+  const { addresses, port } = dnsServer(listeners, location.hostname);
+  return (
+    <Card title="No queries yet">
+      <p>
+        Devices are filtered once they use this server for DNS. Set it as the DNS server in the DHCP settings
+        of your router, or on a single device. Its address is{' '}
+        {addresses.length === 0 ? 'the IP address of this machine' : <code>{addresses.join(' or ')}</code>}
+        {port === 53 ? '.' : `, port ${port}. Most devices can only use port 53.`}
+      </p>
+    </Card>
+  );
+}
 
 function Tile(props: { label: string; value: string; detail: string }) {
   return (

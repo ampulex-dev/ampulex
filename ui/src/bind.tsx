@@ -1,6 +1,7 @@
 // Chooses where a service listens and shows which addresses that means.
-import { useState } from 'preact/hooks';
+import { useId, useState } from 'preact/hooks';
 import type { Interface } from './api.gen.ts';
+import { describedBy } from './fields.tsx';
 import { usePolling, useStore } from './store.ts';
 import { Chip } from './ui.tsx';
 
@@ -36,6 +37,7 @@ export function Bind(props: { path: string; label: string }) {
   const store = useStore();
   const { data } = usePolling<Interface[]>('/interfaces', 15);
   const [address, setAddress] = useState('');
+  const id = useId();
   const interfaces = data ?? [];
   const targets = store.value<string[]>(props.path);
   const toggle = (target: string) =>
@@ -52,7 +54,10 @@ export function Bind(props: { path: string; label: string }) {
     setAddress('');
   };
   return (
-    <fieldset class={`field wide bind${issue ? ' invalid' : ''}`}>
+    <fieldset
+      class={`field wide bind${issue ? ' invalid' : ''}`}
+      aria-describedby={describedBy(!!issue && `${id}-issue`, `${id}-help`)}
+    >
       <legend>{props.label}</legend>
       <div class="chips">
         {CHOICES.map(([value, label, help]) => (
@@ -87,8 +92,14 @@ export function Bind(props: { path: string; label: string }) {
           onKeyDown={(e) => e.key === 'Enter' && add()}
         />
       </div>
-      {issue && <p class="issue">{issue}</p>}
-      <p class="help">Listens on {resolveBind(targets, interfaces).join(', ') || 'nothing'}.</p>
+      {issue && (
+        <p class="issue" id={`${id}-issue`}>
+          {issue}
+        </p>
+      )}
+      <p class="help" id={`${id}-help`}>
+        Listens on {resolveBind(targets, interfaces).join(', ') || 'nothing'}.
+      </p>
     </fieldset>
   );
 }

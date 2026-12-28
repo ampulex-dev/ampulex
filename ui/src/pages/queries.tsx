@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CheckResult, Outcome, QueryEntry, QueryPage } from '../api.gen.ts';
 import { call, get, listen, post, whileVisible } from '../api.ts';
-import { clock, milliseconds } from '../format.ts';
+import { duration, milliseconds, moment } from '../format.ts';
 import { store } from '../store.ts';
 import { Action, Badge, Card, Chip, Empty } from '../ui.tsx';
 
@@ -81,6 +81,8 @@ export function Queries() {
   const [entries, setEntries] = useState<QueryEntry[]>([]);
   const [next, setNext] = useState<number | null>(null);
   const [open, setOpen] = useState<number | null>(null);
+  // Counts the connections of the live stream. Each may follow a gap.
+  const [connections, setConnections] = useState(0);
 
   const query = (before?: number | null) => {
     const parameters = new URLSearchParams({ limit: '100', search, client, outcome });
@@ -108,14 +110,10 @@ export function Queries() {
     // Waits for a pause in typing.
     const timer = setTimeout(() => reload().catch(() => {}), 200);
     return () => clearTimeout(timer);
-  }, [search, client, outcome]);
+  }, [search, client, outcome, connections]);
   useEffect(() => {
     if (!live) return;
-    let missed = false;
     return whileVisible(() => {
-      // Queries that arrived while the page was hidden are only in the log.
-      if (missed) reload().catch(() => {});
-      missed = true;
       // Collects bursts, so a busy network does not redraw the table for each query.
       let waiting: QueryEntry[] = [];
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -124,13 +122,21 @@ export function Queries() {
         waiting = [];
         setEntries((old) => {
           const newest = old[0]?.id ?? 0;
-          return [...fresh.filter((e) => e.id > newest), ...old].slice(0, MAX_ROWS);
+          const all = [...fresh.filter((e) => e.id > newest), ...old];
+          // What is cut off here is still in the log, for "Show older".
+          if (all.length > MAX_ROWS) setNext(all[MAX_ROWS - 1]?.id ?? null);
+          return all.slice(0, MAX_ROWS);
         });
       };
-      const stop = listen('query', (entry) => {
-        if (passes(entry, search, client, outcome) && waiting.push(entry) === 1)
-          timer = setTimeout(show, 500);
-      });
+      const stop = listen(
+        'query',
+        (entry) => {
+          if (passes(entry, search, client, outcome) && waiting.push(entry) === 1)
+            timer = setTimeout(show, 500);
+        },
+        // Queries from before, or from while there was no connection, are only in the log.
+        () => setConnections((n) => n + 1),
+      );
       return () => {
         stop();
         clearTimeout(timer);
@@ -216,10 +222,16 @@ export function Queries() {
         {next !== null && (
           <Action
             run={async () => {
-              const page = await query(entries.at(-1)?.id);
+              const [turn, last] = [reloads.current, entries.at(-1)?.id];
+              // Live entries would push rows out of the end while the page loads.
               setLive(false);
-              setEntries([...entries, ...page.entries]);
-              setNext(page.next ?? null);
+              const page = await query(last);
+              setEntries((old) => {
+                // Loaded again, or cut meanwhile: the page would not follow on.
+                if (turn !== reloads.current || old.at(-1)?.id !== last) return old;
+                setNext(page.next ?? null);
+                return [...old, ...page.entries];
+              });
             }}
           >
             Show older
@@ -233,10 +245,12 @@ export function Queries() {
 function Row({ entry, open, toggle }: { entry: QueryEntry; open: boolean; toggle: () => void }) {
   const [label, kind] = OUTCOMES[entry.outcome];
   const blocked = entry.outcome === 'blocked';
+  // What "Always allow" or "Always block" saved.
+  const [saved, setSaved] = useState<'allow' | 'block' | null>(null);
   return (
     <>
       <tr class={blocked ? 'blocked' : ''}>
-        <td class="nowrap">{clock(entry.time)}</td>
+        <td class="nowrap">{moment(entry.time)}</td>
         <td class="nowrap" title={entry.client}>
           {entry.device ?? entry.client}
         </td>
@@ -291,18 +305,32 @@ function Row({ entry, open, toggle }: { entry: QueryEntry; open: boolean; toggle
                 Allow private addresses for {entry.domain}
               </Action>
             ) : (
-              <Action run={() => setRule(entry.domain, blocked)}>
+              <Action
+                run={async () => {
+                  if (await setRule(entry.domain, blocked)) setSaved(blocked ? 'allow' : 'block');
+                }}
+              >
                 {blocked ? 'Always allow' : 'Always block'} {entry.domain}
               </Action>
             )}{' '}
             {(entry.outcome === 'inspected' || entry.url) && (
               <Action run={() => stopInspecting(entry.domain)}>Never inspect {entry.domain}</Action>
             )}
+            <p class="help" role="status">
+              {saved && <RememberedNote allowed={saved === 'allow'} />}
+            </p>
           </td>
         </tr>
       )}
     </>
   );
+}
+
+/** A new rule does not reach devices that remember the old answer. */
+function RememberedNote({ allowed }: { allowed: boolean }) {
+  const ttl = store.value<number>('dns.block.ttl');
+  if (!allowed) return <>Saved. Devices may remember the old answer until it expires.</>;
+  return <>Saved. Devices may remember the old answer{ttl > 0 ? ` for up to ${duration(ttl)}` : ''}.</>;
 }
 
 /** Explains what would happen to a domain, without sending a query. */

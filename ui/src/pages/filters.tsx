@@ -117,7 +117,8 @@ export function Filters() {
         <ul class="items">
           {lists.map((list, index) => (
             <ListItem
-              key={list.id}
+              // Not the id, which is edited inside this item.
+              key={index}
               index={index}
               list={list}
               status={data?.find((s) => s.id === list.id && s.url === list.url)}
