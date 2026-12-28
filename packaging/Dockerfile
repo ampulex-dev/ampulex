@@ -10,13 +10,18 @@ RUN bun install --frozen-lockfile
 COPY ui .
 RUN bun run build
 
-FROM rust:1-alpine AS build
-RUN apk add --no-cache musl-dev gcc g++ make perl mimalloc
+# Static programs need musl, but a compiler that itself runs on musl takes twice
+# as long.
+FROM rust:1-slim AS build
+RUN apt-get update -q && apt-get install -y -q --no-install-recommends musl-tools make perl \
+ && rustup target add "$(uname -m)-unknown-linux-musl"
 WORKDIR /src
 COPY . .
 COPY --from=panel /src/ui/dist ui/dist
-# The allocator of musl makes the compiler slow. The programs do not use this one.
-RUN LD_PRELOAD=$(echo /usr/lib/libmimalloc.so.?) cargo build --release --locked -p tipitid -p tipiti-cli
+RUN target=$(uname -m)-unknown-linux-musl \
+ && export CC_$(uname -m)_unknown_linux_musl=musl-gcc \
+ && cargo build --release --locked --target "$target" -p tipitid -p tipiti-cli \
+ && mkdir -p target/release && cp "target/$target/release/tipitid" "target/$target/release/tipiti" target/release/
 # The daemon starts as root only to split into these two users.
 RUN mkdir -p /image/etc/tipiti /image/usr/bin /image/var/lib \
  && cp target/release/tipitid target/release/tipiti /image/usr/bin/ \
