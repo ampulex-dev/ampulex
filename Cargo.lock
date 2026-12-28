@@ -1658,6 +1658,7 @@ dependencies = [
  "base64",
  "memchr",
  "memmap2",
+ "regex-automata",
  "serde_json",
  "xxhash-rust",
 ]

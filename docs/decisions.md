@@ -109,6 +109,7 @@ All licenses are compatible with GPL-3.0; `deny.toml` enforces the list, and CI 
 | `qrcodegen` | MIT | QR code of the enrollment page | Leaving it out |
 | `flate2` | MIT or Apache-2.0 | gzip | None |
 | `memchr` | MIT or Unlicense | Ends of lines in lists; already part of `adblock`, `rcgen` and others | The standard library, a tenth more instructions for a list |
+| `regex-automata` | MIT or Apache-2.0 | Regular expressions in lists and own rules; already part of `adblock` | `regex-lite`; its time grows with every rule |
 | `memmap2`, `xxhash-rust`, `hashbrown`, `arc-swap` | MIT, Apache-2.0, BSL-1.0 | Domain sets, compiled URL rules, cache, shared state | Standard library, slower or larger |
 | `toml`, `toml_edit`, `serde`, `serde_json` | MIT or Apache-2.0 | Configuration and API | None |
 | `if-addrs`, `socket2`, `libc`, `windows-sys` | MIT, BSD-3-Clause or Apache-2.0 | System interfaces | Own bindings |

@@ -1,6 +1,6 @@
 //! Parsing of hosts files, plain domain lists, dnsmasq and Adblock syntax.
 
-use crate::pattern::canonical;
+use crate::{pattern::canonical, regex::size};
 
 /// Which names a domain rule covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -74,10 +74,21 @@ pub(crate) fn is_domain(text: &str) -> bool {
 
 /// Has to grow when [`parse_line`] reads any line in another way, because sets
 /// compiled earlier then no longer have the rules of their lists.
-pub const PARSER_REVISION: u32 = 6;
+pub const PARSER_REVISION: u32 = 7;
+
+/// Whether a line has no rule, or only rules that apply to names.
+pub fn is_applicable(line: &str) -> bool {
+    let mut is_valid = true;
+    let is_understood = parse_line(line, |rule| {
+        let is_regex = rule.scope == Scope::Pattern && rule.domain.starts_with('/');
+        is_valid &= !is_regex || size(rule.domain).is_some();
+    });
+    is_understood && is_valid
+}
 
 /// Reports the domain rules of one line. Returns `false` when the line is a
-/// rule that domain filtering cannot express, so callers can count it.
+/// rule that domain filtering cannot express, so callers can count it. A
+/// regular expression may still turn out to be invalid.
 pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     // Most lines of the usual lists look like this. The rest of this function
     // would come to the same result.
@@ -96,7 +107,7 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     if first == b'#' {
         return !matches!(line.as_bytes().get(1), Some(b'#' | b'@' | b'?' | b'$'));
     }
-    if line.starts_with("@@") || first == b'|' {
+    if line.starts_with("@@") || matches!(first, b'|' | b'/') {
         return parse_adblock(line, emit);
     }
     for prefix in ["address=/", "local=/", "server=/"] {
@@ -188,7 +199,12 @@ fn parse_adblock<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
         Some(body) => (true, body),
         None => (false, line),
     };
-    let (pattern, options) = body.split_once('$').unwrap_or((body, ""));
+    // `/ads$/` has a `$` that starts no options.
+    let from = if body.starts_with('/') { body.rfind('/').unwrap_or(0) } else { 0 };
+    let (pattern, options) = match body[from..].find('$') {
+        Some(at) => (&body[..from + at], &body[from + at + 1..]),
+        None => (body, ""),
+    };
     let (mut important, mut cancels, mut has_ignored) = (false, false, false);
     for option in options.split(',').filter(|o| !o.is_empty()) {
         match option {
@@ -321,6 +337,8 @@ mod tests {
             (".a.com^", vec![".a.com^"]),
             ("://mine.a.com^", vec!["://mine.a.com^"]),
             ("@@-ads.a.com^|", vec!["@@-ads.a.com^|"]),
+            ("/^Ads?[0-9]+[.]/", vec!["/^Ads?[0-9]+[.]/"]),
+            ("@@/ads$/$important", vec!["@@/ads$/$important"]),
             ("0.0.0.0 a.com b.com # note", vec!["|a.com^", "|b.com^"]),
             ("127.0.0.1\tlocalhost", vec![]),
             ("::1 ip6-localhost ip6-loopback", vec![]),
@@ -335,6 +353,19 @@ mod tests {
             ("\u{feff}! byte order mark", vec![]),
         ] {
             assert_eq!(parse(line), (true, expected.iter().map(|s| s.to_string()).collect()), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_expressions_do_not_apply() {
+        for (line, expected) in [
+            ("/ads[.]/", true),
+            ("||a.com^", true),
+            ("! /ads(/", true),
+            ("/ads(/", false),
+            ("||a.com/x", false),
+        ] {
+            assert_eq!(is_applicable(line), expected, "{line:?}");
         }
     }
 
@@ -374,7 +405,9 @@ mod tests {
             "a-banner.",
             "@@example.com^$third-party",
             "||ad*.example.com^$third-party",
-            "/banner[0-9]+/",
+            "/banner.js",
+            "/banner[0-9]+/$third-party",
+            "/ads/ # note",
             "example.com##.ad",
             "##.ad",
             "#@#.ad",

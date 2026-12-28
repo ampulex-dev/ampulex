@@ -12,6 +12,9 @@
 //! -ads.a.com^     *-ads.a.com^     anywhere, but after the marks
 //! ```
 //!
+//! Regular expressions, `/^ads?[0-9]*[.-]/`, are in the same table. They have
+//! no key, so they come first. See `regex.rs`.
+//!
 //! In a compiled file, every pattern has a record, and the text follows the
 //! last one:
 //!
@@ -19,24 +22,37 @@
 //! key:u32 text_at:u32 lists:u64 text_len:u8 section:u8 0:u16
 //! ```
 
+use crate::regex::{MAX_REGEXES, Regexes, expression};
 use memchr::memmem;
 use std::net::IpAddr;
 
-/// A list may have this many, and the text may be this long. Others count as
+/// A list may have this many without regular expressions, and the text may be
+/// this long. Others count as
 /// skipped. A list with only patterns for `.com` would slow down every lookup.
 pub(crate) const MAX_PATTERNS: usize = 1024;
 const MAX_TEXT: usize = 96;
 pub(crate) const RECORD: usize = 20;
-/// Bytes that one pattern can take in a file.
-pub(crate) const MAX_SIZE: usize = RECORD + MAX_TEXT;
+/// A regular expression may be longer, but its length has to fit into a byte.
+const MAX_REGEX: usize = 255;
+
+/// The most bytes that `rules` new rules of a list can take in a file because
+/// they are patterns.
+pub(crate) fn max_size(rules: u64) -> u64 {
+    let (patterns, regexes) = (rules.min(MAX_PATTERNS as u64), rules.min(MAX_REGEXES as u64));
+    patterns * (RECORD + MAX_TEXT) as u64 + regexes * (RECORD + MAX_REGEX) as u64
+}
 
 const KEY_LEN: usize = 4;
 /// What most names have. Keys without these are in fewer names.
 const COMMON: &[u8] = b"|.^comnetwaris";
 
 /// How a set keeps a pattern, or `None` if it is none: URLs, addresses, and
-/// texts so short that they would concern nearly every name.
+/// texts so short that they would concern nearly every name. Whether a regular
+/// expression is valid is up to `regex::size`, which takes longer.
 pub(crate) fn canonical(written: &str) -> Option<String> {
+    if written.starts_with('/') {
+        return (written.len() <= MAX_REGEX && expression(written).is_some()).then(|| written.to_owned());
+    }
     let (start, body) = if let Some(rest) = written.strip_prefix("||") {
         (".", rest)
     } else if let Some(rest) = written.strip_prefix('|').or_else(|| written.strip_prefix("://")) {
@@ -68,8 +84,12 @@ pub(crate) fn written(text: &str) -> String {
 }
 
 /// The characters by which a lookup finds a pattern: those that the fewest
-/// names have, or `None` if there are not enough in a row.
+/// names have, or `None` if there are not enough in a row. Regular expressions
+/// have the key 0.
 pub(crate) fn key(text: &[u8]) -> Option<u32> {
+    if text.starts_with(b"/") {
+        return Some(0);
+    }
     let windows = text.array_windows::<KEY_LEN>().filter(|window| !window.contains(&b'*'));
     let rarest = windows.min_by_key(|window| window.iter().filter(|b| COMMON.contains(b)).count());
     rarest.map(|window| u32::from_le_bytes(*window))
@@ -137,6 +157,9 @@ impl Record<'_> {
     }
 }
 
+/// A pattern that matches, and its index.
+type Best<'a> = Option<(usize, Record<'a>)>;
+
 /// The patterns of a file: where they are, and a filter for their keys.
 #[derive(Default)]
 pub(crate) struct Table {
@@ -144,6 +167,8 @@ pub(crate) struct Table {
     count: usize,
     /// One bit for the hash of each key. Nearly every lookup ends here.
     filter: Option<Box<[u64; 256]>>,
+    /// The first records of the table, if they are regular expressions.
+    regexes: Option<Box<Regexes>>,
 }
 
 impl Table {
@@ -153,7 +178,8 @@ impl Table {
             return Some(Self::default());
         }
         bytes.get(at..at.checked_add(count.checked_mul(RECORD)?)?)?;
-        let mut table = Self { at, count, filter: None };
+        let mut table = Self { at, count, ..Self::default() };
+        let mut regexes = Vec::new();
         let mut filter = Box::new([0; 256]);
         let mut last = 0;
         for index in 0..count {
@@ -167,10 +193,19 @@ impl Table {
                 return None;
             }
             last = record.key;
+            if record.key == 0 {
+                regexes.push(text);
+                continue;
+            }
             let (word, bit) = Self::place(record.key);
             filter[word] |= bit;
         }
-        table.filter = Some(filter);
+        if regexes.len() < count {
+            table.filter = Some(filter);
+        }
+        if !regexes.is_empty() {
+            table.regexes = Some(Box::new(Regexes::new(&regexes)?));
+        }
         Some(table)
     }
 
@@ -196,10 +231,47 @@ impl Table {
     }
 
     /// The matching pattern that takes precedence, and its index.
-    pub fn lookup<'a>(&self, bytes: &'a [u8], name: &[u8], enabled: u64) -> Option<(usize, Record<'a>)> {
+    pub fn lookup<'a>(&self, bytes: &'a [u8], name: &[u8], enabled: u64) -> Best<'a> {
+        let mut best = None;
+        self.find_texts(bytes, name, enabled, &mut best);
+        let found = self.regexes.as_ref().and_then(|regexes| regexes.matches(name));
+        for index in found.iter().flat_map(|found| found.iter()) {
+            if let Some(record) = self.get(bytes, index.as_usize()) {
+                Self::improve(&mut best, index.as_usize(), record, enabled, || true);
+            }
+        }
+        best
+    }
+
+    /// Whether the pattern with this index matches a name.
+    pub fn matches(&self, bytes: &[u8], index: usize, name: &[u8]) -> bool {
+        match self.get(bytes, index) {
+            Some(record) if record.key == 0 => {
+                let found = self.regexes.as_ref().and_then(|regexes| regexes.matches(name));
+                found.is_some_and(|found| found.iter().any(|pattern| pattern.as_usize() == index))
+            }
+            Some(record) => Name::new(name).is_some_and(|name| name.has(record.text)),
+            None => false,
+        }
+    }
+
+    fn improve<'a>(
+        best: &mut Best<'a>,
+        index: usize,
+        record: Record<'a>,
+        enabled: u64,
+        matches: impl FnOnce() -> bool,
+    ) {
+        let is_better = best.as_ref().is_none_or(|(_, best)| record.section < best.section);
+        if is_better && record.lists & enabled != 0 && matches() {
+            *best = Some((index, record));
+        }
+    }
+
+    /// Finds all patterns but the regular expressions.
+    fn find_texts<'a>(&self, bytes: &'a [u8], name: &[u8], enabled: u64, best: &mut Best<'a>) -> Option<()> {
         let filter = self.filter.as_ref()?;
         let name = Name::new(name)?;
-        let mut best: Option<(usize, Record<'a>)> = None;
         for (at, window) in name.text().array_windows::<KEY_LEN>().enumerate() {
             let key = u32::from_le_bytes(*window);
             let (word, bit) = Self::place(key);
@@ -220,13 +292,10 @@ impl Table {
                 continue;
             }
             for (index, record) in same_key {
-                let is_better = best.as_ref().is_none_or(|(_, best)| record.section < best.section);
-                if is_better && record.lists & enabled != 0 && name.has(record.text) {
-                    best = Some((index, record));
-                }
+                Self::improve(best, index, record, enabled, || name.has(record.text));
             }
         }
-        best
+        Some(())
     }
 }
 

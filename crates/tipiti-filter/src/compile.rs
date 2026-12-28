@@ -1,6 +1,7 @@
 use crate::{
     parse::{PARSER_REVISION, Rule, Scope, is_domain_rule, parse_line},
-    pattern::{MAX_PATTERNS, MAX_SIZE, RECORD, Record, canonical, key},
+    pattern::{MAX_PATTERNS, RECORD, Record, canonical, key, max_size},
+    regex::{MAX_REGEXES, MAX_SIZE, size},
     set::{
         CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, KEY_BITS, Keys, LAST_KEY, MAGIC, PRECEDENCE,
         SECTIONS, VERSION, bucket, combo_size, directory_size, name_hash, rest_size, scope_key,
@@ -182,7 +183,7 @@ impl Compiler {
         // A directory takes at most a byte for each key, and usually a quarter.
         let size = rules.saturating_mul(MAX_ENTRY + 1).saturating_add(TABLES);
         // Any of the new rules may be a pattern, up to the most that a list can have.
-        let new_patterns = new_rules.min(u64::from(lists) * MAX_PATTERNS as u64) * MAX_SIZE as u64;
+        let new_patterns = u64::from(lists) * max_size(new_rules);
         let size = size.saturating_add(new_patterns + size_of_patterns(&self.patterns));
         has_few_combos && size <= self.limit.min(u32::MAX.into())
     }
@@ -256,6 +257,16 @@ impl Compiler {
     /// needed. Writes nothing.
     pub fn plan(mut self) -> Result<Plan, CompileError> {
         self.apply_cancelled();
+        // An expression that no automaton can have would spoil the whole set.
+        let mut regex_size = 0;
+        self.patterns.retain(|pattern, _| {
+            let Some(text) = str::from_utf8(&pattern.text).ok().filter(|text| text.starts_with('/')) else {
+                return true;
+            };
+            let size = size(text);
+            regex_size += size.unwrap_or(0);
+            size.is_some() && regex_size <= MAX_SIZE
+        });
         // `add_rule` leaves runs unsorted, and merging those would lose rules.
         self.runs.iter_mut().flatten().for_each(Run::settle);
         let mut combos = Combos::default();
@@ -679,7 +690,7 @@ fn read_rules(
     let mut count = ListCount::default();
     let mut line = Vec::new();
     let (mut is_page, mut has_other_rules) = (None, false);
-    let (mut cancelled, mut patterns) = (0, 0);
+    let (mut cancelled, mut patterns, mut regexes, mut regex_size) = (0, 0, 0, 0);
     loop {
         line.clear();
         if read_line(&mut reader, &mut line, |bytes| see(Piece::Excess(bytes)))? == 0 {
@@ -698,10 +709,17 @@ fn read_rules(
             && matches!(text, Cow::Borrowed(_))
             && parse_line(&text, |rule| {
                 let is_pattern = rule.scope == Scope::Pattern;
-                patterns += usize::from(is_pattern);
+                if is_pattern && rule.domain.starts_with('/') {
+                    regexes += 1;
+                    let size = if regexes <= MAX_REGEXES { size(rule.domain) } else { None };
+                    regex_size += size.unwrap_or(0);
+                    is_excess = size.is_none() || regex_size > MAX_SIZE;
+                } else if is_pattern {
+                    patterns += 1;
+                    is_excess = patterns > MAX_PATTERNS;
+                }
                 cancelled += usize::from(rule.cancels);
-                is_excess =
-                    is_pattern && patterns > MAX_PATTERNS || rule.cancels && cancelled > MAX_CANCELLED;
+                is_excess |= rule.cancels && cancelled > MAX_CANCELLED;
                 if is_excess {
                     return;
                 }
@@ -894,6 +912,71 @@ mod tests {
         assert_eq!(set.len(), MAX_PATTERNS + 1);
         assert!(rule(&set, &format!("a{}-x.com", MAX_PATTERNS - 1), ALL).is_some());
         assert_eq!(rule(&set, &format!("a{MAX_PATTERNS}-x.com"), ALL), None);
+    }
+
+    #[test]
+    fn regular_expressions_follow_the_same_precedence_and_name_their_rule() {
+        let set = compile(&[
+            "/^ad[0-9]+[.]/\n@@/^ad1[0-9]?[.]/\n||ad*.b.com^\n||ad5.b.com^\n/x{4}/$important",
+            "/^ad[0-9]+[.]/\n/^no[.]/\n/^no[.]/$badfilter",
+        ]);
+        for (name, expected, lists) in [
+            ("ad2.com", Some("/^ad[0-9]+[.]/"), 0b11),
+            ("ad12.com", Some("@@/^ad1[0-9]?[.]/"), 0b01),
+            ("ad12.xxxx", Some("/x{4}/$important"), 0b01),
+            ("ad3.b.com", Some("||ad*.b.com^"), 0b01),
+            ("ad5.b.com", Some("||ad5.b.com^"), 0b01),
+            ("no.com", None, 0),
+        ] {
+            assert_eq!(rule(&set, name, ALL).as_deref(), expected, "{name:?}");
+            assert_eq!(set.lookup(name.as_bytes(), ALL).map_or(0, |hit| hit.lists), lists, "{name:?}");
+        }
+        assert_eq!(rule(&set, "ad12.com", 0b10).as_deref(), Some("/^ad[0-9]+[.]/"), "in the second list");
+        assert_eq!(set.len(), 5);
+        let only = compile(&["/^ad[.]/"]);
+        assert_eq!(rule(&only, "ad.com", ALL).as_deref(), Some("/^ad[.]/"), "in a set without other rules");
+        let mut compiler = Compiler::new(1, vec!["new".into(), "old".into()]);
+        assert!(compiler.keep(only, &[Some(1)]));
+        assert_eq!(compiler.build().unwrap().lookup(b"ad.com", ALL).map(|hit| hit.lists), Some(0b10), "kept");
+    }
+
+    #[test]
+    fn a_list_can_have_only_so_many_regular_expressions() {
+        for (text, applied, skipped) in [
+            ((0..MAX_REGEXES + 5).map(|n| format!("/^a{n}[.]/\n")).collect::<String>(), MAX_REGEXES, 5),
+            ("/((a{99}){99}){99}/\n".repeat(MAX_REGEXES) + "/a/", 0, MAX_REGEXES as u64 + 1),
+        ] {
+            let count = inspect_list(text.as_bytes()).unwrap().count;
+            assert_eq!((count.domains, count.skipped), (applied as u64, skipped));
+            assert_eq!(compile(&[&text]).len(), applied);
+        }
+        let large = |list| (0..10).map(|n| format!("/^{list}{n}.{{500}}/\n")).collect::<String>();
+        let size = size("/^00.{500}/").unwrap();
+        let count = inspect_list(large(0).as_bytes()).unwrap().count;
+        assert_eq!(count.domains, (MAX_SIZE / size) as u64, "expressions of {size} bytes in a list");
+        let lists: Vec<_> = (0..5).map(large).collect();
+        let set = compile(&lists.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(set.len(), MAX_SIZE / size, "expressions of {size} bytes in a set");
+    }
+
+    /// Only the automaton refuses some of them, and that would cost the set.
+    #[test]
+    fn an_invalid_regular_expression_costs_only_itself() {
+        let text = "||good.com^\n/(?u)\\bads\\b/\n/(/\n/^ok[.]/\n";
+        assert_eq!(
+            inspect_list(text.as_bytes()).unwrap().count,
+            ListCount { domains: 2, skipped: 2, is_list: true }
+        );
+        let mut compiler = Compiler::new(1, vec!["own".into()]);
+        for line in text.lines() {
+            parse_line(line, |rule| compiler.add_rule(0, rule));
+        }
+        for set in [compile(&[text]), compiler.build().unwrap()] {
+            assert_eq!(set.len(), 2);
+            assert!(set.lookup(b"good.com", ALL).is_some() && set.lookup(b"ok.com", ALL).is_some());
+        }
+        let page = "<html>\n<script>\n//////////////////\nfoo();\n";
+        assert!(!inspect_list(page.as_bytes()).unwrap().count.is_list, "a page is no list");
     }
 
     #[test]
@@ -1145,7 +1228,7 @@ mod tests {
 
     #[test]
     fn a_set_that_surely_fits_does_fit() {
-        for (count, limit) in [(0, 80 << 10), (1, 80 << 10), (5_000, 440 << 10), (60_000, 2 << 20)] {
+        for (count, limit) in [(0, 80 << 10), (1, 80 << 10), (5_000, 640 << 10), (60_000, 2 << 20)] {
             let text: String = (0..count).map(|n| format!("||host{n}.example^\n")).collect();
             let mut compiler = Compiler::new(1, vec!["a".into(), "b".into()]).limit(limit);
             assert!(compiler.surely_fits(2, 2 * count), "{count} rules twice in {limit} bytes");
@@ -1158,7 +1241,7 @@ mod tests {
         // Patterns take far more room than other rules.
         let long = |n| format!("||{n:04}{}*.example^\n", "a".repeat(80));
         let text: String = (0..MAX_PATTERNS).map(long).collect();
-        let mut compiler = Compiler::new(1, vec!["a".into()]).limit(200 << 10);
+        let mut compiler = Compiler::new(1, vec!["a".into()]).limit(280 << 10);
         assert!(compiler.surely_fits(1, MAX_PATTERNS as u64));
         compiler.add_list(0, false, text.as_bytes()).unwrap();
         assert!(!compiler.surely_fits(1, MAX_PATTERNS as u64), "as many patterns again");
