@@ -21,6 +21,8 @@ static INTACT: LazyLock<Vec<u8>> = LazyLock::new(|| {
             Rule { domain: &domain, scope, allow: n % 5 == 0, important: n % 7 == 0, cancels: n % 11 == 0 },
         );
     }
+    let patterns = &b"||n*.example^\n@@|a.n1*.example^\n||*3.example^$important"[..];
+    compiler.add_list(0, false, patterns).expect("memory can be read");
     let path = std::env::temp_dir().join(format!("tipiti-fuzz-{}.bin", std::process::id()));
     compiler.write(&path).expect("the file can be written");
     std::fs::read(&path).expect("the file can be read")
@@ -46,7 +48,7 @@ fuzz_target!(|damage: (Vec<(u16, u64)>, Vec<(u16, u8)>, u16)| {
         let name = format!("a.n{n}.example");
         for name in [name.as_str(), &name[2..]] {
             if let Some(hit) = set.lookup(name.as_bytes(), u64::MAX) {
-                hit.rule(name);
+                set.rule(&hit, name);
             }
         }
     }
