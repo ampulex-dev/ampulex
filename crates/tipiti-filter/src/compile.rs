@@ -1,5 +1,5 @@
 use crate::{
-    parse::{Rule, is_domain_rule, parse_line},
+    parse::{PARSER_REVISION, Rule, is_domain_rule, parse_line},
     set::{
         CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, KEY_BITS, Keys, LAST_KEY, MAGIC, PRECEDENCE,
         SECTIONS, VERSION, bucket, combo_size, directory_size, name_hash, rest_size, scope_key,
@@ -17,6 +17,9 @@ use xxhash_rust::xxh3::Xxh3;
 
 /// Longer lines are never domain rules.
 const MAX_LINE: usize = 4096;
+/// A list may cancel this many rules. Others count as skipped, so that they
+/// cannot take memory that nobody planned for. Real lists cancel a few.
+const MAX_CANCELLED: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ListCount {
@@ -64,6 +67,9 @@ pub struct Compiler {
     lists: Vec<String>,
     /// For each section, the keys of every list that has any.
     runs: [Vec<Run>; SECTIONS],
+    /// List, section and key of rules to remove once their list is complete,
+    /// because they may come after the line that cancels them.
+    cancelled: Vec<(u8, usize, u64)>,
     kept: Option<Kept>,
 }
 
@@ -96,7 +102,7 @@ impl Compiler {
     /// `lists` are the ids behind each bit; at most 64.
     pub fn new(seed: u64, lists: Vec<String>) -> Self {
         assert!(lists.len() <= 64, "invalid list count: {} | expected: at most 64", lists.len());
-        Self { seed, limit: u64::MAX, lists, runs: Default::default(), kept: None }
+        Self { seed, limit: u64::MAX, lists, runs: Default::default(), cancelled: Vec::new(), kept: None }
     }
 
     pub fn limit(mut self, bytes: u64) -> Self {
@@ -149,12 +155,31 @@ impl Compiler {
         name.make_ascii_lowercase();
         let Some(hash) = name_hash(name, self.seed) else { return };
         let section = PRECEDENCE.iter().position(|p| *p == (rule.allow, rule.important));
-        let runs = &mut self.runs[section.unwrap_or(SECTIONS - 1)];
+        let section = section.unwrap_or(SECTIONS - 1);
         let key = scope_key(hash, rule.scope);
+        if rule.cancels {
+            self.cancelled.push((list, section, key));
+            return;
+        }
+        let runs = &mut self.runs[section];
         // Lists usually come one after the other, so try the last run first.
         match runs.iter_mut().rev().find(|run| run.list == list) {
             Some(run) => run.keys.push(key),
             None => runs.push(Run { list, keys: vec![key] }),
+        }
+    }
+
+    /// Removes the cancelled rules from their own lists. Others keep theirs.
+    fn apply_cancelled(&mut self) {
+        let mut cancelled = std::mem::take(&mut self.cancelled);
+        cancelled.sort_unstable();
+        for (section, runs) in self.runs.iter_mut().enumerate() {
+            for run in runs {
+                let is_affected = cancelled.iter().any(|(list, of, _)| (*list, *of) == (run.list, section));
+                if is_affected {
+                    run.keys.retain(|key| cancelled.binary_search(&(run.list, section, *key)).is_err());
+                }
+            }
         }
     }
 
@@ -165,6 +190,7 @@ impl Compiler {
             self.add_rule(list, rule);
         };
         let count = read_rules(reader, add, |_| {})?;
+        self.apply_cancelled();
         // Free the duplicates before the next list needs memory.
         self.runs.iter_mut().flatten().filter(|run| run.list == list).for_each(Run::settle);
         Ok(count)
@@ -173,6 +199,7 @@ impl Compiler {
     /// Works out what the file will hold, or reports the size it would have
     /// needed. Writes nothing.
     pub fn plan(mut self) -> Result<Plan, CompileError> {
+        self.apply_cancelled();
         // `add_rule` leaves runs unsorted, and merging those would lose rules.
         self.runs.iter_mut().flatten().for_each(Run::settle);
         let mut combos = Combos::default();
@@ -532,6 +559,9 @@ pub fn url_hash_of_nothing() -> u64 {
 /// without keeping them.
 pub fn inspect_list(reader: impl BufRead) -> io::Result<Inspection> {
     let (mut domain_hash, mut url_hash) = (Xxh3::new(), Xxh3::new());
+    // Another parser finds other rules in the same lines. Without this, a list
+    // that loses a line which the earlier one ignored would look unchanged.
+    domain_hash.update(&PARSER_REVISION.to_le_bytes());
     let count = read_rules(
         reader,
         |_| {},
@@ -581,6 +611,7 @@ fn read_rules(
     let mut count = ListCount::default();
     let mut line = Vec::new();
     let (mut is_page, mut has_other_rules) = (None, false);
+    let mut cancelled = 0;
     loop {
         line.clear();
         if read_line(&mut reader, &mut line, |bytes| see(Piece::Excess(bytes)))? == 0 {
@@ -592,16 +623,24 @@ fn read_rules(
             is_page = is_page.or_else(|| starts_page(&line));
             has_other_rules = looks_like_rule(&line);
         }
-        let domains_before = count.domains;
+        let mut has_domains = false;
         let text = std::str::from_utf8(&line).map_or_else(|_| String::from_utf8_lossy(&line), Cow::Borrowed);
+        let mut is_excess = false;
         let understood = line.len() < MAX_LINE
             && matches!(text, Cow::Borrowed(_))
             && parse_line(&text, |rule| {
+                cancelled += usize::from(rule.cancels);
+                is_excess = rule.cancels && cancelled > MAX_CANCELLED;
+                if is_excess {
+                    return;
+                }
                 emit(rule);
-                count.domains += 1;
-            });
+                has_domains = true;
+                count.domains += u64::from(!rule.cancels);
+            })
+            && !is_excess;
         count.skipped += u64::from(!understood);
-        see(Piece::Line { text: &text, has_domains: count.domains > domains_before });
+        see(Piece::Line { text: &text, has_domains });
     }
 }
 
@@ -713,6 +752,43 @@ mod tests {
     }
 
     #[test]
+    fn badfilter_removes_the_same_rule_of_its_list_only() {
+        let set = compile(&[
+            "||early.com^$badfilter\n||early.com^\n||late.com^\n||late.com^$badfilter\n||other.com^",
+            "||late.com^\n||other.com^$important\n||other.com^$badfilter",
+            "@@||good.com^\n@@||good.com^$badfilter\n|exact.com^\n||exact.com^$badfilter",
+        ]);
+        for (name, lists) in [
+            ("early.com", None),
+            ("late.com", Some(0b010)),
+            ("other.com", Some(0b010)),
+            ("good.com", None),
+            ("exact.com", Some(0b100)),
+        ] {
+            assert_eq!(set.lookup(name.as_bytes(), ALL).map(|hit| hit.lists), lists, "lists for {name}");
+        }
+        assert_eq!(set.lookup(b"other.com", 0b001).map(|hit| hit.lists), Some(0b001), "in the first list");
+        // Rules that are added one by one, as those of the user are.
+        let mut compiler = Compiler::new(1, vec!["own".into()]);
+        for line in ["||a.com^$badfilter", "||a.com^", "||b.com^"] {
+            parse_line(line, |rule| compiler.add_rule(0, rule));
+        }
+        let set = compiler.build().unwrap();
+        assert_eq!((rule(&set, "a.com", ALL), set.len()), (None, 1));
+    }
+
+    /// Each takes memory until its list is complete, but is no domain that the
+    /// estimates count.
+    #[test]
+    fn a_list_can_cancel_only_so_many_rules() {
+        let cancelled: String = (0..MAX_CANCELLED + 5).map(|n| format!("||a{n}.com^$badfilter\n")).collect();
+        let count = inspect_list(cancelled.as_bytes()).unwrap().count;
+        assert_eq!((count.domains, count.skipped), (0, 5));
+        let set = compile(&[&format!("{cancelled}||a0.com^\n||a{MAX_CANCELLED}.com^\n")]);
+        assert_eq!(set.len(), 1, "the rule that nothing could cancel any more");
+    }
+
+    #[test]
     fn allow_lists_invert_rules_and_case_is_ignored() {
         let mut compiler = Compiler::new(1, vec!["good".into()]);
         let count = compiler.add_list(0, true, &b"||Example.COM^\n||bad.com^$third-party\n"[..]).unwrap();
@@ -791,7 +867,7 @@ mod tests {
             .map(|_| {
                 let (allow, important) = PRECEDENCE[random(SECTIONS)];
                 let (domain, scope) = (&names[random(names.len())], SCOPES[random(3)]);
-                (random(lists.len()) as u8, Rule { domain, scope, allow, important })
+                (random(lists.len()) as u8, Rule { domain, scope, allow, important, cancels: false })
             })
             .collect();
         let expected = reference(42, &rules);
@@ -1049,7 +1125,13 @@ mod tests {
         for mask in groups() {
             let domain = format!("host{mask}.example");
             for list in (0..64).filter(|list| mask >> list & 1 == 1) {
-                let rule = Rule { domain: &domain, scope: Scope::Suffix, allow: false, important: false };
+                let rule = Rule {
+                    domain: &domain,
+                    scope: Scope::Suffix,
+                    allow: false,
+                    important: false,
+                    cancels: false,
+                };
                 compiler.add_rule(list, rule);
             }
         }
@@ -1095,7 +1177,10 @@ mod tests {
     #[test]
     fn damaged_files_are_rejected_without_panicking() {
         let mut compiler = Compiler::new(3, vec!["a".into(), "b".into()]);
-        compiler.add_rule(0, Rule { domain: "x.com", scope: Scope::Suffix, allow: false, important: false });
+        compiler.add_rule(
+            0,
+            Rule { domain: "x.com", scope: Scope::Suffix, allow: false, important: false, cancels: false },
+        );
         let bytes = compiler.plan().unwrap().into_bytes().unwrap();
         assert!(DomainSet::from_bytes(bytes.clone().into()).is_ok());
         for at in 0..bytes.len() {
@@ -1125,7 +1210,13 @@ mod tests {
         let mut compiler = Compiler::new(3, vec!["a".into(), "b".into()]);
         for n in 0..100 {
             let domain = format!("host{n}.example");
-            let rule = Rule { domain: &domain, scope: Scope::Suffix, allow: false, important: false };
+            let rule = Rule {
+                domain: &domain,
+                scope: Scope::Suffix,
+                allow: false,
+                important: false,
+                cancels: false,
+            };
             (0..2).filter(|list| (n % 3 + 1) >> list & 1 == 1).for_each(|list| compiler.add_rule(list, rule));
         }
         compiler.plan().unwrap().into_bytes().unwrap()
@@ -1223,6 +1314,7 @@ mod tests {
             // DNS cannot decide by the kind of request, so another part applies it.
             ("only subdomains", "||a.com^", "||*.a.com^", true, true),
             ("an option", "||a.com^", "||a.com^$third-party", true, true),
+            ("a cancelled rule", "d.com\n", "d.com\n||a.com^$badfilter\n", true, true),
             ("an exception", "||a.com^", "@@||a.com^", true, true),
         ] {
             let after = inspect(&list.replacen(from, to, 1), 100);

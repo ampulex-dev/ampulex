@@ -11,10 +11,15 @@ fn parse(line: &str) -> (bool, Vec<String>) {
     (understood, rules)
 }
 
+fn contains(text: &[u8], part: &[u8]) -> bool {
+    text.windows(part.len()).any(|window| window == part)
+}
+
 fuzz_target!(|list: &[u8]| {
     let mut compiler = Compiler::new(1, vec!["list".into()]);
     compiler.add_list(0, false, list).expect("memory can be read");
     let set = compiler.build().expect("there is no limit");
+    let has_badfilter = contains(list, b"badfilter");
     for line in list.split(|b| *b == b'\n').filter_map(|line| std::str::from_utf8(line).ok()) {
         if line.len() > 1000 {
             continue;
@@ -22,6 +27,10 @@ fuzz_target!(|list: &[u8]| {
         // White space before a line keeps it from the quick path.
         assert_eq!(parse(line), parse(&format!(" {line}")), "{line:?} depends on a space before it");
         parse_line(line, |rule| {
+            // Another line may have cancelled the rule.
+            if has_badfilter {
+                return;
+            }
             let mut name = rule.domain.to_ascii_lowercase();
             if rule.scope == Scope::Subdomains {
                 name.insert_str(0, "a.");
