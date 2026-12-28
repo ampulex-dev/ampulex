@@ -87,7 +87,7 @@ struct Totals {
 
 struct Settings {
     mode: LogMode,
-    /// Lowercase, without a trailing dot.
+    /// Lowercase, without a trailing dot. Addresses as the proxy reports them.
     exclude: HashSet<String>,
     anonymize: bool,
 }
@@ -95,7 +95,11 @@ struct Settings {
 impl Settings {
     fn new(config: &Config) -> Self {
         let log = &config.log;
-        let exclude = log.exclude.iter().map(|name| tipiti_policy::normalize_host(name)).collect();
+        let normalize = |name: &String| match name.parse::<IpAddr>() {
+            Ok(address) => address.to_canonical().to_string(),
+            Err(_) => tipiti_policy::normalize_host(name),
+        };
+        let exclude = log.exclude.iter().map(normalize).collect();
         Self { mode: log.queries, exclude, anonymize: log.anonymize }
     }
 
@@ -106,9 +110,13 @@ impl Settings {
             LogMode::Blocked => outcome == Outcome::Blocked,
             LogMode::Off => false,
         };
+        is_wanted && !self.is_excluded(name)
+    }
+
+    fn is_excluded(&self, name: &str) -> bool {
         let mut names =
             std::iter::successors(Some(name), |name| name.split_once('.').map(|(_, parent)| parent));
-        is_wanted && (self.exclude.is_empty() || !names.any(|name| self.exclude.contains(name)))
+        !self.exclude.is_empty() && names.any(|name| self.exclude.contains(name))
     }
 }
 
@@ -385,11 +393,18 @@ impl Observer for Journal {
             slot.blocked += u32::from(blocked);
             slot.cached += u32::from(matches!(event.outcome, Outcome::Cached | Outcome::Stale));
         }
-        if !lock(&self.settings).wants(event.outcome, event.name.as_str()) {
-            return;
-        }
+        let matched = event.matched.as_str();
+        let is_reason_excluded = {
+            let settings = lock(&self.settings);
+            if !settings.wants(event.outcome, event.name.as_str()) {
+                return;
+            }
+            settings.is_excluded(matched)
+        };
         let filter = event.filter;
-        let reason = filter.policy.reason(&filter.rules, event.verdict, event.matched.as_str());
+        let reason = filter.policy.reason(&filter.rules, event.verdict, matched);
+        // The rule would name the excluded alias of another name.
+        let reason = reason.filter(|_| !is_reason_excluded);
         self.store(Entry {
             client: event.client,
             device: filter.policy.device_name(event.who),

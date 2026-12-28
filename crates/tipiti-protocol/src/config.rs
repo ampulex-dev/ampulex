@@ -194,7 +194,7 @@ config_types! {
     #[serde(default)]
     pub struct LogConfig {
         pub queries: LogMode,
-        /// Domains, with their subdomains, that never get an entry.
+        /// Domains, with their subdomains, and addresses that never get an entry.
         pub exclude: Vec<String>,
         /// Store clients as their network instead of their address.
         pub anonymize: bool,
@@ -759,7 +759,10 @@ impl Config {
             i.check(format!("panel.hosts[{n}]"), host_name(host));
         }
         for (n, name) in self.log.exclude.iter().enumerate() {
-            i.check(format!("log.exclude[{n}]"), host_name(name));
+            // Connections of the proxy without a name have the address instead.
+            if name.parse::<IpAddr>().is_err() {
+                i.check(format!("log.exclude[{n}]"), host_name(name));
+            }
         }
         i.at_least("panel.session_hours", self.panel.session_hours, 1);
         if self.proxy.default_level == Level::Inspect {
@@ -1109,6 +1112,14 @@ mod tests {
     }
 
     #[test]
+    fn names_left_out_of_the_log_are_checked() {
+        let mut config = Config::default();
+        config.log.exclude =
+            ["bank.example", "https://bank.example/", "192.0.2.1", "2001:db8::1"].map(String::from).into();
+        assert_eq!(issue_paths(&config), ["log.exclude[1]"]);
+    }
+
+    #[test]
     fn inspection_is_never_network_wide() {
         let mut config = Config::default();
         config.proxy.default_level = Level::Inspect;
@@ -1144,13 +1155,6 @@ mod tests {
         assert!(!config.dns.rebind_protection);
         config.dns.rebind_exceptions = vec!["plex.direct".into(), "192.168.1.0/24".into()];
         assert_eq!(issue_paths(&config), ["dns.rebind_exceptions[1]"]);
-    }
-
-    #[test]
-    fn names_left_out_of_the_log_are_checked() {
-        let mut config = Config::default();
-        config.log.exclude = vec!["bank.example".into(), "https://bank.example/".into()];
-        assert_eq!(issue_paths(&config), ["log.exclude[1]"]);
     }
 
     #[test]

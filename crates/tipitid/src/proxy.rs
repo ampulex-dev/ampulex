@@ -779,6 +779,8 @@ impl ProxyModule {
         reason: Option<Reason>,
         url: Option<String>,
     ) {
+        // A server name can end with a dot.
+        let host = tipiti_policy::normalize_host(&host);
         let who = self.resolver.identify(client);
         // The name, as in the DNS entries, or the device would count as two.
         let device = self.resolver.filter().policy.device_name(who).map(str::to_owned);

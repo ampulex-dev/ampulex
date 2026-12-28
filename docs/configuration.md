@@ -314,9 +314,12 @@ is a configuration file already. The one of the OpenWrt package contains the min
 
 ## Query log
 
-`log.queries` is `all`, `blocked` or `off`. Names in `log.exclude` and their subdomains never get an entry, neither for DNS
-queries nor for connections of the proxy, and open panels do not show them either. Counters and charts still count them.
-Entries from before a change stay. `log.anonymize` stores the network of a client instead of its address and device.
+`log.queries` is `all`, `blocked` or `off`. Names in `log.exclude` and their subdomains never get an entry, neither for
+DNS queries nor for connections of the proxy, which can also have an address instead of a name. If another name is
+blocked because it is an alias of such a name, its entry has no rule. Counters and the chart still count them. Entries
+from before a change stay, and the proxy still shows hosts that it passes on because a device refused its certificate.
+
+`log.anonymize` stores the network of a client instead of its address and device.
 
 ## Panel access
 

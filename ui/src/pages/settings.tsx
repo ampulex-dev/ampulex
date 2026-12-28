@@ -113,7 +113,7 @@ export function Settings() {
           path="log.exclude"
           label="Names that are never in the log"
           placeholder="bank.example"
-          help="With their subdomains. Counters and charts still count them. Entries from before stay."
+          help="With their subdomains. Counters and the chart still count them. Entries from before stay."
         />
         <Toggle
           path="log.anonymize"

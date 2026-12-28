@@ -1122,7 +1122,7 @@
           },
           "exclude": {
             "default": [],
-            "description": "Domains, with their subdomains, that never get an entry.",
+            "description": "Domains, with their subdomains, and addresses that never get an entry.",
             "items": {
               "type": "string"
             },
