@@ -943,7 +943,7 @@ mod tests {
     #[test]
     fn addresses_have_rules_of_their_own() {
         let set = compile(&[
-            "||1.2.3.4^\n||5.6.7.\n@@||5.6.7.8^\n||2001:db8::1^\n/^9\\.9\\.9\\.[1-3]$/\n/^[0-9]+[.]/\n||a.com^",
+            "||7.7.7.7*\n||2001:db9::*\n||51.*\n||1.2.3.4^\n||5.6.7.\n@@||5.6.7.8^\n||2001:db8::1^\n/^9\\.9\\.9\\.[1-3]$/\n/^[0-9]+[.]/\n||a.com^",
             "||1.2.3.4^",
         ]);
         for (address, expected, lists) in [
@@ -957,6 +957,9 @@ mod tests {
             ("2001:db8::10", None, 0),
             ("9.9.9.2", Some(r"/^9\.9\.9\.[1-3]$/"), 0b01),
             ("9.9.9.9", None, 0),
+            ("7.7.7.70", Some("||7.7.7.7*"), 0b01),
+            ("2001:db9::5", Some("||2001:db9::*"), 0b01),
+            ("51.1.2.3", None, 0),
         ] {
             let ip: std::net::IpAddr = address.parse().unwrap();
             let hit = set.lookup_address(ip, ALL);
@@ -965,6 +968,7 @@ mod tests {
             assert_eq!(hit.map_or(0, |hit| hit.lists), lists, "{address}");
         }
         assert_eq!(rule(&set, "5.6.7.in-addr.arpa", ALL).as_deref(), Some("/^[0-9]+[.]/"), "a name");
+        assert_eq!(rule(&set, "51.la", ALL).as_deref(), Some("||51."), "a name");
         assert!(set.has_address_rules());
         assert!(!compile(&["||a.com^\n-ads1.\n/^[0-9]+[.]/"]).has_address_rules());
     }

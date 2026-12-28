@@ -46,19 +46,40 @@ const KEY_LEN: usize = 4;
 /// What most names have. Keys without these are in fewer names.
 const COMMON: &[u8] = b"|.^comnetwaris";
 
-/// Whether a pattern is for the addresses in answers. `/^ad[0-9]+/` is not, and
-/// `/^[0-9]/` neither, or a rule for some names would concern every server.
+/// Whether a pattern is for the addresses in answers. It has to name at least
+/// two numbers of one: `||360.` is for names, and `/^[0-9]/` would concern
+/// every server.
 fn is_for_addresses(text: &str) -> bool {
     if let Some(expression) = text.strip_prefix('/') {
-        // `/^1\.2\.3\.[4-7]$/` has a whole number between two dots.
-        let expression = expression.replace('\\', "");
-        let mut parts = expression.split('.').skip(1).peekable();
-        return std::iter::from_fn(|| parts.next().filter(|_| parts.peek().is_some()))
-            .any(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+        return is_expression_for_addresses(&expression.replace("[.]", ".").replace('\\', ""));
     }
     let Some(body) = text.strip_prefix("|.").or_else(|| text.strip_prefix('.')) else { return false };
-    body.contains(':')
-        || body.contains('.') && body.bytes().all(|b| matches!(b, b'0'..=b'9' | b'.' | b'*' | b'^'))
+    let body = body.strip_suffix('^').unwrap_or(body);
+    is_part_of_v6(body)
+        || body.matches('.').count() >= 2 && body.bytes().all(|b| matches!(b, b'0'..=b'9' | b'.' | b'*'))
+}
+
+/// With one colon it could be a port.
+fn is_part_of_v6(text: &str) -> bool {
+    text.matches(':').count() >= 2 && text.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'*'))
+}
+
+/// `^1.2.3.[4-7]$` has a whole number between two dots, `^188.4[2-3].` begins
+/// with one and a digit after its dot, and `^2001:db8:` begins with a group.
+fn is_expression_for_addresses(text: &str) -> bool {
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = text.split('.').skip(1).peekable();
+    if std::iter::from_fn(|| parts.next().filter(|_| parts.peek().is_some())).any(is_number) {
+        return true;
+    }
+    let Some(start) = text.strip_prefix('^') else { return false };
+    let has_number = start
+        .split_once('.')
+        .is_some_and(|(first, rest)| is_number(first) && rest.starts_with(|c: char| c.is_ascii_digit()));
+    let has_group = start
+        .split_once(':')
+        .is_some_and(|(first, _)| !first.is_empty() && first.bytes().all(|b| b.is_ascii_hexdigit()));
+    has_number || has_group
 }
 
 /// How a set keeps a pattern, or `None` if it is none, such as a URL or a text
@@ -79,13 +100,17 @@ pub(crate) fn canonical(written: &str) -> Option<String> {
     let open = open.strip_suffix('^').unwrap_or(open);
     let has_end = open.len() < body.len() && !open.ends_with('*');
     let body = open.trim_end_matches('*');
-    if let Ok(address) = body.parse::<IpAddr>() {
+    // `||1.2.3.1*` is not only for 1.2.3.1.
+    if body.len() == open.len()
+        && let Ok(address) = body.parse::<IpAddr>()
+    {
         return (start != "*").then(|| format!("|.{}^", address.to_canonical()));
     }
     let text = format!("{start}{body}{}", if has_end { "^" } else { "" }).to_ascii_lowercase();
-    let is_valid = body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'*'))
-        && body.bytes().any(|b| b.is_ascii_alphanumeric())
-        && text.len() <= MAX_TEXT;
+    let has_valid_bytes = is_part_of_v6(body) && start != "*"
+        || body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'*'));
+    let is_valid =
+        has_valid_bytes && body.bytes().any(|b| b.is_ascii_alphanumeric()) && text.len() <= MAX_TEXT;
     // No label of an address is another address: `||2.3.4.` is not for 1.2.3.4.
     let text = if start == "." && is_for_addresses(&text) { format!("|{text}") } else { text };
     (is_valid && key(text.as_bytes()).is_some()).then_some(text)
@@ -95,7 +120,9 @@ pub(crate) fn canonical(written: &str) -> Option<String> {
 pub(crate) fn written(text: &str) -> String {
     if let Some(rest) = text.strip_prefix("|.") {
         if is_for_addresses(text) {
-            return format!("||{rest}");
+            // Without the `*`, a whole address would mean only itself.
+            let end = if rest.parse::<IpAddr>().is_ok() { "*" } else { "" };
+            return format!("||{rest}{end}");
         }
         format!("|{rest}")
     } else if let Some(rest) = text.strip_prefix('.') {
@@ -438,6 +465,11 @@ mod tests {
             ("||1.2.3.4^", "||1.2.3.4^"),
             ("||1.2.3.4", "||1.2.3.4^"),
             ("|1.2.3.", "||1.2.3."),
+            ("||1.2.3.1*", "||1.2.3.1*"),
+            ("||2001:db8::*", "||2001:db8::*"),
+            (r"/^188\.4[2-3]\.\d+\.\d+$/", r"/^188\.4[2-3]\.\d+\.\d+$/"),
+            ("/^1[.]2[.]3[.]4$/", "/^1[.]2[.]3[.]4$/"),
+            ("/^2001:db8:/", "/^2001:db8:/"),
             ("||2001:DB8:0::1^", "||2001:db8::1^"),
             ("||::ffff:1.2.3.4^", "||1.2.3.4^"),
             (r"/^1\.2\.3\.[4-7]$/", r"/^1\.2\.3\.[4-7]$/"),
@@ -447,9 +479,19 @@ mod tests {
             assert!(is_for_addresses(&text), "{pattern:?} is for names | expected: for addresses");
             assert_eq!(written(&text), expected, "{pattern:?}");
         }
-        for pattern in
-            ["||a1.2.3.4^", "||1.2.3.4.a.com^", ".1.2.", "/^[0-9]/", r"/[0-9]+\.[0-9]+\./", "/^ad1[.]/"]
-        {
+        for pattern in [
+            "||360.",
+            "||51.1*",
+            "||104.16",
+            r"/^360\.cn/",
+            r"/^51\./",
+            "||a1.2.3.4^",
+            "||1.2.3.4.a.com^",
+            ".1.2.",
+            "/^[0-9]/",
+            r"/[0-9]+\.[0-9]+\./",
+            "/^ad1[.]/",
+        ] {
             let text = canonical(pattern).unwrap_or_else(|| panic!("{pattern:?} is no pattern"));
             assert!(!is_for_addresses(&text), "{pattern:?} is for addresses | expected: for names");
         }
