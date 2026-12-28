@@ -399,6 +399,7 @@
               "anonymize": false,
               "exclude": [],
               "full_urls": false,
+              "keep_days": 0,
               "queries": "all"
             }
           },
@@ -1147,6 +1148,13 @@
             "default": false,
             "description": "Record full URLs of inspected requests. Off unless chosen explicitly.",
             "type": "boolean"
+          },
+          "keep_days": {
+            "default": 0,
+            "description": "Days after which entries leave; 0 keeps them until a limit is reached.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           },
           "queries": {
             "$ref": "#/components/schemas/LogMode",

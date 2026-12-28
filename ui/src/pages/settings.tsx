@@ -109,6 +109,14 @@ export function Settings() {
           ]}
           help="Counters and charts work in every case."
         />
+        <div class="grid">
+          <Num
+            path="log.keep_days"
+            label="Delete entries after"
+            unit="days"
+            help="0 keeps them until the log is full."
+          />
+        </div>
         <Lines
           path="log.exclude"
           label="Names that are never in the log"

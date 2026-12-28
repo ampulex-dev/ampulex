@@ -277,6 +277,8 @@ export interface LogConfig {
   exclude: string[];
   /** Record full URLs of inspected requests. Off unless chosen explicitly. */
   full_urls: boolean;
+  /** Days after which entries leave; 0 keeps them until a limit is reached. */
+  keep_days: number;
   queries: LogMode;
 }
 
