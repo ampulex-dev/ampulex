@@ -82,6 +82,10 @@ fn text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 
 /// The request type in the words of filter rules.
 fn request_kind(headers: &HeaderMap) -> &'static str {
+    // Before the fetch metadata, which calls a WebSocket what its script did.
+    if text(headers, "upgrade").eq_ignore_ascii_case("websocket") {
+        return "websocket";
+    }
     match text(headers, "sec-fetch-dest") {
         "document" => "document",
         "iframe" | "frame" | "fencedframe" => "subdocument",
@@ -92,7 +96,6 @@ fn request_kind(headers: &HeaderMap) -> &'static str {
         "audio" | "video" | "track" => "media",
         "object" | "embed" => "object",
         "empty" => "xmlhttprequest",
-        _ if text(headers, "upgrade").eq_ignore_ascii_case("websocket") => "websocket",
         // Browsers without fetch metadata ask for HTML first only when navigating.
         _ if text(headers, "accept").starts_with("text/html") => "document",
         _ => "other",
@@ -101,6 +104,27 @@ fn request_kind(headers: &HeaderMap) -> &'static str {
 
 fn is_page(kind: &str) -> bool {
     matches!(kind, "document" | "subdocument")
+}
+
+/// The page that made a request, as far as the request tells. Rules for third
+/// parties and for single sites depend on it.
+fn source_of<'a>(headers: &'a HeaderMap, kind: &str, url: &'a str) -> &'a str {
+    let referer = text(headers, "referer");
+    if !referer.is_empty() {
+        return referer;
+    }
+    // A navigation without a referrer is its own page.
+    if is_page(kind) {
+        return url;
+    }
+    // Pages may withhold the referrer and still name their origin.
+    match text(headers, "origin") {
+        "" | "null" => match text(headers, "sec-fetch-site") {
+            "same-origin" | "same-site" => url,
+            _ => "",
+        },
+        origin => origin,
+    }
 }
 
 fn remove_hop_by_hop(headers: &mut HeaderMap) {
@@ -147,8 +171,7 @@ pub async fn handle(
         if request.uri().path() == route.page_path {
             return generic_rules(engine, request).await;
         }
-        let referer = text(request.headers(), "referer");
-        let source = if is_page(kind) && referer.is_empty() { &url } else { referer };
+        let source = source_of(request.headers(), kind, &url);
         let check = engine.check(&url, source, kind, request.method().as_str());
         if let Some(rule) = check.blocked_by {
             shared.totals.blocked.fetch_add(1, Ordering::Relaxed);
@@ -474,7 +497,30 @@ mod tests {
         assert_eq!(kind(&[("sec-fetch-dest", "iframe")]), "subdocument");
         assert_eq!(kind(&[("sec-fetch-dest", "empty")]), "xmlhttprequest");
         assert_eq!(kind(&[("upgrade", "WebSocket")]), "websocket");
+        assert_eq!(kind(&[("sec-fetch-dest", "empty"), ("upgrade", "websocket")]), "websocket");
         assert_eq!(kind(&[("accept", "text/html,*/*")]), "document");
         assert_eq!(kind(&[]), "other");
+    }
+
+    #[test]
+    fn sources_of_requests_without_a_referrer() {
+        let url = "https://a.example/data";
+        let source = |kind: &str, pairs: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(*name, HeaderValue::from_static(value));
+            }
+            source_of(&headers, kind, url).to_owned()
+        };
+        let origin = ("origin", "https://b.example");
+        assert_eq!(source("image", &[("referer", "https://c.example/p"), origin]), "https://c.example/p");
+        assert_eq!(source("xmlhttprequest", &[origin]), "https://b.example");
+        for site in ["same-origin", "same-site"] {
+            assert_eq!(source("image", &[("sec-fetch-site", site)]), url, "{site}");
+        }
+        assert_eq!(source("image", &[("origin", "null"), ("sec-fetch-site", "same-origin")]), url);
+        assert_eq!(source("image", &[("origin", "null"), ("sec-fetch-site", "cross-site")]), "");
+        assert_eq!(source("image", &[]), "");
+        assert_eq!(source("document", &[origin]), url, "a document without a referrer");
     }
 }

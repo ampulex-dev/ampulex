@@ -110,13 +110,7 @@ pub async fn explicit(shared: Arc<Shared>, stream: TcpStream, peer: SocketAddr, 
             Ok::<_, Infallible>(response)
         }
     });
-    let serve = conn::http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(IDLE)
-        .preserve_header_case(true)
-        .max_buf_size(128 << 10)
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades();
+    let serve = http1_server().serve_connection(TokioIo::new(stream), service).with_upgrades();
     held.run(pin!(async { drop(serve.await) })).await;
 }
 
@@ -181,11 +175,44 @@ pub async fn transparent(shared: Arc<Shared>, stream: TcpStream, peer: SocketAdd
         let Ok((stream, hello)) = hello::peek(stream).await else { return };
         if hello.is_none() && !context.unfiltered() {
             // Boxed for the same reason as `inspect`.
-            return Box::pin(serve_plain(context, stream, target.ip())).await;
+            return Box::pin(web(context, stream, target.ip())).await;
         }
         let _ = pass(&context, stream, &addresses, target.port()).await;
     });
     held.run(work).await;
+}
+
+/// A redirected connection to port 80. Only HTTP is filtered; whatever else
+/// uses the port is forwarded.
+async fn web(context: Context, mut stream: Rewind<Watched<TcpStream>>, destination: IpAddr) {
+    if !stream.head().is_empty() {
+        if hello::looks_like_request(stream.head()) {
+            return serve_plain(context, stream, destination).await;
+        }
+        let _ = pass(&context, stream, &[destination], 80).await;
+        return;
+    }
+    // Silence so far. The server may be the one to speak first, or a browser
+    // opened the connection ahead of its request.
+    let Some(client) = stream.tcp() else { return };
+    let Ok(mut origin) = origin::connect(&[destination], 80).await else { return };
+    if sends_a_request_first(client, &origin).await {
+        drop(origin);
+        return serve_plain(context, stream, destination).await;
+    }
+    context.count(Action::Pass);
+    let _ = relay(&mut stream, &mut origin).await;
+}
+
+/// Waits until one side sends. `true` if it is the client, with an HTTP request.
+async fn sends_a_request_first(client: &TcpStream, origin: &TcpStream) -> bool {
+    let mut first = [0; 16];
+    tokio::select! {
+        // With both waiting, the request must still be filtered.
+        biased;
+        count = client.peek(&mut first) => count.is_ok_and(|n| hello::looks_like_request(&first[..n])),
+        _ = origin.readable() => false,
+    }
 }
 
 /// Handles a tunnel to `host`. `decided` is the decision for that host, when
@@ -278,8 +305,16 @@ enum Prepared<S> {
     },
     /// It cannot be inspected.
     Pass(Rewind<S>, Vec<IpAddr>),
-    /// The client did not accept the certificate.
-    Refused,
+    /// The handshake with the client failed.
+    Failed,
+}
+
+/// Whether a failed handshake can mean that the client does not accept the
+/// certificate: a TLS alert or another TLS error, or a close without one, as
+/// some apps do. A reset or silence says more about the network.
+fn may_be_a_refusal(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::UnexpectedEof
+        || error.get_ref().is_some_and(|cause| cause.is::<rustls::Error>())
 }
 
 async fn prepare<S: AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>(
@@ -304,7 +339,9 @@ async fn prepare<S: AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>(
     // The origin comes first. If its certificate is not valid, the client
     // connects to it directly and sees the problem with its own eyes.
     let origin = match origin::connect_tls(shared, &addresses, port, &name, &alpn).await {
-        Ok(origin) => origin,
+        Ok((origin, false)) => origin,
+        // Only the client has the certificate that the origin asks for.
+        Ok((_, true)) => return Ok(Prepared::Pass(stream, addresses)),
         Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
         Err(_) => return Ok(Prepared::Pass(stream, addresses)),
     };
@@ -314,9 +351,16 @@ async fn prepare<S: AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>(
     let config =
         server_config(certificate, negotiated.iter().cloned().collect()).map_err(io::Error::other)?;
     let accepted = timeout(HANDSHAKE_TIMEOUT, TlsAcceptor::from(config).accept(stream)).await;
-    let Ok(Ok(client)) = accepted else {
-        shared.link.tell(ToCore::HandshakeFailed { client: context.client, host: name });
-        return Ok(Prepared::Refused);
+    let client = match accepted {
+        Ok(Ok(client)) => client,
+        failed => {
+            if let Ok(Err(error)) = failed
+                && may_be_a_refusal(&error)
+            {
+                shared.link.tell(ToCore::HandshakeFailed { client: context.client, host: name });
+            }
+            return Ok(Prepared::Failed);
+        }
     };
     context.count(Action::Inspect);
 
@@ -351,7 +395,7 @@ async fn inspect(
     let (client, http2, route, origin) = match prepared {
         Prepared::Requests { client, http2, route, origin } => (client, http2, route, origin),
         Prepared::Pass(stream, addresses) => return pass(context, stream, &addresses, port).await,
-        Prepared::Refused => return Ok(()),
+        Prepared::Failed => return Ok(()),
     };
     let shared = context.shared.clone();
     let service = service_fn(move |request| {
@@ -359,26 +403,36 @@ async fn inspect(
         async move { Ok::<_, Infallible>(exchange::handle(&shared, &route, &origin, request).await) }
     });
     if http2 {
-        conn::http2::Builder::new(TokioExecutor::new())
-            .timer(TokioTimer::new())
-            .initial_stream_window_size(256 << 10)
-            .initial_connection_window_size(1 << 20)
-            .max_concurrent_streams(128)
-            .max_header_list_size(origin::MAX_HEADERS)
-            .keep_alive_interval(IDLE)
-            .serve_connection(TokioIo::new(client), service)
-            .await
+        http2_server().serve_connection(TokioIo::new(client), service).await
     } else {
-        conn::http1::Builder::new()
-            .timer(TokioTimer::new())
-            .header_read_timeout(IDLE)
-            .preserve_header_case(true)
-            .max_buf_size(128 << 10)
-            .serve_connection(TokioIo::new(client), service)
-            .with_upgrades()
-            .await
+        http1_server().serve_connection(TokioIo::new(client), service).with_upgrades().await
     }
     .map_err(io::Error::other)
+}
+
+/// The HTTP/1 side towards clients.
+fn http1_server() -> conn::http1::Builder {
+    let mut server = conn::http1::Builder::new();
+    server
+        .timer(TokioTimer::new())
+        .header_read_timeout(IDLE)
+        .preserve_header_case(true)
+        .max_buf_size(128 << 10);
+    server
+}
+
+/// The HTTP/2 side towards clients. It sends no pings, which would count as
+/// activity and keep idle connections forever. TCP keep-alive finds peers that
+/// vanished.
+fn http2_server() -> conn::http2::Builder<TokioExecutor> {
+    let mut server = conn::http2::Builder::new(TokioExecutor::new());
+    server
+        .timer(TokioTimer::new())
+        .initial_stream_window_size(256 << 10)
+        .initial_connection_window_size(1 << 20)
+        .max_concurrent_streams(128)
+        .max_header_list_size(origin::MAX_HEADERS);
+    server
 }
 
 fn authority(host: &str, port: u16, default_port: u16) -> String {
@@ -403,14 +457,7 @@ async fn serve_plain(context: Context, stream: Rewind<Watched<TcpStream>>, desti
             Ok::<_, Infallible>(plain_request(&context, &plain, request, &host, Some(destination)).await)
         }
     });
-    let _ = conn::http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(IDLE)
-        .preserve_header_case(true)
-        .max_buf_size(128 << 10)
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
-        .await;
+    let _ = http1_server().serve_connection(TokioIo::new(stream), service).with_upgrades().await;
 }
 
 /// Forwards one unencrypted request. `destination` is where a redirected
@@ -521,5 +568,79 @@ mod tests {
         assert_eq!(split_authority("a b", 443), None);
         assert_eq!(authority("::1", 443, 443), "[::1]");
         assert_eq!(authority("a.com", 8443, 443), "a.com:8443");
+    }
+
+    #[test]
+    fn only_alerts_and_clean_closes_count_against_the_certificate() {
+        use io::ErrorKind::{ConnectionReset, TimedOut, UnexpectedEof};
+        let alert = rustls::Error::AlertReceived(rustls::AlertDescription::UnknownCA);
+        for (error, expected) in [
+            (io::Error::new(io::ErrorKind::InvalidData, alert), true),
+            (io::Error::new(UnexpectedEof, "tls handshake eof"), true),
+            (io::Error::from(ConnectionReset), false),
+            (io::Error::from(TimedOut), false),
+        ] {
+            assert_eq!(may_be_a_refusal(&error), expected, "{error:?}");
+        }
+    }
+
+    /// Pings count as activity, so a connection with them would never be idle.
+    #[tokio::test(start_paused = true)]
+    async fn idle_http2_connections_get_no_pings() {
+        use tokio::io::AsyncReadExt;
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let service = service_fn(|_| async { Ok::<_, Infallible>(Response::new(empty())) });
+        tokio::spawn(http2_server().serve_connection(TokioIo::new(server), service));
+        // The preface, empty settings and the acknowledgement of the server's.
+        client.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        client.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+        client.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap();
+        let mut received = [0; 1024];
+        let an_hour = Duration::from_secs(3600);
+        // The server's settings and their acknowledgement.
+        while let Ok(count) = timeout(Duration::from_secs(1), client.read(&mut received)).await {
+            assert_ne!(count.unwrap(), 0, "the server closed the connection");
+        }
+        let later = timeout(an_hour, client.read(&mut received)).await;
+        assert!(later.is_err(), "the server sent {later:?} on an idle connection | expected: nothing");
+    }
+
+    #[tokio::test]
+    async fn the_side_that_speaks_first_decides_how_port_80_is_served() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pair = async || {
+            let near = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            (near, listener.accept().await.unwrap().0)
+        };
+        for (from_client, from_server, expected) in [
+            (&b"GET / HTTP/1.1\r\n"[..], &b""[..], true),
+            (b"SSH-2.0-x\r\n", b"", false),
+            (b"", b"220 ready\r\n", false),
+        ] {
+            let ((client, mut device), (origin, mut server)) = (pair().await, pair().await);
+            device.write_all(from_client).await.unwrap();
+            server.write_all(from_server).await.unwrap();
+            let found = sends_a_request_first(&client, &origin).await;
+            assert_eq!(found, expected, "client sent {from_client:?}, server sent {from_server:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_waiting_wins_over_a_server_that_is_too() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pair = async || {
+            let near = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            (near, listener.accept().await.unwrap().0)
+        };
+        let ((client, mut device), (origin, mut server)) = (pair().await, pair().await);
+        device.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        server.write_all(b"220 ready\r\n").await.unwrap();
+        client.readable().await.unwrap();
+        origin.readable().await.unwrap();
+        // Peeking consumes nothing, and a random choice would not always be the client.
+        for attempt in 1..=64 {
+            let found = sends_a_request_first(&client, &origin).await;
+            assert!(found, "attempt {attempt}: the server won | expected: the client's request");
+        }
     }
 }

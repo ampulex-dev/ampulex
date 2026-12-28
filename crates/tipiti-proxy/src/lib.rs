@@ -93,7 +93,7 @@ impl Services {
             accept(shared, address, |shared, stream, peer| async move {
                 // The page is small, so visitors count as ordinary connections.
                 if let Some(_slot) = shared.take_slot(peer.ip()) {
-                    enroll::serve(shared, stream).await;
+                    enroll::serve_http(shared, stream).await;
                 }
             })
         });
@@ -158,6 +158,7 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
         Ok(_) => return Err("the core did not send settings first".into()),
         Err(error) => return Err(format!("the core closed the connection: {error}")),
     };
+    let origin_sessions = state::origin_sessions();
     let shared = Arc::new(Shared {
         settings: arc_swap::ArcSwap::from_pointee(settings),
         link: link.clone(),
@@ -166,7 +167,8 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
         // A directory of its own, so that cleaning up never touches the CA.
         saved_rules: SavedRules::new(ca_directory.join("url-rules")),
         ca_directory,
-        origin_tls: state::origin_tls(roots),
+        origin_tls: state::origin_tls(roots, origin_sessions.clone()),
+        origin_sessions,
         path_key: hmac::Key::new(hmac::HMAC_SHA256, state::random_token().as_bytes()),
         totals: state::Totals::default(),
         connections: Default::default(),

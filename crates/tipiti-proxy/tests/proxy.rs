@@ -6,7 +6,7 @@ use hyper::{Request, Response, StatusCode, body::Frame, body::Incoming, service:
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::{
-    ClientConfig, RootCertStore, ServerConfig,
+    ClientConfig, HandshakeKind, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
 };
 use std::{
@@ -1002,4 +1002,390 @@ async fn settings_change_while_running_and_the_process_ends_with_the_core() {
     let ended =
         timeout(Duration::from_secs(5), &mut core.process).await.expect("the proxy ends with the core");
     assert_eq!(ended.unwrap(), Ok(()));
+}
+
+/// The head of an HTTP/1 request, or `None` at the end of the connection.
+async fn request_head(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<String> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.ok()?);
+    }
+    Some(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// An HTTP/1 origin that answers one request on each connection and closes it
+/// when the next one arrives, as one does whose idle timeout just ended.
+/// Returns its port and the request lines it received.
+async fn closing_origin() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let lines = received.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let lines = lines.clone();
+            tokio::spawn(async move {
+                for answers in [true, false] {
+                    let Some(head) = request_head(&mut stream).await else { return };
+                    let line = head.lines().next().unwrap().trim_end_matches(" HTTP/1.1").to_owned();
+                    lines.lock().unwrap().push(line);
+                    if answers {
+                        let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                        stream.write_all(answer).await.unwrap();
+                    }
+                }
+            });
+        }
+    });
+    (port, received)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_crossing_an_http1_close_is_sent_again() {
+    let authority = FakeAuthority::new();
+    let (port, received) = closing_origin().await;
+    let core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
+    let mut status = async |method: &str, path: &str| {
+        let mut request = get(&format!("http://site.example:{port}{path}"), "empty");
+        *request.method_mut() = method.parse().unwrap();
+        sender.ready().await.unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        let status = response.status().as_u16();
+        text(response).await;
+        status
+    };
+    assert_eq!(status("GET", "/a").await, 200);
+    assert_eq!(status("GET", "/b").await, 200, "a GET on a connection that closed");
+    // The origin may have acted on it.
+    assert_eq!(status("POST", "/c").await, 502, "a POST on a connection that closed");
+    let expected = ["GET /a", "GET /b", "GET /b", "POST /c"];
+    assert_eq!(*received.lock().unwrap(), expected, "requests that reached the origin");
+}
+
+/// What an HTTP/2 origin does with the second request of a connection.
+#[derive(Clone, Copy, Debug)]
+enum Unprocessed {
+    /// Announces that it takes nothing after the first, and closes.
+    GoAway,
+    /// Refuses the stream of every request but the first of all.
+    RefuseStream,
+}
+
+fn http2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let length = (payload.len() as u32).to_be_bytes();
+    [&length[1..], &[kind, flags], &stream.to_be_bytes(), payload].concat()
+}
+
+/// An HTTP/2 origin that leaves requests unprocessed. Returns its port and the
+/// number of requests it received.
+async fn unprocessing_origin(tls: Arc<ServerConfig>, behaviour: Unprocessed) -> (u16, Arc<AtomicUsize>) {
+    const DATA_HEADERS: u8 = 1;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(AtomicUsize::new(0));
+    let count = received.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (tls, count) = (tls.clone(), count.clone());
+            tokio::spawn(async move {
+                let mut stream = TlsAcceptor::from(tls).accept(stream).await.unwrap();
+                stream.read_exact(&mut [0; 24]).await.unwrap();
+                stream.write_all(&http2_frame(4, 0, 0, &[])).await.unwrap();
+                let mut first = None;
+                loop {
+                    let mut head = [0; 9];
+                    if stream.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+                    let id = u32::from_be_bytes(head[5..].try_into().unwrap());
+                    let mut payload = vec![0; length as usize];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    let answer = match (head[3], head[4] & 1) {
+                        (4, 0) => http2_frame(4, 1, 0, &[]),
+                        (DATA_HEADERS, _) => {
+                            let number = count.fetch_add(1, Ordering::Relaxed);
+                            let is_first_here = first.is_none();
+                            let first = *first.get_or_insert(id);
+                            let answers = match behaviour {
+                                Unprocessed::GoAway => is_first_here,
+                                Unprocessed::RefuseStream => number == 0,
+                            };
+                            // `:status: 200` from the table of HPACK, and the end.
+                            match behaviour {
+                                _ if answers => http2_frame(1, 5, id, &[0x88]),
+                                Unprocessed::GoAway => {
+                                    let last = [first.to_be_bytes(), [0; 4]].concat();
+                                    stream.write_all(&http2_frame(7, 0, 0, &last)).await.unwrap();
+                                    let _ = stream.shutdown().await;
+                                    return;
+                                }
+                                Unprocessed::RefuseStream => http2_frame(3, 0, id, &7u32.to_be_bytes()),
+                            }
+                        }
+                        _ => continue,
+                    };
+                    stream.write_all(&answer).await.unwrap();
+                }
+            });
+        }
+    });
+    (port, received)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_that_an_http2_origin_did_not_process_are_sent_again_once() {
+    let authority = FakeAuthority::new();
+    for behaviour in [Unprocessed::GoAway, Unprocessed::RefuseStream] {
+        let tls = authority.server("site.example", false, &[b"h2"]);
+        let (port, received) = unprocessing_origin(tls, behaviour).await;
+        let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+        let roots = core.device_roots(&authority, true);
+        let stream = core.tls(roots, "site.example", port, &[b"h2"]).await.unwrap();
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.unwrap();
+        tokio::spawn(connection);
+        let mut send = async |method: &str, body: &'static str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("https://site.example:{port}/"))
+                .body(Full::<Bytes>::from(body))
+                .unwrap();
+            let response = sender.send_request(request).await.unwrap();
+            let status = response.status().as_u16();
+            let _ = response.into_body().collect().await;
+            (status, received.load(Ordering::Relaxed))
+        };
+        assert_eq!(send("GET", "").await, (200, 1), "{behaviour:?}: the first request");
+        match behaviour {
+            Unprocessed::GoAway => {
+                assert_eq!(send("GET", "").await, (200, 3), "{behaviour:?}: status, requests at the origin");
+                // Without a body it is safe to repeat, whatever the method.
+                assert_eq!(send("POST", "").await, (200, 5), "{behaviour:?}: a POST without a body");
+                // The body is gone once it was sent.
+                assert_eq!(send("POST", "x").await, (502, 6), "{behaviour:?}: a POST with a body");
+            }
+            Unprocessed::RefuseStream => {
+                assert_eq!(send("GET", "").await, (502, 3), "{behaviour:?}: one more attempt, and no third");
+            }
+        }
+    }
+}
+
+/// An origin that answers every connection with the same bytes and then closes
+/// it, over TLS without saying so.
+async fn raw_origin(tls: Option<Arc<ServerConfig>>, answer: Vec<u8>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let answer = Arc::new(answer);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (tls, answer) = (tls.clone(), answer.clone());
+            tokio::spawn(async move {
+                let Some(tls) = tls else {
+                    request_head(&mut stream).await;
+                    let _ = stream.write_all(&answer).await;
+                    return;
+                };
+                let mut stream = TlsAcceptor::from(tls).accept(stream).await.unwrap();
+                request_head(&mut stream).await;
+                stream.write_all(&answer).await.unwrap();
+                stream.flush().await.unwrap();
+                // Dropping it sends no `close_notify`.
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sloppy_response_headers_are_accepted() {
+    let authority = FakeAuthority::new();
+    let many: String = (0..150).map(|n| format!("x-many-{n}: 1\r\n")).collect();
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nx-space : 1\r\nx-folded: a\r\n b\r\nnot a header\r\n{many}content-length: 2\r\n\r\nok"
+    );
+    let port = raw_origin(None, answer.into_bytes()).await;
+    let core = FakeCore::start(&authority, &[], |_| {}).await;
+    let stream = TcpStream::connect(core.proxy).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+        .max_headers(200)
+        .handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let request = get(&format!("http://site.example:{port}/"), "empty");
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let header = |name: &str| response.headers().get(name).map(|v| v.to_str().unwrap().to_owned());
+    assert_eq!(header("x-space").as_deref(), Some("1"));
+    assert_eq!(header("x-folded").as_deref(), Some("a b"));
+    assert_eq!(header("x-many-149").as_deref(), Some("1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_without_close_notify_ends_only_complete_bodies() {
+    let authority = FakeAuthority::new();
+    for (framing, expected) in [("connection: close", Some("body")), ("content-length: 9", None)] {
+        let tls = authority.server("site.example", false, &[b"http/1.1"]);
+        let answer = format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\nbody");
+        let port = raw_origin(Some(tls), answer.into_bytes()).await;
+        let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+        let roots = core.device_roots(&authority, true);
+        let stream = core.tls(roots, "site.example", port, &[b"http/1.1"]).await.unwrap();
+        let response = http1(stream).await.send_request(get("/", "empty")).await.unwrap();
+        let body = response.into_body().collect().await.ok().map(|body| body.to_bytes());
+        assert_eq!(body.as_deref(), expected.map(str::as_bytes), "the body with {framing}");
+    }
+}
+
+/// An HTTP/1 origin that reads requests and never answers. Returns its port and
+/// a message for each request that arrived.
+async fn silent_origin() -> (u16, mpsc::UnboundedReceiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (arrived, requests) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let arrived = arrived.clone();
+            tokio::spawn(async move {
+                while request_head(&mut stream).await.is_some() {
+                    let _ = arrived.send(());
+                }
+            });
+        }
+    });
+    (port, requests)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_goes_while_the_origin_is_silent_gives_up_its_slot() {
+    let authority = FakeAuthority::new();
+    let (port, mut requests) = silent_origin().await;
+    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut stream = TcpStream::connect(core.proxy).await.unwrap();
+    let request = format!("GET http://site.example:{port}/x HTTP/1.1\r\nhost: site.example:{port}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    timeout(Duration::from_secs(5), requests.recv()).await.expect("the request at the origin in time");
+    core.wait("the connection", |r| r.connections == 1).await;
+    drop(stream);
+    core.wait("the slot of the client that went", |r| r.connections == 0).await;
+}
+
+/// An HTTPS origin that records how each of its handshakes went.
+async fn recording_origin(tls: Arc<ServerConfig>) -> (u16, Arc<Mutex<Vec<Option<HandshakeKind>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handshakes = Arc::new(Mutex::new(Vec::new()));
+    let kinds = handshakes.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (tls, kinds) = (tls.clone(), kinds.clone());
+            tokio::spawn(async move {
+                let Ok(stream) = TlsAcceptor::from(tls).accept(stream).await else { return };
+                kinds.lock().unwrap().push(stream.get_ref().1.handshake_kind());
+                let http1 = hyper::server::conn::http1::Builder::new();
+                let _ = http1.serve_connection(TokioIo::new(stream), service_fn(origin_response)).await;
+            });
+        }
+    });
+    (port, handshakes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn later_connections_to_an_origin_resume_its_session() {
+    let authority = FakeAuthority::new();
+    let (port, handshakes) = recording_origin(authority.server("site.example", false, &[b"http/1.1"])).await;
+    let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    for _ in 0..2 {
+        let roots = core.device_roots(&authority, true);
+        let stream = core.tls(roots, "site.example", port, &[b"http/1.1"]).await.unwrap();
+        assert!(is_ours(&stream), "expected: an inspected connection");
+        // The origin's tickets arrive with its first answer.
+        let response = http1(stream).await.send_request(get("/hello", "empty")).await.unwrap();
+        assert_eq!(text(response).await, format!("/hello for site.example:{port}"));
+    }
+    let kinds = handshakes.lock().unwrap().clone();
+    assert_eq!(
+        kinds,
+        [Some(HandshakeKind::Full), Some(HandshakeKind::Resumed)],
+        "expected: a full handshake and then a resumed one"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn origins_that_ask_for_a_client_certificate_are_not_inspected() {
+    let authority = FakeAuthority::new();
+    let mut roots = RootCertStore::empty();
+    roots.add(authority.der.clone()).unwrap();
+    let roots = Arc::new(roots);
+    // A resumed TLS 1.2 session skips the question, so both versions count.
+    let versions = [&rustls::version::TLS12, &rustls::version::TLS13];
+    for (version, is_required) in versions.into_iter().flat_map(|v| [(v, false), (v, true)]) {
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone(), provider());
+        let verifier = if is_required { verifier } else { verifier.allow_unauthenticated() };
+        let plain = authority.server("site.example", false, &[b"http/1.1"]);
+        let mut config = ServerConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_client_cert_verifier(verifier.build().unwrap())
+            .with_cert_resolver(plain.cert_resolver.clone());
+        config.alpn_protocols = plain.alpn_protocols.clone();
+        let port = origin(Some(Arc::new(config))).await;
+        let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+        for connection in 1..=3 {
+            // The device has the certificate that the origin asks for.
+            let key = KeyPair::generate().unwrap();
+            let params = CertificateParams::new(vec!["device.example".to_owned()]).unwrap();
+            let certificate = params.signed_by(&key, &authority.issuer).unwrap();
+            let config = ClientConfig::builder_with_provider(provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(core.device_roots(&authority, true))
+                .with_client_auth_cert(
+                    vec![certificate.der().clone()],
+                    PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+                )
+                .unwrap();
+            let (status, stream) = core.tunnel("site.example", port).await;
+            assert_eq!(status, 200);
+            let name = ServerName::try_from("site.example").unwrap();
+            let stream = TlsConnector::from(Arc::new(config)).connect(name, stream).await.unwrap();
+            let case = format!("{:?}, required: {is_required}, connection {connection}", version.version);
+            assert!(!is_ours(&stream), "{case} was inspected");
+            let response = http1(stream).await.send_request(get("/hello", "empty")).await.unwrap();
+            assert_eq!(text(response).await, "/hello for site.example", "{case}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_during_the_handshake_is_no_refusal() {
+    let authority = FakeAuthority::new();
+    let port = origin(Some(authority.server("site.example", false, &[]))).await;
+    let hosts = [("site.example", Action::Inspect), ("other.example", Action::Inspect)];
+    let mut core = FakeCore::start(&authority, &hosts, |_| {}).await;
+    let other = origin(Some(authority.server("other.example", false, &[]))).await;
+
+    let (_, mut stream) = core.tunnel("site.example", port).await;
+    let config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth();
+    let name = ServerName::try_from("site.example").unwrap();
+    let mut hello = Vec::new();
+    rustls::ClientConnection::new(Arc::new(config), name).unwrap().write_tls(&mut hello).unwrap();
+    stream.write_all(&hello).await.unwrap();
+    // Closing with data unread resets the connection.
+    stream.peek(&mut [0]).await.unwrap();
+    drop(stream);
+
+    let roots = core.device_roots(&authority, false);
+    assert!(core.tls(roots, "other.example", other, &[]).await.is_err());
+    match core.next_event().await {
+        ToCore::HandshakeFailed { host, .. } => assert_eq!(host, "other.example", "the refusing host"),
+        other => panic!("expected: HandshakeFailed | received: {other:?}"),
+    }
 }

@@ -270,7 +270,7 @@ fn handle(shared: &Shared, request: &Request<Incoming>) -> Response<Body> {
     }
 }
 
-async fn serve_http(shared: Arc<Shared>, stream: impl AsyncRead + AsyncWrite + Unpin) {
+pub async fn serve_http(shared: Arc<Shared>, stream: impl AsyncRead + AsyncWrite + Unpin) {
     let service = service_fn(move |request| {
         let shared = shared.clone();
         async move { Ok::<_, Infallible>(handle(&shared, &request)) }
@@ -281,10 +281,6 @@ async fn serve_http(shared: Arc<Shared>, stream: impl AsyncRead + AsyncWrite + U
         .header_read_timeout(TIMEOUT)
         .serve_connection(TokioIo::new(stream), service);
     activity.until_idle(2 * TIMEOUT, std::pin::pin!(serve)).await;
-}
-
-pub async fn serve(shared: Arc<Shared>, stream: TcpStream) {
-    serve_http(shared, stream).await;
 }
 
 /// The HTTPS side of the trust test, with a certificate for the address the
