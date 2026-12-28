@@ -273,6 +273,8 @@ export interface ListenerStatus {
 export interface LogConfig {
   /** Store clients as their network instead of their address. */
   anonymize: boolean;
+  /** Domains, with their subdomains, and addresses that never get an entry. */
+  exclude: string[];
   /** Record full URLs of inspected requests. Off unless chosen explicitly. */
   full_urls: boolean;
   queries: LogMode;

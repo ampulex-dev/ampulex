@@ -16,7 +16,7 @@ use block::{Block, Entry, Kind, Wanted};
 use disk::DiskLog;
 use memory::{Minute, Recent};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
@@ -85,10 +85,39 @@ struct Totals {
     upstream_us: AtomicU64,
 }
 
-#[derive(Clone, Copy)]
 struct Settings {
     mode: LogMode,
+    /// Lowercase, without a trailing dot. Addresses as the proxy reports them.
+    exclude: HashSet<String>,
     anonymize: bool,
+}
+
+impl Settings {
+    fn new(config: &Config) -> Self {
+        let log = &config.log;
+        let normalize = |name: &String| match name.parse::<IpAddr>() {
+            Ok(address) => address.to_canonical().to_string(),
+            Err(_) => tipiti_policy::normalize_host(name),
+        };
+        let exclude = log.exclude.iter().map(normalize).collect();
+        Self { mode: log.queries, exclude, anonymize: log.anonymize }
+    }
+
+    /// Whether a query or connection gets an entry.
+    fn wants(&self, outcome: Outcome, name: &str) -> bool {
+        let is_wanted = match self.mode {
+            LogMode::All => true,
+            LogMode::Blocked => outcome == Outcome::Blocked,
+            LogMode::Off => false,
+        };
+        is_wanted && !self.is_excluded(name)
+    }
+
+    fn is_excluded(&self, name: &str) -> bool {
+        let mut names =
+            std::iter::successors(Some(name), |name| name.split_once('.').map(|(_, parent)| parent));
+        !self.exclude.is_empty() && names.any(|name| self.exclude.contains(name))
+    }
 }
 
 pub struct Journal {
@@ -119,7 +148,7 @@ impl Journal {
         let disk = DiskLog::open(directory, config.limits.log_disk.bytes());
         Arc::new(Self {
             totals: Totals::default(),
-            settings: Mutex::new(Settings { mode: config.log.queries, anonymize: config.log.anonymize }),
+            settings: Mutex::new(Settings::new(config)),
             recent: Mutex::new(Recent::new(config.limits.log_memory.as_usize(), disk.last_id())),
             seen: Mutex::default(),
             live: broadcast::channel(256).0,
@@ -129,7 +158,8 @@ impl Journal {
 
     /// Does not wait for the disk: files change at the next [`Self::flush`].
     pub fn configure(&self, config: &Config) {
-        *lock(&self.settings) = Settings { mode: config.log.queries, anonymize: config.log.anonymize };
+        let settings = Settings::new(config);
+        *lock(&self.settings) = settings;
         lock(&self.recent).set_limit(config.limits.log_memory.as_usize());
         self.disk.set_limit(config.limits.log_disk.bytes());
     }
@@ -195,8 +225,7 @@ impl Journal {
 
     #[cfg(feature = "proxy")]
     pub fn proxy(&self, event: ProxyEntry) {
-        let mode = lock(&self.settings).mode;
-        if mode == LogMode::Off || mode == LogMode::Blocked && event.outcome != Outcome::Blocked {
+        if !lock(&self.settings).wants(event.outcome, &event.host) {
             return;
         }
         self.store(Entry {
@@ -364,12 +393,18 @@ impl Observer for Journal {
             slot.blocked += u32::from(blocked);
             slot.cached += u32::from(matches!(event.outcome, Outcome::Cached | Outcome::Stale));
         }
-        let mode = lock(&self.settings).mode;
-        if mode == LogMode::Off || mode == LogMode::Blocked && !blocked {
-            return;
-        }
+        let matched = event.matched.as_str();
+        let is_reason_excluded = {
+            let settings = lock(&self.settings);
+            if !settings.wants(event.outcome, event.name.as_str()) {
+                return;
+            }
+            settings.is_excluded(matched)
+        };
         let filter = event.filter;
-        let reason = filter.policy.reason(&filter.rules, event.verdict, event.matched.as_str());
+        let reason = filter.policy.reason(&filter.rules, event.verdict, matched);
+        // The rule would name the excluded alias of another name.
+        let reason = reason.filter(|_| !is_reason_excluded);
         self.store(Entry {
             client: event.client,
             device: filter.policy.device_name(event.who),

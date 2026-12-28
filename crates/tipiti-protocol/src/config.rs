@@ -200,6 +200,8 @@ config_types! {
     #[serde(default)]
     pub struct LogConfig {
         pub queries: LogMode,
+        /// Domains, with their subdomains, and addresses that never get an entry.
+        pub exclude: Vec<String>,
         /// Store clients as their network instead of their address.
         pub anonymize: bool,
         /// Record full URLs of inspected requests. Off unless chosen explicitly.
@@ -483,7 +485,7 @@ impl Default for LimitsConfig {
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { queries: LogMode::All, anonymize: false, full_urls: false }
+        Self { queries: LogMode::All, exclude: Vec::new(), anonymize: false, full_urls: false }
     }
 }
 
@@ -763,6 +765,12 @@ impl Config {
         }
         for (n, host) in self.panel.hosts.iter().enumerate() {
             i.check(format!("panel.hosts[{n}]"), host_name(host));
+        }
+        for (n, name) in self.log.exclude.iter().enumerate() {
+            // Connections of the proxy without a name have the address instead.
+            if name.parse::<IpAddr>().is_err() {
+                i.check(format!("log.exclude[{n}]"), host_name(name));
+            }
         }
         i.at_least("panel.session_hours", self.panel.session_hours, 1);
         if self.proxy.default_level == Level::Inspect {
@@ -1112,6 +1120,14 @@ mod tests {
         config.limits.log_disk = ByteSize(MIN_LOG_DISK.0 - 1);
         config.proxy.body_buffer = ByteSize(MIN_BODY_BUFFER.0 - 1);
         assert_eq!(issue_paths(&config), ["limits.dns_cache", "limits.log_disk", "proxy.body_buffer"]);
+    }
+
+    #[test]
+    fn names_left_out_of_the_log_are_checked() {
+        let mut config = Config::default();
+        config.log.exclude =
+            ["bank.example", "https://bank.example/", "192.0.2.1", "2001:db8::1"].map(String::from).into();
+        assert_eq!(issue_paths(&config), ["log.exclude[1]"]);
     }
 
     #[test]

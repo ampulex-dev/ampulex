@@ -602,6 +602,90 @@ fn stats_cover_the_requested_time() {
 }
 
 #[test]
+fn names_left_out_of_the_log_still_count() {
+    let mut test = TestJournal::new("exclude", |c| {
+        c.log.exclude = ["Bank.example.", "localhost", "192.0.2.1", "2001:DB8:0::1"].map(String::from).into();
+        c.filter.rules = vec!["||bank.example^".into(), "||ads.example^".into()];
+        c.limits.log_disk = ByteSize::mib(1);
+    });
+    let policy = tipiti_policy::PolicyEngine::new(&test.config);
+    let filter = tipiti_dns::Filter { rules: policy.domain_rules(Arc::default()), policy, enabled: true };
+    let mut live = test.journal.subscribe();
+    let client = IpAddr::from([10, 0, 0, 7]);
+    let query = |journal: &Journal, name: &str, matched: &str| {
+        let (parsed, matched): (wire::Name, wire::Name) = (name.parse().unwrap(), matched.parse().unwrap());
+        journal.query(&Event {
+            client,
+            who: filter.policy.identify(client, None),
+            name: &parsed,
+            qtype: 1,
+            outcome: Outcome::Blocked,
+            code: 0,
+            duration: std::time::Duration::ZERO,
+            upstream: None,
+            verdict: filter.decide(filter.policy.identify(client, None), matched.as_bytes()),
+            matched: &matched,
+            filter: &filter,
+        });
+    };
+    let report = |journal: &Journal, name: &str| {
+        query(journal, name, name);
+        #[cfg(feature = "proxy")]
+        journal.proxy(ProxyEntry {
+            client,
+            device: None,
+            host: name.into(),
+            kind: ProxyKind::Tls,
+            outcome: Outcome::Passed,
+            duration_us: 1,
+            reason: None,
+            url: None,
+        });
+    };
+    let names = ["bank.example", "www.bank.example", "localhost", "mybank.example", "example"];
+    for name in names {
+        report(&test.journal, name);
+    }
+    let kinds = if cfg!(feature = "proxy") { 2 } else { 1 };
+    let mut expected = [["example"; 2], ["mybank.example"; 2]].map(|names| names[..kinds].to_vec()).concat();
+    assert_eq!(test.all(QueryFilter::default()), expected);
+    test.journal.flush();
+    expected.reverse();
+    assert_eq!(test.on_disk(), expected);
+    let shown: Vec<_> =
+        std::iter::from_fn(|| live.try_recv().ok()).map(|entry| entry.domain.clone()).collect();
+    assert_eq!(shown, expected, "in open panels");
+    let counters = test.journal.counters();
+    assert_eq!((counters.queries, counters.blocked), (5, 5), "all queries count");
+    assert_eq!(test.journal.seen()[0].1.queries, 5, "for the device, too");
+
+    test.config.log.exclude.clear();
+    test.journal.configure(&test.config);
+    report(&test.journal, "bank.example");
+    assert_eq!(test.all(QueryFilter::default())[0], "bank.example", "after the name was removed");
+
+    test.config.log.exclude = vec!["bank.example".into()];
+    test.journal.configure(&test.config);
+    for (alias, rule) in [("x.bank.example", None), ("x.ads.example", Some("||ads.example^"))] {
+        query(&test.journal, "shop.example", alias);
+        let entry = test.journal.queries(&QueryFilter { limit: 1, ..Default::default() }).entries.remove(0);
+        assert_eq!(
+            (&*entry.domain, entry.reason.as_ref().map(|r| &*r.rule)),
+            ("shop.example", rule),
+            "{alias}"
+        );
+    }
+    #[cfg(feature = "proxy")]
+    for address in ["192.0.2.1", "2001:db8::1"] {
+        test.config.log.exclude = vec![address.into()];
+        test.journal.configure(&test.config);
+        let settings = lock(&test.journal.settings);
+        assert!(!settings.wants(Outcome::Passed, address), "{address} gets an entry");
+        assert!(settings.wants(Outcome::Passed, "2.0.2.1"));
+    }
+}
+
+#[test]
 fn entries_come_back_as_they_were_reported() {
     let test = TestJournal::new("fields", |c| {
         c.filter.rules = vec!["||ads.example^".into()];
