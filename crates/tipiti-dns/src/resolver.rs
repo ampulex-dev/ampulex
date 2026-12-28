@@ -1,7 +1,7 @@
 //! The path of one query: access, local names, policy, cache, upstreams.
 
 use crate::{
-    cache::{Cache, Key, Question, RETRY_WAITING_AFTER, STALE_AFTER, STALE_TTL},
+    cache::{Cache, Generation, Key, Question, RETRY_WAITING_AFTER, STALE_AFTER, STALE_TTL},
     health::mix,
     limiter::Limiter,
     transport::{Resources, random},
@@ -38,6 +38,11 @@ const PRIVATE_RELAY: [&str; 2] = ["mask.icloud.com", "mask-h2.icloud.com"];
 /// Those of an upstream would lead them past this one.
 const RESOLVER_INFO: &str = "resolver.arpa";
 const LOCAL_TTL: u32 = 300;
+/// How long a failed resolution answers the same question, so that a broken
+/// name does not reach the upstreams again and again (RFC 9520).
+const FAILURE_MEMORY: Duration = Duration::from_secs(5);
+/// Failures remembered at once; about 300 KiB at most.
+const FAILURE_LIMIT: usize = 1024;
 
 /// Policy and rules always change together, because rules index the policies.
 pub struct Filter {
@@ -256,6 +261,28 @@ struct Delivery<'a> {
     upstream: Option<&'a str>,
 }
 
+/// What is going on, or went wrong a moment ago, for each question.
+#[derive(Default)]
+struct Flights {
+    running: HashMap<Key, Announcement>,
+    /// When resolutions failed. Here, they need no lock of their own.
+    failed: HashMap<Key, tokio::time::Instant>,
+}
+
+impl Flights {
+    fn has_failed(&self, key: &[u8]) -> bool {
+        !self.failed.is_empty() && self.failed.get(key).is_some_and(|since| since.elapsed() < FAILURE_MEMORY)
+    }
+
+    fn remember_failure(&mut self, key: Key) {
+        // Starting over is cheap, and they would be forgotten soon anyway.
+        if self.failed.len() >= FAILURE_LIMIT {
+            self.failed.clear();
+        }
+        self.failed.insert(key, tokio::time::Instant::now());
+    }
+}
+
 type FlightResult = Result<Landed, ResolveError>;
 /// Announces the result to the queries that joined.
 type Announcement = watch::Receiver<Option<FlightResult>>;
@@ -294,6 +321,8 @@ impl Drop for OwnFlight {
 enum Flight {
     Own(OwnFlight),
     Joined(Announcement),
+    /// The same question failed a moment ago.
+    Failed,
 }
 
 impl Flight {
@@ -304,6 +333,7 @@ impl Flight {
             Self::Joined(mut announcement) => {
                 announcement.wait_for(Option::is_some).await.ok().and_then(|result| (*result).clone())
             }
+            Self::Failed => None,
         }
     }
 }
@@ -374,7 +404,7 @@ pub struct Resolver {
     filter: ArcSwap<Filter>,
     neighbors: ArcSwap<HashMap<IpAddr, [u8; 6]>>,
     cache: Cache,
-    flights: Mutex<HashMap<Key, Announcement>>,
+    flights: Mutex<Flights>,
     inflight: AtomicU32,
     /// Client queries waiting for a flight; several can wait for one.
     waiting: AtomicU32,
@@ -383,6 +413,8 @@ pub struct Resolver {
     /// When the main pool and its fallback last failed to give any answer.
     /// `None` after the next one.
     outage: Mutex<Option<tokio::time::Instant>>,
+    /// Resolutions of the main pool that an upstream replied to.
+    replies: AtomicU64,
     limiter: Limiter,
     /// Unix seconds until which blocking is paused; 0 when it is not.
     paused_until: AtomicU64,
@@ -422,6 +454,7 @@ impl Resolver {
             waiting: AtomicU32::new(0),
             had_burst: AtomicBool::new(false),
             outage: Mutex::default(),
+            replies: AtomicU64::new(0),
             limiter: Limiter::default(),
             paused_until: AtomicU64::new(0),
             started: Instant::now(),
@@ -438,7 +471,7 @@ impl Resolver {
         self.cache.resize(config.limits.dns_cache.as_usize());
         // Routes and TTL limits shape what is stored, so answers that the old
         // settings still bring must not get in either.
-        self.cache.clear();
+        self.flush_cache();
         Ok(())
     }
 
@@ -487,6 +520,9 @@ impl Resolver {
 
     pub fn flush_cache(&self) {
         self.cache.clear();
+        // After the cache, which counts the clearing: a resolution that ends
+        // now sees the count or has its failure removed here.
+        self.flights.lock().unwrap_or_else(PoisonError::into_inner).failed.clear();
     }
 
     pub fn inflight(&self) -> u32 {
@@ -691,6 +727,10 @@ impl Resolver {
         } else {
             self.fly(settings, &question, asked_upstream, asked.client, is_cached)
         };
+        if matches!(flight, Some(Flight::Failed)) {
+            self.fail(filter, &asked, verdict, out);
+            return Step::Reply;
+        }
         // A flight that is dropped goes on and refreshes the answer.
         let flight = flight.filter(|_| !is_cached || !self.is_outage(settings, resolved));
         let Some(flight) = flight else {
@@ -749,34 +789,50 @@ impl Resolver {
         let query = query();
         let (pool, fallback) = settings.destination(&query)?;
         let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(announcement) = flights.get(question.as_key()) {
+        if let Some(announcement) = flights.running.get(question.as_key()) {
             return Some(Flight::Joined(announcement.clone()));
         }
-        if flights.len() >= settings.inflight_limit as usize {
+        // An expired answer is better than a remembered failure.
+        if !is_cached && flights.has_failed(question.as_key()) {
+            return Some(Flight::Failed);
+        }
+        if flights.running.len() >= settings.inflight_limit as usize {
             return None;
         }
         let key = Key::from(question);
         let (sender, receiver) = watch::channel(None);
-        flights.insert(key.clone(), receiver);
-        self.inflight.store(flights.len() as u32, Ordering::Relaxed);
+        flights.running.insert(key.clone(), receiver);
+        self.inflight.store(flights.running.len() as u32, Ordering::Relaxed);
         drop(flights);
         // An answer under settings that were just replaced is not for the cache.
         // `configure` replaces them before it clears, so ask in the other order.
         let generation = self.cache.generation();
         let is_current = Arc::ptr_eq(settings, &self.settings.load());
-        let guard = FlightGuard { resolver: self.clone(), key };
+        let mut guard = FlightGuard { resolver: self.clone(), key, failed: None };
         let settings = settings.clone();
         let client_hash = client_hash(client);
         Some(Flight::Own(OwnFlight(Some(Box::pin(async move {
             let upstreams = &settings.upstreams;
+            let replies = guard.resolver.replies.load(Ordering::Relaxed);
             let result =
                 upstreams.resolve(pool, fallback, &query, client_hash, settings.limits, is_cached).await;
             // Other pools may serve only a part of the network that is down.
             if pool == 0 {
                 let is_unreachable = matches!(result, Err(ResolveError::Exhausted));
-                *guard.resolver.outage.lock().unwrap_or_else(PoisonError::into_inner) =
-                    is_unreachable.then(tokio::time::Instant::now);
+                let mut outage = guard.resolver.outage.lock().unwrap_or_else(PoisonError::into_inner);
+                if !is_unreachable {
+                    guard.resolver.replies.fetch_add(1, Ordering::Relaxed);
+                    *outage = None;
+                } else if guard.resolver.replies.load(Ordering::Relaxed) == replies {
+                    // Otherwise only this name got no reply, not the network.
+                    *outage = Some(tokio::time::Instant::now());
+                }
             }
+            let has_failed = match &result {
+                Ok(resolved) => resolved.answer.code == rcode::SERVFAIL,
+                Err(error) => *error == ResolveError::Bogus,
+            };
+            guard.failed = (has_failed && is_current && !is_cached).then_some(generation);
             let result = match result {
                 Ok(resolved) => {
                     let Answer { ref message, code, has_cname, .. } = resolved.answer;
@@ -1069,13 +1125,18 @@ fn write_blocked(settings: &Settings, out: &mut Vec<u8>, request: &[u8], query: 
 struct FlightGuard {
     resolver: Arc<Resolver>,
     key: Key,
+    /// Set when the resolution failed and that is worth remembering.
+    failed: Option<Generation>,
 }
 
 impl Drop for FlightGuard {
     fn drop(&mut self) {
         let mut flights = self.resolver.flights.lock().unwrap_or_else(PoisonError::into_inner);
-        flights.remove(&self.key);
-        self.resolver.inflight.store(flights.len() as u32, Ordering::Relaxed);
+        flights.running.remove(&self.key);
+        self.resolver.inflight.store(flights.running.len() as u32, Ordering::Relaxed);
+        if self.failed == Some(self.resolver.cache.generation()) {
+            flights.remember_failure(self.key.clone());
+        }
     }
 }
 
@@ -1377,6 +1438,100 @@ mod tests {
         assert_eq!(bench.address("four.com").await, "10.0.0.1");
         assert_eq!(bench.last_outcome(), Outcome::Cached);
         assert_eq!(bench.address("five.com").await, "10.0.0.1", "slow, but the outage is over");
+    }
+
+    /// How long a query for a name without a copy takes to fail while the main
+    /// upstream is silent. A known outage cuts this short.
+    async fn silent_failure(bench: &Bench, name: &str) -> Duration {
+        bench.main.set(Behavior::Silent);
+        let started = tokio::time::Instant::now();
+        assert_eq!(bench.ask(name, qtype::A).await.code, rcode::SERVFAIL, "{name}");
+        started.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upstream_that_refuses_is_no_outage() {
+        let bench = bench(|_| {});
+        bench.main.set(Behavior::Code { code: rcode::REFUSED, after_ms: 10 });
+        assert_eq!(bench.ask("refused.com", qtype::A).await.code, rcode::SERVFAIL);
+        let waited = silent_failure(&bench, "other.com").await;
+        assert!(waited > Duration::from_secs(1), "failed after {waited:?} | expected: the whole timeout");
+    }
+
+    /// The fallback of the main pool can be a server here, which refuses public
+    /// names while the internet connection is down.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusing_fallback_does_not_hide_an_outage() {
+        let bench = bench(|c| {
+            c.dns.route = vec![RouteConfig {
+                domains: vec!["com".into()],
+                pool: "main".into(),
+                fallback: Some("router".into()),
+            }];
+        });
+        bench.router.set(Behavior::Code { code: rcode::REFUSED, after_ms: 10 });
+        silent_failure(&bench, "one.com").await;
+        assert_eq!(silent_failure(&bench, "two.com").await, STALE_AFTER, "in a known outage");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_that_alone_gets_no_answer_is_no_outage() {
+        let bench = bench(|_| {});
+        bench.main.set(Behavior::Silent);
+        let meanwhile = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            bench.main.set(Behavior::Reply { after_ms: 10 });
+            assert_eq!(bench.address("fine.com").await, "10.0.0.1");
+        };
+        tokio::join!(bench.ask("broken.com", qtype::A), meanwhile);
+        let waited = silent_failure(&bench, "other.com").await;
+        assert!(waited > Duration::from_secs(1), "failed after {waited:?} | expected: the whole timeout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_are_remembered_for_a_moment() {
+        for behavior in [Behavior::Code { code: rcode::SERVFAIL, after_ms: 10 }, Behavior::Bogus] {
+            let bench = bench(|_| {});
+            bench.main.set(behavior);
+            for _ in 0..3 {
+                assert_eq!(bench.ask("broken.com", qtype::A).await.code, rcode::SERVFAIL);
+            }
+            assert_eq!(bench.resolver.addresses("broken.com").await.len(), 0);
+            // One for each type: the lookup of the server also asks for AAAA.
+            assert_eq!(bench.main.received(), 2, "queries to an upstream that says {behavior:?}");
+            bench.main.set(Behavior::Reply { after_ms: 10 });
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert_eq!(bench.address("broken.com").await, "10.0.0.1", "after {behavior:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remembered_failures_are_limited_and_flushed() {
+        let bench = bench(|_| {});
+        let mut flights = Flights::default();
+        for n in 0..=FAILURE_LIMIT {
+            let query = Query::new(format!("{n}.com").parse().unwrap(), qtype::A);
+            flights.remember_failure(Key::from(&Question::new(&query)));
+            assert!(flights.failed.len() <= FAILURE_LIMIT, "{} remembered", flights.failed.len());
+            assert!(flights.has_failed(Question::new(&query).as_key()), "the newest, {n}");
+        }
+
+        bench.main.set(Behavior::Bogus);
+        bench.ask("broken.com", qtype::A).await;
+        bench.resolver.flush_cache();
+        bench.ask("broken.com", qtype::A).await;
+        assert_eq!(bench.main.received(), 2, "queries after a flush");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_is_not_remembered_over_an_expired_answer() {
+        let bench = bench(|_| {});
+        bench.ask("example.com", qtype::A).await;
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        bench.main.set(Behavior::Bogus);
+        assert_eq!(bench.ask("example.com", qtype::A).await.code, rcode::SERVFAIL);
+        bench.main.set(Behavior::Reply { after_ms: 10 });
+        assert_eq!(bench.address("example.com").await, "10.0.0.1", "right after the upstream is fine");
     }
 
     /// The proxy and list downloads look names up in the same cache.
@@ -1920,8 +2075,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn nobody_joins_a_finished_resolution() {
         let bench = bench(|_| {});
-        // An answer that is not cached, so only the table could serve it again.
-        bench.main.set(Behavior::Code { code: rcode::SERVFAIL, after_ms: 10 });
+        // A reply that leaves nothing behind, so only the table could serve it again.
+        bench.main.set(Behavior::Code { code: rcode::REFUSED, after_ms: 10 });
         let (owner, joined) = (bench.begin("example.com"), bench.begin("example.com"));
         let later = async {
             assert_eq!(bench.finish(joined).await.code, rcode::SERVFAIL);
