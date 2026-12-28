@@ -56,7 +56,7 @@ Tipiti includes a few scriptlets: `set-constant`, `abort-on-property-read`, `abo
 `addEventListener-defuser`, `remove-attr`, `remove-class` and `set-cookie`, with their usual short names. For uBlock
 Origin's set, which is GPL-3.0 code of its own authors, put a resource file in the JSON format of Brave's
 [adblock-rust](https://github.com/brave/adblock-rust) at `/var/lib/tipiti/resources.json`. Its entries win over the
-included ones.
+included ones. A file that cannot be read is left out, and the log says where it is wrong.
 
 ## Transparent mode
 

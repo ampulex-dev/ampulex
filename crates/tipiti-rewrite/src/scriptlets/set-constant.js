@@ -16,6 +16,8 @@ function tipitiSetConstant(path, text) {
   const isNumber = /^-?\d{1,5}$/.test(text);
   if (!isNumber && !Object.hasOwn(constants, text)) return;
   const value = isNumber ? Number(text) : constants[text];
+  // Functions carry properties too, such as the settings of a library.
+  const isHolder = (value) => value !== null && (typeof value === "object" || typeof value === "function");
   const define = (owner, keys) => {
     const [key, ...rest] = keys;
     if (rest.length === 0) {
@@ -25,7 +27,7 @@ function tipitiSetConstant(path, text) {
       return;
     }
     let current = owner[key];
-    if (current !== null && (typeof current === "object" || typeof current === "function")) {
+    if (isHolder(current)) {
       define(current, rest);
       return;
     }
@@ -36,7 +38,7 @@ function tipitiSetConstant(path, text) {
       get: () => current,
       set(next) {
         current = next;
-        if (next !== null && typeof next === "object") define(next, rest);
+        if (isHolder(next)) define(next, rest);
       },
     });
   };
