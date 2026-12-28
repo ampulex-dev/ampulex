@@ -381,30 +381,36 @@ mod tests {
     #[test]
     fn halving_ends_with_short_pieces_after_long_ones() {
         // Different numbers of pieces, so that the halves begin at different places.
-        for (size, count) in
-            [30, 33, 36, 39, 42].into_iter().flat_map(|k| (6..=24).map(move |n| (k << 10, n)))
-        {
-            let of = |n: u64| {
-                let url = n.is_multiple_of(3).then(|| "u".repeat(size));
-                piece(&[(10 * n, Sample { url, ..Sample::default() })]).0
-            };
-            let content: Vec<u8> = (1..=count).flat_map(of).collect();
-            for before in (1..=10 * count + 5).step_by(4) {
-                let mut file = CountedFile { content: Cursor::new(content.clone()), bytes_read: 0 };
-                let mut newest = None;
-                blocks_backwards(&mut file, before, |block| {
-                    newest = Some(block.first_id);
-                    false
-                })
-                .unwrap();
-                let expected = Some((before - 1) / 10 * 10).filter(|id| *id > 0);
-                assert_eq!(
-                    newest,
-                    expected.map(|id| id.min(10 * count)),
-                    "before {before} of {count} pieces, {size} bytes"
-                );
+        // In threads, one for each size, because finding pieces is slow without optimization.
+        let of_size = |size: usize| {
+            for count in 6..=24_u64 {
+                let of = |n: u64| {
+                    let url = n.is_multiple_of(3).then(|| "u".repeat(size));
+                    piece(&[(10 * n, Sample { url, ..Sample::default() })]).0
+                };
+                let content: Vec<u8> = (1..=count).flat_map(of).collect();
+                for before in (1..=10 * count + 5).step_by(4) {
+                    let mut file = CountedFile { content: Cursor::new(content.clone()), bytes_read: 0 };
+                    let mut newest = None;
+                    blocks_backwards(&mut file, before, |block| {
+                        newest = Some(block.first_id);
+                        false
+                    })
+                    .unwrap();
+                    let expected = Some((before - 1) / 10 * 10).filter(|id| *id > 0);
+                    assert_eq!(
+                        newest,
+                        expected.map(|id| id.min(10 * count)),
+                        "before {before} of {count} pieces, {size} bytes"
+                    );
+                }
             }
-        }
+        };
+        std::thread::scope(|scope| {
+            for size in [30, 33, 36, 39, 42] {
+                scope.spawn(move || of_size(size << 10));
+            }
+        });
     }
 
     #[test]

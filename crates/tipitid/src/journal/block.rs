@@ -796,34 +796,44 @@ mod tests {
     /// the log may be wrong, but nothing may panic or run forever.
     #[test]
     fn damaged_blocks_do_no_harm() {
+        const WORKERS: u64 = 4;
         let mut dice = Dice(0xdead);
         let samples: Vec<_> = (0..60).map(|_| Sample::random(&mut dice, 20)).collect();
         let whole = filled(&samples).close();
-        for round in 0..20_000 {
-            let mut block = whole.clone();
-            if dice.below(3) == 0 {
-                block.bytes.truncate(dice.below(block.bytes.len() as u64 + 1) as usize);
-            }
-            for _ in 0..dice.below(6) {
-                if let Some(byte) = block.bytes.get_mut(dice.below(whole.bytes.len() as u64) as usize) {
-                    *byte = dice.pick(&[0, 1, 0x7f, 0x80, IS_LONG, IS_PLACE, 0xff, round as u8]);
+        // In threads, because 20,000 rounds take long without optimization.
+        let damage = |mut dice: Dice, first: u64| {
+            for round in (first..20_000).step_by(WORKERS as usize) {
+                let mut block = whole.clone();
+                if dice.below(3) == 0 {
+                    block.bytes.truncate(dice.below(block.bytes.len() as u64 + 1) as usize);
                 }
+                for _ in 0..dice.below(6) {
+                    if let Some(byte) = block.bytes.get_mut(dice.below(whole.bytes.len() as u64) as usize) {
+                        *byte = dice.pick(&[0, 1, 0x7f, 0x80, IS_LONG, IS_PLACE, 0xff, round as u8]);
+                    }
+                }
+                if dice.below(4) == 0 {
+                    block.shapes.truncate(dice.below(block.shapes.len() as u64 + 1) as usize);
+                }
+                assert!(block.entries().count() <= whole.bytes.len(), "entries without end in round {round}");
+                for (search, client) in [("", ""), ("host", "10.0.0.1")] {
+                    let filter = QueryFilter {
+                        limit: 1_000,
+                        search: search.into(),
+                        client: client.into(),
+                        ..Default::default()
+                    };
+                    block.search(&Wanted::new(&filter), u64::MAX, &mut Vec::new());
+                }
+                super::super::stats::tops(&[std::sync::Arc::new(block)], 0);
             }
-            if dice.below(4) == 0 {
-                block.shapes.truncate(dice.below(block.shapes.len() as u64 + 1) as usize);
+        };
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let damage = &damage;
+                scope.spawn(move || damage(Dice(0xdead + worker), worker));
             }
-            assert!(block.entries().count() <= whole.bytes.len(), "entries without end in round {round}");
-            for (search, client) in [("", ""), ("host", "10.0.0.1")] {
-                let filter = QueryFilter {
-                    limit: 1_000,
-                    search: search.into(),
-                    client: client.into(),
-                    ..Default::default()
-                };
-                block.search(&Wanted::new(&filter), u64::MAX, &mut Vec::new());
-            }
-            super::super::stats::tops(&[std::sync::Arc::new(block)], 0);
-        }
+        });
     }
 
     #[test]

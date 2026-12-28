@@ -30,6 +30,40 @@ fn free_port() -> u16 {
     }
 }
 
+/// Windows answers `WSAENOBUFS` now and then when it is asked for a port,
+/// although ports are free.
+const WSAENOBUFS: i32 = 10055;
+
+/// Does `open` again after that error, a few times.
+fn retry_without_buffers<T>(mut open: impl FnMut() -> std::io::Result<T>) -> T {
+    let mut attempts = 5;
+    loop {
+        match open() {
+            Ok(opened) => return opened,
+            Err(error) if error.raw_os_error() == Some(WSAENOBUFS) && attempts > 1 => attempts -= 1,
+            Err(error) => panic!("cannot open a socket: {error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_socket_is_asked_for_again_only_without_buffers() {
+    for (error, failures, expected) in
+        [(WSAENOBUFS, 4, Some(5)), (WSAENOBUFS, 5, None), (WSAENOBUFS + 1, 1, None)]
+    {
+        let mut calls = 0;
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retry_without_buffers(|| {
+                calls += 1;
+                let failed = calls <= failures;
+                if failed { Err(std::io::Error::from_raw_os_error(error)) } else { Ok(calls) }
+            })
+        }));
+        assert_eq!(opened.ok(), expected, "error {error}, {failures} times");
+    }
+}
+
 /// A DNS server that answers every A query with 192.0.2.1.
 struct FakeUpstream {
     port: u16,
@@ -188,10 +222,13 @@ impl Daemon {
             stream.read_exact(&mut buffer[..length]).unwrap();
             length
         } else {
-            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
             // Only the daemon may answer. The port may have been its own a moment
             // ago, and a late reply of an upstream would arrive here.
-            socket.connect(("127.0.0.1", port)).unwrap();
+            let socket = retry_without_buffers(|| {
+                let socket = UdpSocket::bind("127.0.0.1:0")?;
+                socket.connect(("127.0.0.1", port))?;
+                Ok(socket)
+            });
             socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             // Windows loses some local datagrams, even without Tipiti. There,
             // ask again as real clients do.
@@ -300,9 +337,16 @@ fn an_event_stream_carries_what_was_asked_for() {
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
         ["query", "status"].map(|kind| text.contains(&format!("event: {kind}\n")))
     };
-    assert_eq!(kinds(""), [true, true]);
-    assert_eq!(kinds("?only=query"), [true, false]);
-    assert_eq!(kinds("?only=status"), [false, true]);
+    // Each stream is open for seconds, so they are read at the same time.
+    let cases = [("", [true, true]), ("?only=query", [true, false]), ("?only=status", [false, true])];
+    std::thread::scope(|scope| {
+        for (parameters, expected) in cases {
+            let kinds = &kinds;
+            scope.spawn(move || {
+                assert_eq!(kinds(parameters), expected, "query and status events for {parameters:?}");
+            });
+        }
+    });
     assert_eq!(daemon.api("GET", "/events?only=all", None).status, 400);
 }
 
