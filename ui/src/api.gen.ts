@@ -151,10 +151,12 @@ export interface DnsConfig {
   block: BlockConfig;
   /** Answer IPv6 address queries with an empty result. */
   block_ipv6: boolean;
+  /** Tell Apple devices that iCloud Private Relay is not available here, because it takes their queries past this resolver. */
+  block_private_relay: boolean;
   /** Plain DNS servers used only to find encrypted upstreams by name. */
   bootstrap: string[];
   cache: CacheConfig;
-  /** Tell Firefox and iCloud Private Relay to keep using this resolver. */
+  /** Tell Firefox to keep using this resolver. */
   keep_browsers_local: boolean;
   /** Names that stay local unless a route or record covers them. */
   local_names: string[];

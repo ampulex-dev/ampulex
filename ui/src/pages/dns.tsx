@@ -167,8 +167,13 @@ export function Dns() {
       <Card title="Names">
         <Toggle
           path="dns.keep_browsers_local"
-          label="Keep browsers on this server"
-          help="Tells Firefox and iCloud Private Relay not to switch to their own DNS."
+          label="Keep Firefox on this server"
+          help="Tells it not to switch to its own DNS."
+        />
+        <Toggle
+          path="dns.block_private_relay"
+          label="Turn off iCloud Private Relay"
+          help="Apple devices that use it are not filtered in Safari. They say that it is not available in this network."
         />
         <Toggle
           path="dns.block_ipv6"

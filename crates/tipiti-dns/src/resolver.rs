@@ -31,8 +31,9 @@ use tipiti_protocol::{
 use tokio::{sync::watch, time::timeout};
 
 /// Names that ask whether this network filters DNS. Answering "no such name"
-/// keeps the browser or system on this resolver.
-const CANARIES: [&str; 3] = ["use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com"];
+/// keeps Firefox or an Apple device on this resolver.
+const FIREFOX_CANARY: &str = "use-application-dns.net";
+const PRIVATE_RELAY: [&str; 2] = ["mask.icloud.com", "mask-h2.icloud.com"];
 /// Clients ask here for the encrypted endpoints of their resolver (RFC 9462).
 /// Those of an upstream would lead them past this one.
 const RESOLVER_INFO: &str = "resolver.arpa";
@@ -91,7 +92,8 @@ struct Settings {
     stale: u32,
     prefetch: bool,
     block_ipv6: bool,
-    canaries: bool,
+    keep_browsers_local: bool,
+    block_private_relay: bool,
     rebind_protection: bool,
     rebind_exceptions: HashSet<String>,
     block_mode: BlockMode,
@@ -129,7 +131,8 @@ impl Settings {
             stale: dns.cache.stale,
             prefetch: dns.cache.prefetch,
             block_ipv6: dns.block_ipv6,
-            canaries: dns.keep_browsers_local,
+            keep_browsers_local: dns.keep_browsers_local,
+            block_private_relay: dns.block_private_relay,
             rebind_protection: dns.rebind_protection,
             rebind_exceptions: dns.rebind_exceptions.iter().map(|n| lower(n)).collect(),
             block_mode: dns.block.mode,
@@ -602,7 +605,9 @@ impl Resolver {
         {
             return local(rcode::NOERROR, LocalData::Name(target), LOCAL_TTL);
         }
-        if settings.canaries && CANARIES.contains(&name) {
+        if settings.keep_browsers_local && name == FIREFOX_CANARY
+            || settings.block_private_relay && PRIVATE_RELAY.contains(&name)
+        {
             return local(rcode::NXDOMAIN, LocalData::Empty, LOCAL_TTL);
         }
         if suffixes(name).any(|suffix| suffix == RESOLVER_INFO) && settings.route(name).is_none() {
@@ -1503,6 +1508,22 @@ mod tests {
 
         bench.main.set(Behavior::Records(&[(qtype::A, &[9, 9, 9, 9])]));
         assert_eq!(bench.address("public.com").await, "9.9.9.9");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_and_private_relay_have_settings_of_their_own() {
+        for (firefox, relay) in [(true, true), (true, false), (false, true), (false, false)] {
+            let bench = bench(|c| {
+                c.dns.keep_browsers_local = firefox;
+                c.dns.block_private_relay = relay;
+            });
+            for (name, is_refused) in
+                [(FIREFOX_CANARY, firefox), (PRIVATE_RELAY[0], relay), (PRIVATE_RELAY[1], relay)]
+            {
+                let expected = if is_refused { rcode::NXDOMAIN } else { rcode::NOERROR };
+                assert_eq!(bench.ask(name, qtype::A).await.code, expected, "{name}, {firefox}, {relay}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

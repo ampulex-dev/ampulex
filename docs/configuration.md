@@ -24,6 +24,7 @@ timeout_ms = 5000
 local_names = ["lan", "local", "internal", "home.arpa", "localhost", "onion", "invalid", "test"]
 block_ipv6 = false
 keep_browsers_local = true
+block_private_relay = true
 rebind_protection = false
 rebind_exceptions = []
 route = []
@@ -173,6 +174,10 @@ fallback = "none"
 name = "*.apps.lan"
 value = "192.168.1.3"
 ```
+
+**Services with their own DNS** ask the network first. `dns.keep_browsers_local` keeps Firefox on Tipiti, unless its user
+turned on DNS over HTTPS. `dns.block_private_relay` tells Apple devices that iCloud Private Relay is not available. With
+`false`, those that use it are no longer filtered in Safari.
 
 **`dns.rebind_protection`** refuses public names that lead to an address of the local network, with which a web page could
 reach your router or other devices (DNS rebinding). It is off by default, because some services use such names on purpose:
