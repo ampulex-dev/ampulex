@@ -1,5 +1,5 @@
 use crate::{
-    parse::{Rule, is_domain_rule, parse_line},
+    parse::{PARSER_REVISION, Rule, is_domain_rule, parse_line},
     set::{
         CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, KEY_BITS, Keys, LAST_KEY, MAGIC, PRECEDENCE,
         SECTIONS, VERSION, bucket, combo_size, directory_size, name_hash, rest_size, scope_key,
@@ -17,6 +17,9 @@ use xxhash_rust::xxh3::Xxh3;
 
 /// Longer lines are never domain rules.
 const MAX_LINE: usize = 4096;
+/// A list may cancel this many rules. Others count as skipped, so that they
+/// cannot take memory that nobody planned for. Real lists cancel a few.
+const MAX_CANCELLED: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ListCount {
@@ -556,6 +559,9 @@ pub fn url_hash_of_nothing() -> u64 {
 /// without keeping them.
 pub fn inspect_list(reader: impl BufRead) -> io::Result<Inspection> {
     let (mut domain_hash, mut url_hash) = (Xxh3::new(), Xxh3::new());
+    // Another parser finds other rules in the same lines. Without this, a list
+    // that loses a line which the earlier one ignored would look unchanged.
+    domain_hash.update(&PARSER_REVISION.to_le_bytes());
     let count = read_rules(
         reader,
         |_| {},
@@ -605,6 +611,7 @@ fn read_rules(
     let mut count = ListCount::default();
     let mut line = Vec::new();
     let (mut is_page, mut has_other_rules) = (None, false);
+    let mut cancelled = 0;
     loop {
         line.clear();
         if read_line(&mut reader, &mut line, |bytes| see(Piece::Excess(bytes)))? == 0 {
@@ -618,13 +625,20 @@ fn read_rules(
         }
         let mut has_domains = false;
         let text = std::str::from_utf8(&line).map_or_else(|_| String::from_utf8_lossy(&line), Cow::Borrowed);
+        let mut is_excess = false;
         let understood = line.len() < MAX_LINE
             && matches!(text, Cow::Borrowed(_))
             && parse_line(&text, |rule| {
+                cancelled += usize::from(rule.cancels);
+                is_excess = rule.cancels && cancelled > MAX_CANCELLED;
+                if is_excess {
+                    return;
+                }
                 emit(rule);
                 has_domains = true;
                 count.domains += u64::from(!rule.cancels);
-            });
+            })
+            && !is_excess;
         count.skipped += u64::from(!understood);
         see(Piece::Line { text: &text, has_domains });
     }
@@ -761,6 +775,17 @@ mod tests {
         }
         let set = compiler.build().unwrap();
         assert_eq!((rule(&set, "a.com", ALL), set.len()), (None, 1));
+    }
+
+    /// Each takes memory until its list is complete, but is no domain that the
+    /// estimates count.
+    #[test]
+    fn a_list_can_cancel_only_so_many_rules() {
+        let cancelled: String = (0..MAX_CANCELLED + 5).map(|n| format!("||a{n}.com^$badfilter\n")).collect();
+        let count = inspect_list(cancelled.as_bytes()).unwrap().count;
+        assert_eq!((count.domains, count.skipped), (0, 5));
+        let set = compile(&[&format!("{cancelled}||a0.com^\n||a{MAX_CANCELLED}.com^\n")]);
+        assert_eq!(set.len(), 1, "the rule that nothing could cancel any more");
     }
 
     #[test]

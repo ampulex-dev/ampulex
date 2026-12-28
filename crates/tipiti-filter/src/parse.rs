@@ -168,15 +168,19 @@ fn parse_adblock<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
         None => (false, line),
     };
     let (pattern, options) = body.split_once('$').unwrap_or((body, ""));
-    let (mut important, mut cancels) = (false, false);
+    let (mut important, mut cancels, mut has_ignored) = (false, false, false);
     for option in options.split(',').filter(|o| !o.is_empty()) {
         match option {
             "important" => important = true,
             "badfilter" => cancels = true,
-            "all" | "document" | "doc" => {}
+            "all" | "document" | "doc" => has_ignored = true,
             // Options such as `third-party` depend on the request, which DNS cannot see.
             _ => return false,
         }
+    }
+    // It cancels a rule with the same options, and here all of them look alike.
+    if cancels && has_ignored {
+        return false;
     }
     let (mut scope, domain) = match pattern.strip_prefix("||") {
         Some(rest) => (Scope::Suffix, rest),
@@ -310,7 +314,9 @@ mod tests {
                 assert_eq!(received, [Rule { cancels: true, ..rule }], "{line:?}");
             });
         }
-        assert_eq!(parse("||a.com^$third-party,badfilter"), (false, vec![]), "a rule that DNS never had");
+        for line in ["||a.com^$third-party,badfilter", "||a.com^$all,badfilter", "||a.com^$badfilter,doc"] {
+            assert_eq!(parse(line), (false, vec![]), "{line:?} cancels another rule than ||a.com^");
+        }
     }
 
     #[test]
