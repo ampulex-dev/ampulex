@@ -84,8 +84,11 @@ config_types! {
         pub local_names: Vec<String>,
         /// Answer IPv6 address queries with an empty result.
         pub block_ipv6: bool,
-        /// Tell Firefox and iCloud Private Relay to keep using this resolver.
+        /// Tell Firefox to keep using this resolver.
         pub keep_browsers_local: bool,
+        /// Tell Apple devices that iCloud Private Relay is not available here,
+        /// because it takes their queries past this resolver.
+        pub block_private_relay: bool,
         /// Refuse public names that lead to addresses of the local network.
         pub rebind_protection: bool,
         /// Domains, with their subdomains, that `rebind_protection` leaves
@@ -403,6 +406,7 @@ impl Default for DnsConfig {
             ]),
             block_ipv6: false,
             keep_browsers_local: true,
+            block_private_relay: true,
             rebind_protection: false,
             rebind_exceptions: Vec::new(),
             cache: CacheConfig::default(),
