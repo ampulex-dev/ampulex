@@ -58,6 +58,8 @@ start() {
 cleanup() {
     [ -z "$supervisor" ] || kill "$supervisor" 2>/dev/null || true
     for ns in client router origin; do ip netns pids "$ns" | xargs -r kill 2>/dev/null || true; ip netns del "$ns" || true; done
+    wait
+    rm -rf "$work" || true
 }
 trap cleanup EXIT
 

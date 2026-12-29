@@ -8,7 +8,8 @@
 // old content: the direct visit is the reference, and bench/sites-rendered.json
 // only records which sites worked. Fails when one of those is broken now.
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -134,6 +135,11 @@ try {
     console.log(failed ? `worked before: ${lost.join(", ")}` : "no regression against the record");
   }
 } finally {
-  daemon.kill();
+  // A signal that ended it leaves no exit code.
+  if (daemon.exitCode === null && daemon.signalCode === null) {
+    daemon.kill();
+    await once(daemon, "exit");
+  }
+  rmSync(work, { recursive: true, force: true });
 }
 process.exit(failed ? 1 : 0);
