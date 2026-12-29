@@ -38,6 +38,11 @@ use tokio_rustls::TlsAcceptor;
 
 const INTERFACE_INTERVAL: Duration = Duration::from_secs(15);
 const NEIGHBOR_INTERVAL: Duration = Duration::from_secs(30);
+/// The least time between two runs of periodic work that is asked to run early,
+/// such as reading the neighbor table again for clients that are not in it.
+const EARLY_PAUSE: Duration = Duration::from_secs(1);
+/// Changes of interfaces come in groups, and one look covers them.
+const INTERFACE_SETTLE: Duration = Duration::from_millis(500);
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 /// How often the files of the panel certificate are looked at.
@@ -161,6 +166,15 @@ fn rule_warnings(config: &Config) -> Arc<[String]> {
     rules
         .filter_map(|rule| Some(format!("The rule {rule:?} has no effect | expected: {}", expected(rule)?)))
         .collect()
+}
+
+/// A configuration that is ready to be applied.
+struct Prepared {
+    new: Arc<Document>,
+    access_rules: Access,
+    certificate: Certificate,
+    filter: Filter,
+    ignored_rules: Arc<[String]>,
 }
 
 impl From<ConfigError> for ApiFailure {
@@ -357,16 +371,20 @@ impl App {
 
     async fn apply_now(
         self: &Arc<Self>,
-        change: impl FnOnce(&Document) -> Result<Document, ConfigError>,
+        change: impl FnOnce(&Document) -> Result<Document, ConfigError> + Send + 'static,
         save: bool,
     ) -> ApiResult<Applied> {
         let mut services = self.services.lock().await;
         let old = read(&self.document);
-        let new = Arc::new(change(&old)?);
+        // With many rules or devices this takes long, and DNS uses this thread.
+        // The lock stays held, so saves keep their order.
+        let prepared = {
+            let (app, old) = (self.clone(), old.clone());
+            tokio::task::spawn_blocking(move || app.prepare(change(&old)?))
+        };
+        let Prepared { new, access_rules, certificate, filter, ignored_rules } =
+            prepared.await.map_err(|error| ApiFailure::new(500, error.to_string()))??;
         let config = &*new.config;
-        let (access_rules, certificate) = self.access(config).map_err(|message| {
-            ApiFailure::invalid_config(vec![ConfigIssue { path: "panel.cert".into(), message }])
-        })?;
         let is_new_resolver = changes_resolver(&old.config, config);
         if is_new_resolver {
             self.resolver.configure(config, &resources(config)).map_err(|e| ApiFailure::new(422, e))?;
@@ -400,13 +418,12 @@ impl App {
             write(&self.certificate, certificate);
             write(&self.panel_problem, None);
         }
-        let compiled = self.resolver.filter().rules.compiled().clone();
-        self.resolver.set_filter(filter(config, compiled));
+        // Policy and rules change together.
+        self.resolver.set_filter(filter);
         self.slots.set_limit(config.limits.tcp_connections);
         self.journal.configure(config);
         let revision = new.revision();
         let restart = config.server.workers != old.config.server.workers;
-        let ignored_rules = rule_warnings(config);
         let mut warnings = ignored_rules.to_vec();
         write(&self.ignored_rules, ignored_rules);
         write(&self.document, new);
@@ -418,6 +435,18 @@ impl App {
             warnings.push("server.workers takes effect after a restart".into());
         }
         Ok(Applied { revision, warnings })
+    }
+
+    /// What applying `document` needs and only takes time to make. Changes
+    /// nothing, and belongs off the async threads.
+    fn prepare(&self, document: Document) -> ApiResult<Prepared> {
+        let config = &*document.config;
+        let (access_rules, certificate) = self.access(config).map_err(|message| {
+            ApiFailure::invalid_config(vec![ConfigIssue { path: "panel.cert".into(), message }])
+        })?;
+        let filter = filter(config, self.resolver.filter().rules.compiled().clone());
+        let ignored_rules = rule_warnings(config);
+        Ok(Prepared { new: Arc::new(document), access_rules, certificate, filter, ignored_rules })
     }
 
     fn listener_warnings(&self) -> Vec<String> {
@@ -434,8 +463,12 @@ impl App {
             let mut ticks = tokio::time::interval(INTERFACE_INTERVAL);
             ticks.tick().await;
             let mut certificate_checked = Instant::now();
+            let mut changes = interfaces::Changes::watch();
             loop {
-                ticks.tick().await;
+                tokio::select! {
+                    _ = ticks.tick() => {}
+                    () = changes.changed() => tokio::time::sleep(INTERFACE_SETTLE).await,
+                }
                 let mut services = app.services.lock().await;
                 let config = app.settings();
                 let retry = !app.listener_warnings().is_empty();
@@ -469,7 +502,8 @@ impl App {
                     app.resolver.set_neighbors(table);
                 }
             };
-            repeat_while_needed(&app.configured, NEIGHBOR_INTERVAL, is_needed, read).await;
+            let missed = || app.resolver.neighbor_missed();
+            repeat_while_needed(&app.configured, NEIGHBOR_INTERVAL, is_needed, read, missed).await;
         });
 
         let app = self.clone();
@@ -500,7 +534,8 @@ impl App {
                 let journal = app.journal.clone();
                 let _ = tokio::task::spawn_blocking(move || journal.expire()).await;
             };
-            repeat_while_needed(&app.configured, EXPIRY_INTERVAL, is_needed, expire).await;
+            repeat_while_needed(&app.configured, EXPIRY_INTERVAL, is_needed, expire, std::future::pending)
+                .await;
         });
 
         let app = self.clone();
@@ -522,7 +557,10 @@ impl App {
         if let Ok(Some(set)) = compiled {
             // The configuration may have changed while the lists compiled.
             let _services = self.services.lock().await;
-            self.resolver.set_filter(filter(&self.settings(), set));
+            let config = self.settings();
+            if let Ok(filter) = tokio::task::spawn_blocking(move || filter(&config, set)).await {
+                self.resolver.set_filter(filter);
+            }
         }
         // Its rules can change without the set. It ignores the same ones.
         self.proxy.rules_changed.notify_one();
@@ -584,20 +622,26 @@ impl App {
     }
 }
 
-/// Does `work` every `interval`. While it is not needed, waits for a change of
-/// the configuration instead of asking again and again.
-async fn repeat_while_needed<F: Future<Output = ()>>(
+/// Does `work` every `interval`, and after [`EARLY_PAUSE`] when it is asked
+/// `early`. While it is not needed, waits for a change of the configuration
+/// instead of asking again and again.
+async fn repeat_while_needed<F: Future<Output = ()>, E: Future<Output = ()>>(
     configured: &Notify,
     interval: Duration,
     is_needed: impl Fn() -> bool,
     work: impl Fn() -> F,
+    early: impl Fn() -> E,
 ) {
     loop {
         // Before the check, so that no change in between is missed.
         let changed = configured.notified();
         if is_needed() {
             work().await;
-            tokio::time::sleep(interval).await;
+            tokio::time::sleep(EARLY_PAUSE).await;
+            tokio::select! {
+                () = tokio::time::sleep(interval - EARLY_PAUSE) => {}
+                () = early() => {}
+            }
         } else {
             changed.await;
         }
@@ -1014,7 +1058,31 @@ mod tests {
             assert_eq!(counts(), (5, 4), "it repeats");
         };
         tokio::select! {
-            () = repeat_while_needed(&configured, NEIGHBOR_INTERVAL, needed, work) => {}
+            () = repeat_while_needed(&configured, NEIGHBOR_INTERVAL, needed, work, std::future::pending) => {}
+            () = test => {}
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_requests_are_served_once_a_second_at_most() {
+        let (configured, missed, runs) = (Notify::new(), Notify::new(), AtomicU32::new(0));
+        let work = || async {
+            runs.fetch_add(1, Ordering::Relaxed);
+        };
+        let test = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for _ in 0..50 {
+                missed.notify_one();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(runs.load(Ordering::Relaxed), 1, "runs within a second of the first");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(runs.load(Ordering::Relaxed), 2, "runs after a second with requests");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(runs.load(Ordering::Relaxed), 2, "runs without another request");
+        };
+        tokio::select! {
+            () = repeat_while_needed(&configured, NEIGHBOR_INTERVAL, || true, work, || missed.notified()) => {}
             () = test => {}
         }
     }

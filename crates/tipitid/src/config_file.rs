@@ -1,6 +1,7 @@
 //! The TOML file: loading, validation, and edits that keep comments.
 
 use std::{
+    collections::{HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -161,10 +162,14 @@ fn merge_item(existing: &mut Item, value: &Item, current: Option<&Item>) {
 fn merge_tables(old: &mut ArrayOfTables, new: &ArrayOfTables, current: Option<&ArrayOfTables>) {
     let identity = |table: &Table| ["id", "name", "domains"].iter().find_map(|key| table.get(key)).map(plain);
     let mut previous: Vec<Option<Table>> = old.iter().cloned().map(Some).collect();
+    // Where the entries of each identity are, in their order.
+    let mut places: HashMap<_, VecDeque<usize>> = HashMap::new();
+    for (index, table) in old.iter().enumerate() {
+        places.entry(identity(table)).or_default().push_back(index);
+    }
     old.clear();
     for table in new {
-        let wanted = identity(table);
-        let found = previous.iter().position(|slot| slot.as_ref().is_some_and(|t| identity(t) == wanted));
+        let found = places.get_mut(&identity(table)).and_then(VecDeque::pop_front);
         let mut entry = Table::new();
         let mut meaning = None;
         if let Some(index) = found {

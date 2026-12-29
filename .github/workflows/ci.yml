@@ -63,6 +63,7 @@ jobs:
           tests=$(cargo test --workspace --locked --no-run --message-format=json |
             jq -r 'select(.profile.test and .target.name == "tipiti_platform") | .executable')
           sudo "${tests:?expected: the tests of tipiti-platform}"
+          sudo unshare -n "$tests" --ignored
       - name: Transparent mode and privilege separation
         if: matrix.os == 'ubuntu-latest'
         run: sudo crates/tipitid/tests/gateway.sh target/debug/tipitid

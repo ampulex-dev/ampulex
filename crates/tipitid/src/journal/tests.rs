@@ -1046,6 +1046,17 @@ fn a_clock_behind_at_the_start_loses_no_counts() {
     assert_eq!(queries, 1, "queries of the last hour: {queries} | expected: 1");
 }
 
+#[test]
+fn clearing_forgets_the_ids_of_a_clock_that_was_ahead() {
+    let test = TestJournal::new("clear-ahead", |_| {});
+    let ahead = unix_micros() + 3_600_000_000;
+    lock(&test.journal.recent).last_id = ahead;
+    test.journal.clear().unwrap();
+    test.journal.store(visit("new.example").1.entry());
+    let id = lock(&test.journal.recent).last_id;
+    assert!(id <= unix_micros(), "id of an entry after clearing: {id} | expected: the time, not {ahead}");
+}
+
 /// Older entries are not all the log has then, so no count would be right.
 #[test]
 fn a_log_of_blocked_queries_restores_no_counts() {

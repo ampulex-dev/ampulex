@@ -10,7 +10,10 @@
 //! Whoever calls this needs another way for when the kernel refuses.
 
 use socket2::{Domain, Protocol, Socket, Type};
-use std::io::{self, Read};
+use std::{
+    io::{self, Read},
+    os::fd::AsRawFd,
+};
 
 /// Space for an answer. A longer one is cut off, which counts as an error.
 const ANSWER: usize = 8192;
@@ -24,6 +27,19 @@ fn invalid(what: &str) -> io::Error {
 /// Sockets do not block, because the kernel answers before `send` returns.
 pub(crate) fn open(protocol: libc::c_int) -> io::Result<Socket> {
     Socket::new(Domain::from(libc::AF_NETLINK), Type::RAW.nonblocking(), Some(Protocol::from(protocol)))
+}
+
+/// A socket that gets the messages of these groups of the routing protocol.
+pub(crate) fn subscribe(groups: u32) -> io::Result<Socket> {
+    let socket = open(libc::NETLINK_ROUTE)?;
+    // SAFETY: the address is integers, for which zero is valid.
+    let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    address.nl_groups = groups;
+    let length = size_of_val(&address) as libc::socklen_t;
+    // SAFETY: the address has the length that is passed, and lives during the call.
+    let bound = unsafe { libc::bind(socket.as_raw_fd(), (&raw const address).cast(), length) };
+    if bound == 0 { Ok(socket) } else { Err(io::Error::last_os_error()) }
 }
 
 pub(crate) fn send(socket: &Socket, message: &[u8]) -> io::Result<()> {

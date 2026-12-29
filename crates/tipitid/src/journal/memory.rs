@@ -158,6 +158,9 @@ impl Recent {
         // Also when it was empty, for [`Self::prepend`].
         self.is_gapped = true;
         while self.drop_oldest() {}
+        // Ids are times. No entry is left that a later one has to follow, so an
+        // id from a clock that was ahead does not stay.
+        self.last_id = 0;
     }
 
     /// Puts the blocks of `older`, which has the entries right before these, in
