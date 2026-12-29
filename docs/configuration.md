@@ -302,7 +302,9 @@ A policy named `default` applies to every device without one. Networks are valid
 
 ### Rules
 
-`filter.rules` and lists take the same rules. A bare name in `filter.rules` includes its subdomains.
+`filter.rules` and lists take the same rules. A bare name in `filter.rules` includes its subdomains. Lines of a hosts
+file block their names only with an address that leads nowhere, such as `0.0.0.0`, `::` or `127.0.0.1`. One with another
+address has no effect: give a name an address with `[[dns.record]]`.
 
 | Rule | Names |
 |---|---|
@@ -374,7 +376,9 @@ The log and the statistics are there again after a restart only with `limits.log
 
 `panel.tls` is `auto` (HTTPS, and plain HTTP from this machine only), `required`, or `off` behind a reverse proxy that adds
 HTTPS. `cert` and `key` are PEM files; without them Tipiti creates a certificate. A host name other than the machine's own
-addresses has to be in `panel.hosts`. Within an hour after the files of `cert` or `key` change, for example after an ACME
+addresses has to be in `panel.hosts`. A reverse proxy also has to pass on the original
+`Host` header, or every login is refused as a request from another site; nginx needs
+`proxy_set_header Host $http_host;` for that. Within an hour after the files of `cert` or `key` change, for example after an ACME
 client renewed them, Tipiti loads them without a restart; if it cannot, it keeps the previous certificate and shows a
 warning. With every setting, the `tipiti` command reaches the daemon over plain HTTP from the
 same machine; it needs the panel to be enabled.

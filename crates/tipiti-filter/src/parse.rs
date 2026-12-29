@@ -1,6 +1,7 @@
 //! Parsing of hosts files, plain domain lists, dnsmasq and Adblock syntax.
 
 use crate::{pattern::canonical, regex::size};
+use std::net::IpAddr;
 
 /// Which names a domain rule covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -74,7 +75,21 @@ pub(crate) fn is_domain(text: &str) -> bool {
 
 /// Has to grow when [`parse_line`] reads any line in another way, because sets
 /// compiled earlier then no longer have the rules of their lists.
-pub const PARSER_REVISION: u32 = 8;
+pub const PARSER_REVISION: u32 = 9;
+
+/// Whether a hosts line with this address blocks its names. Any other address
+/// asks for an answer with it, which is what `dns.record` is for.
+fn blocks(address: IpAddr) -> bool {
+    address.is_unspecified() || address.is_loopback()
+}
+
+/// Whether a hosts line gives a name an address that does not block it, so that
+/// the line has no effect.
+pub fn is_redirect(line: &str) -> bool {
+    let mut words = line.split('#').next().unwrap_or_default().split_ascii_whitespace();
+    let address = words.next().and_then(|word| word.parse().ok());
+    address.is_some_and(|address| !blocks(address)) && words.any(|name| !HOSTS_BOILERPLATE.contains(&name))
+}
 
 /// Whether a line has no rule, or only rules that apply to names.
 pub fn is_applicable(line: &str) -> bool {
@@ -130,13 +145,13 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     };
     let mut words = content.split_ascii_whitespace();
     let Some(word) = words.next() else { return true };
-    if word.parse::<std::net::IpAddr>().is_ok() {
+    if let Ok(address) = word.parse() {
         let mut valid = true;
         for domain in words {
             if HOSTS_BOILERPLATE.contains(&domain) {
                 continue;
             }
-            if is_domain(domain) {
+            if blocks(address) && is_domain(domain) {
                 emit(Rule { domain, scope: Scope::Exact, allow: false, important: false, cancels: false });
             } else {
                 valid = false;
@@ -174,7 +189,7 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
 /// as a pattern it would match in the middle of any URL.
 pub fn is_domain_rule(line: &str) -> bool {
     let line = line.trim();
-    let is_address = |text: &str| text.parse::<std::net::IpAddr>().is_ok();
+    let is_address = |text: &str| text.parse::<IpAddr>().is_ok();
     if let Some((address, _)) = line.split_once(char::is_whitespace) {
         return is_address(address);
     }
@@ -424,6 +439,27 @@ mod tests {
             "|",
         ] {
             assert_eq!(parse(line), (false, vec![]), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn hosts_lines_block_only_with_an_address_that_leads_nowhere() {
+        for (line, blocked, redirects) in [
+            ("0.0.0.0 ads.example", 1, false),
+            (":: ads.example", 1, false),
+            ("127.0.0.2 ads.example", 1, false),
+            ("::1 ads.example", 1, false),
+            ("192.168.1.10 nas.example # note", 0, true),
+            ("2001:db8::1 nas.example", 0, true),
+            ("255.255.255.255 broadcasthost", 0, false),
+            ("192.168.1.10 # nas.example", 0, false),
+        ] {
+            let (understood, rules) = parse(line);
+            assert_eq!(
+                (understood, rules.len(), is_redirect(line)),
+                (!redirects, blocked, redirects),
+                "{line:?}"
+            );
         }
     }
 

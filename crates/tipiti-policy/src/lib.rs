@@ -280,7 +280,8 @@ impl PolicyEngine {
         for line in self.custom_rules.iter() {
             parse_line(line, |rule| {
                 // A bare name typed by a person means the whole domain.
-                let typed_name = rule.scope == Scope::Exact && line.trim() == rule.domain;
+                let written = line.split('#').next().unwrap_or_default().trim();
+                let typed_name = rule.scope == Scope::Exact && written == rule.domain;
                 custom
                     .add_rule(0, Rule { scope: if typed_name { Scope::Suffix } else { rule.scope }, ..rule });
             });
@@ -396,6 +397,7 @@ mod tests {
         config.proxy.enabled = true;
         config.proxy.exclude = vec!["private.example".into()];
         config.filter.rules = vec!["@@||fine.ads.com^".into(), "typed.com".into(), "-typed.".into()];
+        config.filter.rules.push("noted.com  # why".into());
         config.policy = vec![
             PolicyConfig {
                 name: "kids".into(),
@@ -456,6 +458,7 @@ mod tests {
         assert_eq!(decide("192.168.0.2", None, "fine.ads.com"), (false, text("custom @@||fine.ads.com^")));
         assert_eq!(decide("192.168.0.2", None, "www.typed.com"), (true, text("custom ||typed.com^")));
         assert_eq!(decide("192.168.0.2", None, "x-typed.org"), (true, text("custom -typed.")));
+        assert_eq!(decide("192.168.0.2", None, "www.noted.com"), (true, text("custom ||noted.com^")));
         assert_eq!(decide("192.168.0.2", tablet, "ads.com"), (false, None));
         assert_eq!(decide("192.168.0.2", tablet, "social.com"), (true, text("social ||social.com^")));
         assert_eq!(decide("192.168.0.2", tablet, "a.games.com"), (true, text("policy:kids ||games.com^")));
