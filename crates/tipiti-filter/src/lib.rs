@@ -10,5 +10,5 @@ mod set;
 pub mod url;
 
 pub use compile::{CompileError, Compiler, Inspection, ListCount, Plan, inspect_list, url_hash_of_nothing};
-pub use parse::{PARSER_REVISION, Rule, Scope, is_applicable, is_domain_rule, parse_line};
+pub use parse::{PARSER_REVISION, Rule, Scope, is_applicable, is_domain_rule, is_redirect, parse_line};
 pub use set::{DomainSet, FormatError, Hit};

@@ -146,16 +146,20 @@ fn filter(config: &Config, compiled: Arc<DomainSet>) -> Filter {
 }
 
 /// Own rules that do nothing. The proxy knows more kinds of rules, so with it
-/// this cannot tell. Parses every rule, so call it only for new settings.
+/// this cannot tell for most. Parses every rule, so call it only for new settings.
 fn rule_warnings(config: &Config) -> Arc<[String]> {
-    if config.proxy.enabled {
-        return Arc::default();
-    }
-    let ignored = config.filter.rules.iter().filter(|rule| !tipiti_filter::is_applicable(rule));
-    ignored
-        .map(|rule| {
-            format!("The rule {rule:?} has no effect | expected: a rule for names, such as ||example.com^")
-        })
+    let expected = |rule: &str| {
+        if tipiti_filter::is_redirect(rule) {
+            Some("an address that blocks, such as 0.0.0.0, or a [[dns.record]] entry for another")
+        } else if !config.proxy.enabled && !tipiti_filter::is_applicable(rule) {
+            Some("a rule for names, such as ||example.com^")
+        } else {
+            None
+        }
+    };
+    let rules = config.filter.rules.iter();
+    rules
+        .filter_map(|rule| Some(format!("The rule {rule:?} has no effect | expected: {}", expected(rule)?)))
         .collect()
 }
 
@@ -942,6 +946,12 @@ mod tests {
         );
         config.proxy.enabled = true;
         assert_eq!(rule_warnings(&config)[..], [""; 0], "the proxy may apply them");
+        config.filter.rules = vec!["192.168.1.10 nas.example".into()];
+        let warnings = rule_warnings(&config);
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("[[dns.record]]"),
+            "warnings: {warnings:?} | expected: one that names dns.record, also with the proxy"
+        );
     }
 
     #[test]

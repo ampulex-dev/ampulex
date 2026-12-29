@@ -521,7 +521,10 @@ async fn api<B: Backend>(
     };
     let changes = request.method() != Method::GET;
     if changes && is_cross_site(request.headers()) {
-        return Err(ApiFailure::new(403, "requests from other sites are not accepted"));
+        // Most often this is a reverse proxy that puts its own name in `Host`.
+        let message = "requests from other sites are not accepted; a reverse proxy has to pass on the \
+                       original Host header";
+        return Err(ApiFailure::new(403, message));
     }
     let identity = identify(&panel.auth, request.headers());
     if !route.public {
@@ -1022,6 +1025,14 @@ mod tests {
         let headers = format!("{cookies}\r\nx-tipiti-csrf: {}", csrf_of(&session));
         assert!(test.post(true, "/logout", &headers, "{}").await.starts_with("HTTP/1.1 200"));
         assert!(test.get(true, "/session", &cookies).await.starts_with("HTTP/1.1 401"));
+    }
+
+    #[tokio::test]
+    async fn a_login_through_a_proxy_that_changes_the_host_is_told_why() {
+        let test = TestPanel::ready("proxy-host");
+        let body = format!("{{\"password\":\"{PASSWORD}\"}}");
+        let answer = test.post(true, "/login", "\r\norigin: https://tipiti.example", &body).await;
+        assert!(answer.starts_with("HTTP/1.1 403") && answer.contains("original Host header"), "{answer}");
     }
 
     #[tokio::test]
