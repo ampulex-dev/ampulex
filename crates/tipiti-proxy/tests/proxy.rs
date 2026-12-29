@@ -1223,6 +1223,41 @@ async fn settings_change_while_running_and_the_process_ends_with_the_core() {
     assert_eq!(ended.unwrap(), Ok(()));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ca_that_cannot_be_replaced_is_told_apart_from_listener_failures() {
+    let authority = FakeAuthority::new();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap();
+    let mut core = FakeCore::start_with_ca(&authority, &[], |s| s.explicit.push(address), |_| {}).await;
+    let listening = core.report.lock().unwrap().failures.clone();
+    assert_eq!(listening.len(), 1, "failures: {listening:?} | expected: the one of {address}");
+    // A file where the new authority would be written makes that fail.
+    std::fs::write(core.directory.join("next.tmp"), "in the way").unwrap();
+    core.to_proxy.send(ToProxy::RotateCa).unwrap();
+    let event = core.next_event().await;
+    assert!(matches!(&event, ToCore::CaNotReplaced(e) if e.contains("next.tmp")), "received: {event:?}");
+    tokio::time::sleep(tipiti_proxy::REPORT_INTERVAL * 2).await;
+    assert_eq!(core.report.lock().unwrap().failures, listening, "failures after the CA was not replaced");
+}
+
+#[tokio::test]
+async fn a_listener_that_failed_is_tried_again() {
+    let authority = FakeAuthority::new();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap();
+    let mut core = FakeCore::start_with_ca(&authority, &[], |s| s.explicit.push(address), |_| {}).await;
+    assert_eq!(core.report.lock().unwrap().failures.len(), 1, "expected: a failure for {address}");
+    drop(taken);
+    // The time until the next try need not really pass.
+    tokio::time::pause();
+    tokio::time::advance(tipiti_proxy::LISTEN_RETRY).await;
+    tokio::time::resume();
+    core.wait("no failure", |r| r.failures.is_empty()).await;
+    for address in [address, core.proxy] {
+        TcpStream::connect(address).await.unwrap_or_else(|e| panic!("{address}: {e}"));
+    }
+}
+
 /// The head of an HTTP/1 request, or `None` at the end of the connection.
 async fn request_head(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<String> {
     let mut head = Vec::new();

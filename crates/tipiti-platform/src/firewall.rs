@@ -107,6 +107,8 @@ table {TABLE} {{
   chain quic {{
     type filter hook forward priority filter; policy accept;
     iifname != @active return
+    ip daddr {{ {LOCAL_V4} }} return
+    ip6 daddr {{ {LOCAL_V6} }} return
     meta l4proto != udp return
     udp dport != 443 return
 "
@@ -265,6 +267,22 @@ mod tests {
             "active { \"br-lan\" }",
         ] {
             assert!(script.contains(expected), "expected: {expected} | received:\n{script}");
+        }
+    }
+
+    /// TCP to local networks is left alone, so their QUIC is too.
+    #[test]
+    fn local_networks_are_left_alone_for_tcp_and_quic() {
+        let script = script(&plan()).unwrap();
+        for chain in ["chain connections", "chain quic"] {
+            let rules = script.split(chain).nth(1).unwrap().split("  }\n").next().unwrap();
+            let first_device = rules.find("saddr").unwrap();
+            for exception in
+                [format!("ip daddr {{ {LOCAL_V4} }} return"), format!("ip6 daddr {{ {LOCAL_V6} }} return")]
+            {
+                let is_first = rules.find(&exception).is_some_and(|at| at < first_device);
+                assert!(is_first, "{chain} | expected before the devices: {exception} | received:\n{rules}");
+            }
         }
     }
 

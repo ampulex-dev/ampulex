@@ -15,6 +15,22 @@ pub struct BindFailure {
     pub error: io::Error,
 }
 
+/// What Linux answers without IPv6 (`EAFNOSUPPORT`), which has no [`io::ErrorKind`].
+const NO_ADDRESS_FAMILY: i32 = 97;
+
+impl BindFailure {
+    /// Whether an address that only stands for "IPv6, too" does not exist
+    /// because IPv6 is off: `localhost` includes `::1`, and `::` stands for all.
+    /// A specific address that is missing is a failure like any other.
+    pub fn is_missing_loopback(&self) -> bool {
+        let is_missing =
+            matches!(self.error.kind(), io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported)
+                || self.error.raw_os_error() == Some(NO_ADDRESS_FAMILY);
+        let ip = self.address.ip();
+        self.address.is_ipv6() && (ip.is_loopback() || ip.is_unspecified()) && is_missing
+    }
+}
+
 /// Running listeners of one service, keyed by address.
 #[derive(Default)]
 pub struct Listeners {
@@ -182,6 +198,26 @@ mod tests {
 
     async fn free_port() -> u16 {
         TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn only_a_loopback_that_ipv6_would_add_can_be_missing() {
+        use io::ErrorKind::{AddrInUse, AddrNotAvailable, Unsupported};
+        let failed = |address: &str, error: io::Error| {
+            BindFailure { address: address.parse().unwrap(), error }.is_missing_loopback()
+        };
+        for (address, error, expected) in [
+            ("[::1]:53", io::Error::from(AddrNotAvailable), true),
+            ("[::]:53", io::Error::from(Unsupported), true),
+            ("[::1]:53", io::Error::from_raw_os_error(NO_ADDRESS_FAMILY), true),
+            ("[::1]:53", io::Error::from(AddrInUse), false),
+            ("127.0.0.1:53", io::Error::from(AddrNotAvailable), false),
+            ("[fd00::1]:53", io::Error::from(AddrNotAvailable), false),
+            ("[fd00::1]:53", io::Error::from_raw_os_error(NO_ADDRESS_FAMILY), false),
+        ] {
+            let case = format!("{address}: {error}");
+            assert_eq!(failed(address, error), expected, "ignored, {case}");
+        }
     }
 
     #[tokio::test]
