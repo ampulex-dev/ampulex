@@ -542,6 +542,235 @@ fn only_changes_of_dns_settings_empty_the_cache() {
     assert!(!warnings().contains("has no effect"), "{}", warnings());
 }
 
+type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+/// Connects to a port of this machine as `localhost`, trusting only the
+/// certificate in `pem`. `None` when nothing listens or another one is shown.
+fn tls(port: u16, pem: &[u8], protocol: &[u8]) -> Option<TlsStream> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(pem).unwrap()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![protocol.to_vec()];
+    let socket = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let client = rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap();
+    let mut stream = rustls::StreamOwned::new(client, socket);
+    stream.conn.complete_io(&mut stream.sock).ok()?;
+    Some(stream)
+}
+
+/// The addresses that DNS over TLS gives for `name`.
+fn over_tls(port: u16, pem: &[u8], name: &str) -> Vec<IpAddr> {
+    let mut stream = tls(port, pem, b"dot").expect("a TLS connection");
+    let query = Query::new(name.parse().unwrap(), qtype::A);
+    let request = query.encode(7, false);
+    stream.write_all(&(request.len() as u16).to_be_bytes()).unwrap();
+    stream.write_all(&request).unwrap();
+    let mut length = [0; 2];
+    stream.read_exact(&mut length).unwrap();
+    let mut reply = vec![0; usize::from(u16::from_be_bytes(length))];
+    stream.read_exact(&mut reply).unwrap();
+    let limits = TtlLimits { min: 0, max: u32::MAX, negative: u32::MAX };
+    Answer::parse(&reply, &query, limits).unwrap().addresses()
+}
+
+#[test]
+fn encrypted_dns_is_turned_on_and_off_without_a_restart() {
+    let upstream = FakeUpstream::start();
+    let (tls_port, https_port) = (free_port(), free_port());
+    let ports = format!("[dns.encrypted]\ntls_port = {tls_port}\nhttps_port = {https_port}\n");
+    let daemon = Daemon::start(&upstream, &ports);
+    for port in [tls_port, https_port] {
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "port {port} while off");
+    }
+    let edit = |change: &dyn Fn(&mut Value)| {
+        let mut document = daemon.api("GET", "/config", None).json();
+        change(&mut document["config"]["dns"]["encrypted"]);
+        daemon.api("PUT", "/config", Some(&document))
+    };
+    let listeners = || daemon.api("GET", "/status", None).json()["listeners"].to_string();
+
+    let reply = edit(&|c| c["tls"] = json!(true));
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(listeners().contains("DNS (TLS)"), "{}", listeners());
+    let generated = fs::read(daemon.directory.join("data/panel-tls.pem")).unwrap();
+    let address: IpAddr = "192.0.2.1".parse().unwrap();
+    assert_eq!(over_tls(tls_port, &generated, "example.com"), [address]);
+    // The same policy as over UDP.
+    assert_eq!(over_tls(tls_port, &generated, "ads.example"), ["0.0.0.0".parse::<IpAddr>().unwrap()]);
+
+    let reply = edit(&|c| c["https"] = json!(true));
+    if cfg!(feature = "https") {
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let mut stream = tls(https_port, &generated, b"http/1.1").expect("a TLS connection");
+        let request = Query::new("example.com".parse().unwrap(), qtype::A).encode(7, false);
+        let head = format!(
+            "POST /dns-query HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
+             content-type: application/dns-message\r\ncontent-length: {}\r\n\r\n",
+            request.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&request).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&response));
+    } else {
+        assert_eq!(reply.status, 422, "{}", reply.body);
+        assert_eq!(reply.json()["issues"][0]["path"], "dns.encrypted.https");
+    }
+
+    // A port that another program has changes nothing.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken_port = taken.local_addr().unwrap().port();
+    let refused = edit(&|c| c["tls_port"] = json!(taken_port));
+    assert_eq!(
+        (refused.status, &refused.json()["issues"][0]["path"]),
+        (422, &json!("dns.encrypted.tls_port"))
+    );
+    assert_eq!(over_tls(tls_port, &generated, "example.com"), [address]);
+
+    // A certificate of its own, and then a renewed one in the same file.
+    let own = daemon.directory.join("own.pem");
+    let write_own = || {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let pem = made.signing_key.serialize_pem() + &made.cert.pem();
+        fs::write(&own, &pem).unwrap();
+        pem.into_bytes()
+    };
+    let first = write_own();
+    let reply = edit(&|c| {
+        c["cert"] = json!(own.display().to_string());
+        c["key"] = json!(own.display().to_string());
+    });
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(over_tls(tls_port, &first, "example.com"), [address]);
+    let renewed = write_own();
+    assert_eq!(daemon.api("POST", "/config/reload", None).status, 200);
+    assert_eq!(over_tls(tls_port, &renewed, "example.com"), [address]);
+    assert!(tls(tls_port, &first, b"dot").is_none(), "the certificate from before");
+
+    // Open connections must not outlive the listener.
+    let mut held = vec![tls(tls_port, &renewed, b"dot").expect("a TLS connection")];
+    if cfg!(feature = "https") {
+        held.push(tls(https_port, &renewed, b"h2").expect("a TLS connection"));
+    }
+    let reply = edit(&|c| {
+        c["tls"] = json!(false);
+        c["https"] = json!(false);
+    });
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    for stream in &mut held {
+        let mut rest = Vec::new();
+        let end = stream.read_to_end(&mut rest);
+        let is_open = end.as_ref().is_err_and(|e| {
+            matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        });
+        assert!(!is_open, "connection: open after turning it off | expected: closed");
+    }
+    for port in [tls_port, https_port] {
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "port {port} after turning it off");
+    }
+    assert!(!listeners().contains("DNS (TLS)"), "{}", listeners());
+}
+
+/// Saves a changed configuration through the panel on `port`.
+fn save(daemon: &Daemon, port: u16, change: impl FnOnce(&mut Value)) -> Reply {
+    let bearer = format!("Bearer {}", daemon.token);
+    let headers = [("authorization", &*bearer)];
+    let mut document = http(port, "GET", "/api/v1/config", &headers, None).json();
+    change(&mut document["config"]);
+    http(port, "PUT", "/api/v1/config", &headers, Some(&document))
+}
+
+#[test]
+fn services_can_trade_ports_in_one_save() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    let (first, second) = (daemon.panel, free_port());
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken_port = taken.local_addr().unwrap().port();
+    // The panel moves away and DNS over TLS takes its port.
+    let moved = |c: &mut Value| {
+        c["panel"]["port"] = json!(second);
+        c["dns"]["encrypted"]["tls"] = json!(true);
+        c["dns"]["encrypted"]["tls_port"] = json!(first);
+    };
+    // When something else in the same save fails, both ports stay as they were.
+    let refused = save(&daemon, first, |c| {
+        moved(c);
+        c["dns"]["port"] = json!(taken_port);
+    });
+    assert_eq!(refused.status, 422, "{}", refused.body);
+    assert_eq!(daemon.api("GET", "/status", None).status, 200, "the panel after the refused save");
+    let reply = save(&daemon, first, moved);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let generated = fs::read(daemon.directory.join("data/panel-tls.pem")).unwrap();
+    let address: IpAddr = "192.0.2.1".parse().unwrap();
+    assert_eq!(over_tls(first, &generated, "example.com"), [address]);
+    // And the two swap back.
+    let reply = save(&daemon, second, |c| {
+        c["panel"]["port"] = json!(first);
+        c["dns"]["encrypted"]["tls_port"] = json!(second);
+    });
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(over_tls(second, &generated, "example.com"), [address]);
+    assert_eq!(daemon.api("GET", "/status", None).status, 200);
+}
+
+#[test]
+fn a_broken_certificate_does_not_block_other_settings() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, &format!("[dns.encrypted]\ntls_port = {}\n", free_port()));
+    let own = |name: &str| {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let path = daemon.directory.join(name);
+        fs::write(&path, made.signing_key.serialize_pem() + &made.cert.pem()).unwrap();
+        (path.display().to_string(), made.cert.pem().into_bytes())
+    };
+    let ((panel, _), (dns, dns_pem)) = (own("panel.pem"), own("dns.pem"));
+    let reply = save(&daemon, daemon.panel, |c| {
+        (c["panel"]["cert"], c["panel"]["key"]) = (json!(panel), json!(panel));
+        c["dns"]["encrypted"]["tls"] = json!(true);
+        (c["dns"]["encrypted"]["cert"], c["dns"]["encrypted"]["key"]) = (json!(dns), json!(dns));
+    });
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let port = daemon.api("GET", "/config", None).json()["config"]["dns"]["encrypted"]["tls_port"]
+        .as_u64()
+        .unwrap() as u16;
+
+    fs::write(&panel, "half a file").unwrap();
+    fs::write(&dns, "half a file").unwrap();
+    let reply = save(&daemon, daemon.panel, |c| c["dns"]["block_ipv6"] = json!(true));
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reload = daemon.api("POST", "/config/reload", None);
+    assert_eq!(reload.status, 200, "{}", reload.body);
+    let status = daemon.api("GET", "/status", None);
+    let printed = fs::read_to_string(daemon.directory.join("output.txt")).unwrap();
+    for expected in ["The panel cannot load", "Encrypted DNS cannot load"] {
+        for (at, reply) in [("save", &reply), ("reload", &reload), ("status", &status)] {
+            let warnings = reply.json()["warnings"].to_string();
+            assert!(warnings.contains(expected), "{at}: {warnings} | expected: {expected}");
+        }
+        assert_eq!(printed.matches(expected).count(), 1, "printed: {printed} | expected once: {expected}");
+    }
+    assert_eq!(over_tls(port, &dns_pem, "example.com").len(), 1, "the certificate from before");
+    // A change of the certificate settings is still checked.
+    for (section, path) in [("panel", "panel.cert"), ("dns", "dns.encrypted.cert")] {
+        let gone = daemon.directory.join("gone.pem").display().to_string();
+        let refused = save(&daemon, daemon.panel, |c| {
+            let target = if section == "panel" { &mut c["panel"] } else { &mut c["dns"]["encrypted"] };
+            (target["cert"], target["key"]) = (json!(gone), json!(gone));
+        });
+        assert_eq!((refused.status, &refused.json()["issues"][0]["path"]), (422, &json!(path)));
+    }
+}
+
 #[test]
 fn panel_can_require_https() {
     let upstream = FakeUpstream::start();

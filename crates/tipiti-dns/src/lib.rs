@@ -1,7 +1,10 @@
 //! The DNS engine: listeners, cache, upstream pools and transports.
 
 mod cache;
+pub mod encrypted;
 mod health;
+#[cfg(feature = "https")]
+mod https;
 mod limiter;
 pub mod resolver;
 pub mod server;

@@ -99,9 +99,25 @@ config_types! {
         pub rebind_exceptions: Vec<String>,
         pub cache: CacheConfig,
         pub block: BlockConfig,
+        pub encrypted: EncryptedConfig,
         pub pool: Vec<PoolConfig>,
         pub route: Vec<RouteConfig>,
         pub record: Vec<RecordConfig>,
+    }
+
+    /// DNS over TLS and DNS over HTTPS for clients, on the addresses of
+    /// `dns.bind`.
+    #[serde(default)]
+    pub struct EncryptedConfig {
+        /// DNS over TLS (RFC 7858).
+        pub tls: bool,
+        pub tls_port: u16,
+        /// DNS over HTTPS (RFC 8484) at `/dns-query`.
+        pub https: bool,
+        pub https_port: u16,
+        /// PEM files; the certificate of the panel is used when both are empty.
+        pub cert: String,
+        pub key: String,
     }
 
     #[serde(default)]
@@ -428,6 +444,7 @@ impl Default for DnsConfig {
             rebind_protection: false,
             rebind_exceptions: Vec::new(),
             cache: CacheConfig::default(),
+            encrypted: EncryptedConfig::default(),
             block: BlockConfig::default(),
             pool: vec![
                 PoolConfig {
@@ -501,6 +518,19 @@ impl Default for LimitsConfig {
 impl Default for LogConfig {
     fn default() -> Self {
         Self { queries: LogMode::All, keep_days: 0, exclude: Vec::new(), anonymize: false, full_urls: false }
+    }
+}
+
+impl Default for EncryptedConfig {
+    fn default() -> Self {
+        Self {
+            tls: false,
+            tls_port: 853,
+            https: false,
+            https_port: 443,
+            cert: String::new(),
+            key: String::new(),
+        }
     }
 }
 
@@ -754,6 +784,13 @@ impl Config {
 
         // Two TCP listeners on one port cannot both bind where their targets overlap.
         let mut ports: Vec<(&str, u16)> = vec![("dns.port", self.dns.port)];
+        let encrypted = &self.dns.encrypted;
+        if encrypted.tls {
+            ports.push(("dns.encrypted.tls_port", encrypted.tls_port));
+        }
+        if encrypted.https {
+            ports.push(("dns.encrypted.https_port", encrypted.https_port));
+        }
         if self.panel.enabled {
             ports.push(("panel.port", self.panel.port));
         }
@@ -775,8 +812,13 @@ impl Config {
             }
         }
 
-        if self.panel.cert.is_empty() != self.panel.key.is_empty() {
-            i.add("panel.cert", "invalid value: only one of cert and key is set | expected: both or neither");
+        for (path, cert, key) in [
+            ("panel.cert", &self.panel.cert, &self.panel.key),
+            ("dns.encrypted.cert", &encrypted.cert, &encrypted.key),
+        ] {
+            if cert.is_empty() != key.is_empty() {
+                i.add(path, "invalid value: only one of cert and key is set | expected: both or neither");
+            }
         }
         for (n, host) in self.panel.hosts.iter().enumerate() {
             i.check(format!("panel.hosts[{n}]"), host_name(host));
@@ -1185,6 +1227,24 @@ mod tests {
             issue_paths(&config),
             ["dns.pool[0].fallback", "device[0].policy", "device[0].match", "panel.port"]
         );
+    }
+
+    #[test]
+    fn encrypted_dns_is_off_and_its_ports_and_files_are_checked() {
+        let mut config = Config::default();
+        assert!(!config.dns.encrypted.tls && !config.dns.encrypted.https);
+        // Ports of services that are off are free for others.
+        config.panel.port = 443;
+        assert_eq!(config.validate(), []);
+        config.dns.encrypted.tls = true;
+        config.dns.encrypted.https = true;
+        config.dns.encrypted.tls_port = 53;
+        config.dns.encrypted.cert = "dns.pem".into();
+        assert_eq!(issue_paths(&config), ["dns.encrypted.tls_port", "panel.port", "dns.encrypted.cert"]);
+        config.dns.encrypted.tls_port = 0;
+        config.dns.encrypted.https_port = 8443;
+        config.dns.encrypted.key = "dns.key".into();
+        assert_eq!(issue_paths(&config), ["dns.encrypted.tls_port"]);
     }
 
     #[test]

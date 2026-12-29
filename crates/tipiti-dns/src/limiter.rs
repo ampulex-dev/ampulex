@@ -21,7 +21,7 @@ pub struct Limiter {
 }
 
 /// One IPv6 device can use a whole /64, so that is the unit there.
-fn key(ip: IpAddr) -> IpAddr {
+pub(crate) fn key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => IpAddr::from((u128::from(v6) & !u128::from(u64::MAX)).to_be_bytes()),
         v4 => v4,

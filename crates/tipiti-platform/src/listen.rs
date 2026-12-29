@@ -42,6 +42,19 @@ impl Listeners {
         self.active.is_empty()
     }
 
+    /// Stops the listeners that are not `wanted` any more and hold a port that
+    /// other listeners have `claimed`, so that those can take it.
+    pub async fn release(&mut self, wanted: &[SocketAddr], claimed: &[SocketAddr]) {
+        let is_given_up =
+            |old: &SocketAddr| !wanted.contains(old) && claimed.iter().any(|new| overlaps(*old, *new));
+        let given_up: Vec<_> = self.active.keys().copied().filter(is_given_up).collect();
+        for address in given_up {
+            if let Some(task) = self.active.remove(&address) {
+                stop(task).await;
+            }
+        }
+    }
+
     /// Moves to exactly the `wanted` addresses. Unchanged listeners keep
     /// running, and new ones start before old ones stop whenever the system
     /// allows it. Addresses that cannot be bound are returned.
@@ -184,6 +197,22 @@ mod tests {
         }
         assert!(listeners.apply(&[], serve).await.is_empty());
         assert!(TcpStream::connect(specific).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn gives_up_only_the_ports_that_others_take_over() {
+        let port = free_port().await;
+        let old = SocketAddr::from(([127, 0, 0, 1], port));
+        let wildcard = SocketAddr::from(([0, 0, 0, 0], port));
+        let mut listeners = Listeners::default();
+        listeners.apply(&[old], serve).await;
+        // Still wanted here, or nobody else's port.
+        listeners.release(&[old], &[wildcard]).await;
+        listeners.release(&[], &[SocketAddr::from(([127, 0, 0, 2], port))]).await;
+        assert_eq!(listeners.addresses().collect::<Vec<_>>(), [old]);
+        listeners.release(&[], &[wildcard]).await;
+        assert!(listeners.is_empty());
+        tcp(wildcard).unwrap();
     }
 
     #[tokio::test]

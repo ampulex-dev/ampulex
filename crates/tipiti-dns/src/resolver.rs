@@ -608,6 +608,23 @@ impl Resolver {
         if self.paused_seconds() > 0 { Verdict::Default } else { filter.decide(who, name) }
     }
 
+    /// Counts one unit of work against the rate limit of a client. `false`
+    /// means that none is left, which counts as a refused query.
+    fn within_rate(&self, settings: &Settings, client: IpAddr, now_ms: u64) -> bool {
+        let is_exempt = settings.rate_limit_exempt.iter().any(|network| network.contains(client));
+        let is_within = is_exempt || self.limiter.allow(client, settings.rate_limit, now_ms);
+        if !is_within {
+            self.observer.refused();
+        }
+        is_within
+    }
+
+    /// Asks the rate limit for work that is not yet a query.
+    pub(crate) fn take_token(&self, client: IpAddr) -> bool {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        self.within_rate(&self.settings.load(), client, now_ms)
+    }
+
     /// Handles a query as far as possible without waiting. Cached, local and
     /// blocked names finish here, without spawning a task.
     pub fn begin(
@@ -622,10 +639,7 @@ impl Resolver {
         let settings = self.settings.load();
         let allowed = settings.allows(client, &self.on_link.load());
         let now_ms = started.saturating_duration_since(self.started).as_millis() as u64;
-        let is_limited =
-            allowed && !settings.rate_limit_exempt.iter().any(|network| network.contains(client));
-        if is_limited && !self.limiter.allow(client, settings.rate_limit, now_ms) {
-            self.observer.refused();
+        if allowed && !self.within_rate(&settings, client, now_ms) {
             return Step::Silent;
         }
         let query = match Query::parse(request) {

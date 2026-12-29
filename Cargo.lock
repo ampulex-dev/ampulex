@@ -1633,10 +1633,14 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
+ "base64",
  "bytes",
  "h2",
  "hashbrown",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "quinn",
  "rcgen",
  "rustls",
@@ -1738,7 +1742,7 @@ dependencies = [
 name = "tipitid"
 version = "0.1.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "flate2",
  "http-body-util",

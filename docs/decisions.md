@@ -33,6 +33,15 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   proxy could not see the server name. Devices at level `dns` keep them.
 - **Discovery of encrypted resolvers** (`resolver.arpa`, RFC 9462) gets an answer without data. The upstream would name its
   own endpoints, and clients that go there are no longer filtered.
+  The same holds with Tipiti's own encrypted DNS turned on. A client that follows such a designation checks that the
+  certificate covers the address it asked, and public authorities issue none for private addresses, so devices are given
+  the name by hand.
+- **Encrypted DNS** shares the connection limits of plain DNS over TCP, and a connection over HTTPS has at most 32 streams
+  and 256 KiB of answers that its client has not taken. One that leaves an answer for 10 seconds is closed. A connection
+  costs a token of the rate limit before the TLS handshake, which can need a signature.
+  A device is known by its address, so there are no names or paths for single devices. Only `/dns-query` exists, without
+  cookies and CORS headers. An answer is padded to blocks of 468 bytes (RFC 8467) when the query was padded. Builds without
+  the default features leave out DNS over HTTPS: it adds HTTP server code, while DNS over TLS adds almost nothing.
 - **Certificates for inspected hosts use P-256**, because the proxy signs every handshake with that key and P-384 needs
   several times the work. P-256 has a strength of 128 bits, like the X25519 key exchange, and is common on public sites.
   Root and intermediate stay on P-384. The key is new at each start and never written to disk.

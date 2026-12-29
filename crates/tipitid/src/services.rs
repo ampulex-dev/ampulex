@@ -3,8 +3,11 @@
 use crate::app::App;
 use std::{io, net::SocketAddr, sync::Arc};
 use tipiti_api::{Panel, serve};
+#[cfg(feature = "https")]
+use tipiti_dns::encrypted::serve_https;
 use tipiti_dns::{
     Resolver,
+    encrypted::{Certificate, serve_tls},
     server::{TcpSlots, serve_tcp, serve_udp},
 };
 use tipiti_platform::{
@@ -21,12 +24,17 @@ use tipiti_protocol::{
 pub struct Services {
     udp: Listeners,
     tcp: Listeners,
+    tls: Listeners,
+    https: Listeners,
     panel: Listeners,
 }
 
 /// Addresses each service should use with the current interfaces.
 pub struct Plan {
     dns: Vec<SocketAddr>,
+    /// Empty while DNS over TLS or HTTPS is off.
+    tls: Vec<SocketAddr>,
+    https: Vec<SocketAddr>,
     panel: Vec<SocketAddr>,
 }
 
@@ -42,8 +50,14 @@ pub fn resolve(bind: &[String], port: u16, addresses: &[InterfaceAddress]) -> Ve
 
 pub fn plan(config: &Config, addresses: &[InterfaceAddress]) -> Plan {
     let panel = &config.panel;
+    let encrypted = &config.dns.encrypted;
+    let dns = |is_on: bool, port| {
+        if is_on { resolve(&config.dns.bind, port, addresses) } else { Vec::new() }
+    };
     Plan {
-        dns: resolve(&config.dns.bind, config.dns.port, addresses),
+        dns: dns(true, config.dns.port),
+        tls: dns(encrypted.tls, encrypted.tls_port),
+        https: dns(encrypted.https && cfg!(feature = "https"), encrypted.https_port),
         panel: if panel.enabled { resolve(&panel.bind, panel.port, addresses) } else { Vec::new() },
     }
 }
@@ -85,7 +99,8 @@ fn explain(failure: &BindFailure) -> String {
             " (ports below 1024 need extra privileges)"
         }
         io::ErrorKind::PermissionDenied => " (the system or another program reserves this port)",
-        io::ErrorKind::AddrInUse => " (another program uses this port)",
+        // Not only another program: the proxy process holds ports too.
+        io::ErrorKind::AddrInUse => " (this port is already in use)",
         _ => "",
     };
     format!("{}{hint}", failure.error)
@@ -99,16 +114,37 @@ impl Services {
         plan: &Plan,
         resolver: &Arc<Resolver>,
         slots: &Arc<TcpSlots>,
+        certificate: &Arc<Certificate>,
         panel: &Arc<Panel<App>>,
     ) -> (Vec<ListenerStatus>, Vec<ConfigIssue>) {
+        // A port can pass from one service to another in one change, so those
+        // that give one up stop first.
+        let wanted = [&plan.dns, &plan.tls, &plan.https, &plan.panel];
+        let holders = [&mut self.tcp, &mut self.tls, &mut self.https, &mut self.panel];
+        for (n, listeners) in holders.into_iter().enumerate() {
+            let others = wanted.iter().enumerate().filter(|(other, _)| *other != n);
+            let claimed: Vec<_> = others.flat_map(|(_, addresses)| addresses.iter().copied()).collect();
+            listeners.release(wanted[n], &claimed).await;
+        }
         let udp = self.udp.apply(&plan.dns, |a| serve_udp(resolver.clone(), a)).await;
         let tcp = self.tcp.apply(&plan.dns, |a| serve_tcp(resolver.clone(), slots.clone(), a)).await;
+        let secure = |a| serve_tls(resolver.clone(), slots.clone(), certificate.clone(), a);
+        let tls = self.tls.apply(&plan.tls, secure).await;
+        #[cfg(feature = "https")]
+        let https = {
+            let web = |a| serve_https(resolver.clone(), slots.clone(), certificate.clone(), a);
+            self.https.apply(&plan.https, web).await
+        };
+        #[cfg(not(feature = "https"))]
+        let https = Vec::new();
         let web = self.panel.apply(&plan.panel, |a| serve(panel.clone(), a)).await;
         let mut statuses = Vec::new();
         let mut issues = Vec::new();
         for (service, path, wanted, listeners, failures) in [
             ("DNS (UDP)", "dns.bind", &plan.dns, &self.udp, udp),
             ("DNS (TCP)", "dns.bind", &plan.dns, &self.tcp, tcp),
+            ("DNS (TLS)", "dns.encrypted.tls_port", &plan.tls, &self.tls, tls),
+            ("DNS (HTTPS)", "dns.encrypted.https_port", &plan.https, &self.https, https),
             ("Panel", "panel.bind", &plan.panel, &self.panel, web),
         ] {
             let status = |address: SocketAddr, error| ListenerStatus {
@@ -187,6 +223,17 @@ mod tests {
         let planned = plan(&config, &addresses);
         assert_eq!(planned.dns, ["127.0.0.1:53".parse().unwrap(), "[::1]:53".parse().unwrap()]);
         assert_eq!(planned.panel, ["192.168.1.5:8053".parse().unwrap()]);
+        assert!(planned.tls.is_empty() && planned.https.is_empty(), "off by default");
+        config.dns.encrypted.tls = true;
+        config.dns.encrypted.https = true;
+        let encrypted = plan(&config, &addresses);
+        assert_eq!(encrypted.tls, ["127.0.0.1:853".parse().unwrap(), "[::1]:853".parse().unwrap()]);
+        let https: &[SocketAddr] = if cfg!(feature = "https") {
+            &["127.0.0.1:443".parse().unwrap(), "[::1]:443".parse().unwrap()]
+        } else {
+            &[]
+        };
+        assert_eq!(encrypted.https, https);
         config.panel.enabled = false;
         assert!(plan(&config, &addresses).panel.is_empty());
         assert!(follows_interfaces(&config), "expected: true for a bind to an interface");

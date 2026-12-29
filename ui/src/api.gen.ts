@@ -156,6 +156,7 @@ export interface DnsConfig {
   /** Plain DNS servers used only to find encrypted upstreams by name. */
   bootstrap: string[];
   cache: CacheConfig;
+  encrypted: EncryptedConfig;
   /** Tell Firefox to keep using this resolver. */
   keep_browsers_local: boolean;
   /** Names that stay local unless a route or record covers them. */
@@ -177,6 +178,19 @@ export interface DnsConfig {
 }
 
 export type Empty = Record<string, never>;
+
+/** DNS over TLS and DNS over HTTPS for clients, on the addresses of `dns.bind`. */
+export interface EncryptedConfig {
+  /** PEM files; the certificate of the panel is used when both are empty. */
+  cert: string;
+  /** DNS over HTTPS (RFC 8484) at `/dns-query`. */
+  https: boolean;
+  https_port: number;
+  key: string;
+  /** DNS over TLS (RFC 7858). */
+  tls: boolean;
+  tls_port: number;
+}
 
 export interface EnrollConfig {
   bind: string[];
