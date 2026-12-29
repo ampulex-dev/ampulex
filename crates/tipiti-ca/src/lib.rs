@@ -56,8 +56,10 @@ pub struct Authority {
     /// when a new authority is in use.
     root_pem: String,
     fingerprint: String,
+    root_starts: OffsetDateTime,
     root_expires: OffsetDateTime,
     intermediate: CertificateDer<'static>,
+    intermediate_starts: OffsetDateTime,
     intermediate_expires: OffsetDateTime,
     issuer: Issuer<'static, KeyPair>,
     /// One key for all leaves: creating keys is slow, and separate ones would
@@ -74,12 +76,24 @@ fn failed(what: &str) -> impl Fn(rcgen::Error) -> CaError + '_ {
     move |error| format!("cannot create {what}: {error}")
 }
 
-fn read_certificate(path: &Path) -> Result<(CertificateDer<'static>, OffsetDateTime), CaError> {
+/// When a certificate starts and ends to be valid.
+type Validity = (OffsetDateTime, OffsetDateTime);
+
+/// Whether the intermediate certificate should give way to a new one: it ends
+/// soon, or it was made while the clock was ahead and is not valid yet. Under a
+/// root that is not valid either, a new one would not help the latter.
+fn is_outdated(intermediate: Validity, root: Validity, now: OffsetDateTime) -> bool {
+    let is_root_valid = root.0 <= now && now <= root.1;
+    intermediate.1 - now <= RENEW_BEFORE || (intermediate.0 > now && is_root_valid)
+}
+
+fn read_certificate(path: &Path) -> Result<(CertificateDer<'static>, Validity), CaError> {
     let invalid = |e: String| format!("cannot read {}: {e}", path.display());
     let der = CertificateDer::from_pem_file(path).map_err(|e| invalid(e.to_string()))?;
     let (_, parsed) = x509_parser::parse_x509_certificate(&der).map_err(|e| invalid(e.to_string()))?;
-    let expires = parsed.validity().not_after.to_datetime();
-    Ok((der, expires))
+    let validity = parsed.validity();
+    let validity = (validity.not_before.to_datetime(), validity.not_after.to_datetime());
+    Ok((der, validity))
 }
 
 /// Writes a certificate or key that only the owner may read.
@@ -115,17 +129,17 @@ impl Authority {
         if !directory.join(ROOT_CERT).is_file() {
             Self::create_root(directory, name)?;
         }
-        let (root, root_expires) = read_certificate(&directory.join(ROOT_CERT))?;
+        let (root, root_validity) = read_certificate(&directory.join(ROOT_CERT))?;
         let root_pem = fs::read_to_string(directory.join(ROOT_CERT))
             .map_err(|e| format!("cannot read {ROOT_CERT}: {e}"))?;
         let intermediate = read_certificate(&directory.join(INTERMEDIATE_CERT)).ok();
         let has_root_key = directory.join(ROOT_KEY).is_file();
         let is_current =
-            |(_, expires): &(_, OffsetDateTime)| *expires - OffsetDateTime::now_utc() > RENEW_BEFORE;
+            |(_, validity): &(_, Validity)| !is_outdated(*validity, root_validity, OffsetDateTime::now_utc());
         if !intermediate.as_ref().is_some_and(is_current) && has_root_key {
             Self::create_intermediate(directory, &root, name)?;
         }
-        let (intermediate, intermediate_expires) = read_certificate(&directory.join(INTERMEDIATE_CERT))
+        let (intermediate, intermediate_validity) = read_certificate(&directory.join(INTERMEDIATE_CERT))
             .map_err(|e| format!("{e}. Put {ROOT_KEY} back to create a new intermediate certificate"))?;
         let key = fs::read_to_string(directory.join(INTERMEDIATE_KEY))
             .map_err(|e| format!("cannot read {INTERMEDIATE_KEY}: {e}"))?;
@@ -138,10 +152,12 @@ impl Authority {
             fingerprint: fingerprint(&root),
             root,
             root_pem,
-            root_expires,
+            root_starts: root_validity.0,
+            root_expires: root_validity.1,
             issuer: Issuer::from_ca_cert_der(&intermediate, key).map_err(failed("the issuer"))?,
             intermediate,
-            intermediate_expires,
+            intermediate_starts: intermediate_validity.0,
+            intermediate_expires: intermediate_validity.1,
             leaf_key,
             leaf_signer,
             leaves: Mutex::default(),
@@ -232,7 +248,32 @@ impl Authority {
 
     /// Whether reopening would create a new intermediate certificate.
     pub fn needs_renewal(&self) -> bool {
-        self.intermediate_expires - OffsetDateTime::now_utc() <= RENEW_BEFORE && !self.root_is_offline()
+        let intermediate = (self.intermediate_starts, self.intermediate_expires);
+        let root = (self.root_starts, self.root_expires);
+        is_outdated(intermediate, root, OffsetDateTime::now_utc()) && !self.root_is_offline()
+    }
+
+    /// What is wrong with the authority that only the user can put right. The
+    /// root is never replaced by itself, because devices trust it.
+    pub fn problem(&self) -> Option<String> {
+        let now = OffsetDateTime::now_utc();
+        let replace = "If the clock of this server is right, replace the CA and install the new \
+                       certificate on your devices";
+        if self.root_starts > now {
+            let date = self.root_starts.date();
+            Some(format!("The root certificate of the CA is valid only from {date}. {replace}"))
+        } else if self.root_expires < now {
+            let date = self.root_expires.date();
+            Some(format!("The root certificate of the CA expired on {date}. {replace}"))
+        } else if self.intermediate_starts > now && self.root_is_offline() {
+            let date = self.intermediate_starts.date();
+            Some(format!(
+                "The intermediate certificate of the CA is valid only from {date}. Put {ROOT_KEY} \
+                 back to create a new one"
+            ))
+        } else {
+            None
+        }
     }
 
     /// Whether the user moved the root key away from this machine.
@@ -430,6 +471,54 @@ mod tests {
         let renewed = Authority::open(&directory.0, "Home").unwrap();
         assert!(!renewed.needs_renewal());
         verify(authority.root_der(), &renewed.leaf("example.com").unwrap(), "example.com").unwrap();
+    }
+
+    /// An authority made while the clock was ahead, after the clock is right.
+    #[test]
+    fn an_intermediate_from_the_future_is_renewed_under_the_same_root() {
+        let directory = TestDirectory::new("future");
+        let authority = Authority::open(&directory.0, "Home").unwrap();
+        let key = KeyPair::from_pem(&fs::read_to_string(directory.0.join(ROOT_KEY)).unwrap()).unwrap();
+        let issuer = Issuer::from_ca_cert_der(&authority.root, key).unwrap();
+        let early = KeyPair::generate().unwrap();
+        let mut params = ca_params("early".into(), 0, INTERMEDIATE_LIFETIME);
+        params.not_before = OffsetDateTime::now_utc() + DAY * 30;
+        let certificate = params.signed_by(&early, &issuer).unwrap();
+        fs::write(directory.0.join(INTERMEDIATE_CERT), certificate.pem()).unwrap();
+        fs::write(directory.0.join(INTERMEDIATE_KEY), early.serialize_pem()).unwrap();
+        let reopened = Authority::open(&directory.0, "Home").unwrap();
+        assert_eq!(reopened.fingerprint(), authority.fingerprint(), "the root stays");
+        verify(authority.root_der(), &reopened.leaf("example.com").unwrap(), "example.com")
+            .unwrap_or_else(|e| panic!("{e} | expected: a leaf that is valid now"));
+        assert_eq!(reopened.problem(), None);
+    }
+
+    #[test]
+    fn only_an_intermediate_that_a_new_one_would_fix_is_outdated() {
+        let now = OffsetDateTime::now_utc();
+        let valid = (now - DAY, now + INTERMEDIATE_LIFETIME);
+        let early = (now + DAY, now + INTERMEDIATE_LIFETIME);
+        for (intermediate, root, expected) in [
+            (valid, valid, false),
+            ((now - DAY, now + RENEW_BEFORE), valid, true),
+            (early, valid, true),
+            // The root has the same trouble, and only the user can replace it.
+            (early, early, false),
+        ] {
+            let found = is_outdated(intermediate, root, now);
+            assert_eq!(found, expected, "intermediate {intermediate:?}, root {root:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_root_key_keeps_an_intermediate_from_the_future_and_says_so() {
+        let directory = TestDirectory::new("future-offline");
+        let mut authority = Authority::open(&directory.0, "Home").unwrap();
+        authority.intermediate_starts = OffsetDateTime::now_utc() + DAY * 30;
+        assert!(authority.needs_renewal() && authority.problem().is_none(), "renewed by itself");
+        fs::remove_file(directory.0.join(ROOT_KEY)).unwrap();
+        let problem = authority.problem().unwrap_or_default();
+        assert!(!authority.needs_renewal() && problem.contains(ROOT_KEY), "problem: {problem:?}");
     }
 
     #[test]

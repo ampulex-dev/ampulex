@@ -10,6 +10,11 @@ automatic configuration address or transparent mode connect directly.
 3. On the device, open `http://<server>:8081`. The page shows how to install the certificate and enter the proxy settings,
    and tests whether the browser trusts the certificate. Compare the fingerprint with the one in the panel first.
 
+The automatic configuration sends names in `dns.local_names` and `dns.record`, and addresses of private networks, past
+the proxy, which connects neither to this server nor to other private networks. It holds those names only when it is
+asked for under an address, a name without dots or one of those names, so a website that leads its own name to this
+server (DNS rebinding) cannot read them.
+
 Inspection means that this server can read the HTTPS traffic of that device. Banks, health, government and update services
 are left out by default; add your own under **Never inspect**.
 
@@ -27,6 +32,10 @@ If one site breaks, open the entry in the query log and choose **Never inspect**
 Each installation creates its own root certificate (10 years), an intermediate (1 year, renewed 45 days before its end)
 and leaves for single hosts (14 days, in memory). The keys are in `/var/lib/tipiti-proxy`, which only the proxy's user can
 enter.
+
+A certificate made while the server's clock was ahead is not valid until that time comes. Tipiti replaces such an
+intermediate itself. It never replaces the root, because devices trust it: the panel says that the root is not valid, and
+you decide whether to replace the CA.
 
 - **Keep the root key offline.** The root signs only the intermediate, so inspection works without it:
 

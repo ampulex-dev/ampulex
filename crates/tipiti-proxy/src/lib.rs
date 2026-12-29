@@ -189,8 +189,9 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
                 return;
             }
             // The intermediate certificate ends once a year, and this process
-            // may run for longer than that.
-            if count % 3600 == 3599 && reporter.authority.load().needs_renewal() {
+            // may run for longer than that. A clock that was ahead can be set
+            // right at any time.
+            if count % 60 == 59 && reporter.authority.load().needs_renewal() {
                 reporter.renew_intermediate();
             }
             upkeep.step(&reporter);
