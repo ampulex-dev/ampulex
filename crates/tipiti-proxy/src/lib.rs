@@ -26,17 +26,31 @@ use saved::SavedRules;
 use state::Shared;
 use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tipiti_ca::Authority;
-use tipiti_platform::listen::{Listeners, ReadyListener};
-use tokio::{net::TcpStream, task::JoinHandle};
+use tipiti_platform::listen::{BindFailure, Listeners, ReadyListener};
+use tokio::{
+    net::TcpStream,
+    task::JoinHandle,
+    time::{Instant, sleep_until},
+};
 
 /// Short, because redirected traffic depends on noticing silence quickly.
 pub const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+/// How long after a failure to listen the next try comes, as for the core's own
+/// listeners. Another program may give up the port, or an address may appear.
+pub const LISTEN_RETRY: Duration = Duration::from_secs(15);
 
 impl Shared {
     fn renew_intermediate(&self) {
         let name = self.settings.load().name.clone();
         match Authority::open(&self.ca_directory, &name) {
-            Ok(authority) => self.authority.store(Arc::new(authority)),
+            // One that could not be renewed comes here every minute.
+            Ok(authority) if authority.is_same_intermediate(&self.authority.load()) => {}
+            Ok(authority) => {
+                if let Some(problem) = authority.problem() {
+                    eprintln!("tipitid: {problem}");
+                }
+                self.authority.store(Arc::new(authority));
+            }
             Err(error) => eprintln!("tipitid: cannot renew the intermediate certificate: {error}"),
         }
     }
@@ -106,21 +120,34 @@ impl Services {
             })
         });
         let test = test.await;
-        let failures = [
+        describe([
             ("Proxy", explicit),
             ("Transparent proxy", transparent),
             ("Enrollment page", enroll),
             ("Trust test", test),
-        ];
-        failures
-            .into_iter()
-            .flat_map(|(service, failures)| {
-                failures
-                    .into_iter()
-                    .map(move |f| format!("{service} cannot listen on {}: {}", f.address, f.error))
-            })
-            .collect()
+        ])
     }
+}
+
+/// The failures of each service, as the panel shows them.
+fn describe<const N: usize>(failures: [(&str, Vec<BindFailure>); N]) -> Vec<String> {
+    failures
+        .into_iter()
+        .flat_map(|(service, failures)| {
+            failures
+                .into_iter()
+                .filter(|f| !f.is_missing_loopback())
+                .map(move |f| format!("{service} cannot listen on {}: {}", f.address, f.error))
+        })
+        .collect()
+}
+
+/// Moves the listeners to the settings and notes what failed. Returns when to
+/// try again, which matters only after a failure.
+async fn listen(services: &mut Services, shared: &Arc<Shared>) -> Instant {
+    let settings = shared.settings.load_full();
+    shared.failures.store(Arc::new(services.apply(shared, &settings).await));
+    Instant::now() + LISTEN_RETRY
 }
 
 /// The message of this second: a report if it differs from the last one.
@@ -176,8 +203,7 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
         failures: Default::default(),
     });
     let mut services = Services::default();
-    let settings = shared.settings.load_full();
-    shared.failures.store(Arc::new(services.apply(&shared, &settings).await));
+    let mut retry_at = listen(&mut services, &shared).await;
 
     let reporter = shared.clone();
     tokio::spawn(async move {
@@ -201,17 +227,24 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
 
     let rules = RuleLoader::default();
     loop {
-        let message = match link::receive(&link, &mut incoming).await {
-            Ok(message) => message,
-            // The core ended or was replaced, so this process has no purpose.
-            Err(_) => return Ok(()),
+        // A message may be half read, so the same future waits through retries.
+        let receiving = link::receive(&link, &mut incoming);
+        tokio::pin!(receiving);
+        let received = loop {
+            tokio::select! {
+                received = &mut receiving => break received,
+                () = sleep_until(retry_at), if !shared.failures.load().is_empty() => {
+                    retry_at = listen(&mut services, &shared).await;
+                }
+            }
         };
+        // The core ended or was replaced, so this process has no purpose.
+        let Ok(message) = received else { return Ok(()) };
         match message {
             ToProxy::Decision { id, decision } => link.answer(id, decision),
             ToProxy::Configure(settings) => {
-                let settings = Arc::new(*settings);
-                shared.settings.store(settings.clone());
-                shared.failures.store(Arc::new(services.apply(&shared, &settings).await));
+                shared.settings.store(Arc::from(settings));
+                retry_at = listen(&mut services, &shared).await;
             }
             ToProxy::BeginRules { generation, sets, resources } => {
                 rules.begin(&shared, generation, sets, resources);
@@ -223,8 +256,9 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
                 let name = shared.settings.load().name.clone();
                 match Authority::rotate(&shared.ca_directory, &name) {
                     Ok(authority) => shared.authority.store(Arc::new(authority)),
+                    // Whoever asked waits for the new certificate or for this.
                     Err(error) => {
-                        shared.failures.store(Arc::new(vec![format!("The CA was not replaced: {error}")]))
+                        let _ = link.send(ToCore::CaNotReplaced(error)).await;
                     }
                 }
             }
@@ -235,6 +269,17 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_loopback_of_ipv6_is_no_failure() {
+        let failed = |address: &str| BindFailure {
+            address: address.parse().unwrap(),
+            error: io::ErrorKind::AddrNotAvailable.into(),
+        };
+        let found = describe([("Proxy", vec![failed("[::1]:8080"), failed("[fd00::1]:8080")])]);
+        let is_expected = found.len() == 1 && found[0].starts_with("Proxy cannot listen on [fd00::1]:8080: ");
+        assert!(is_expected, "failures: {found:?} | expected: only the one of [fd00::1]:8080");
+    }
 
     #[test]
     fn a_report_is_sent_first_and_when_it_changed() {

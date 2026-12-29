@@ -245,6 +245,8 @@ struct Wanted {
 struct State {
     connected: bool,
     error: Option<String>,
+    /// Why the last replacement of the CA failed.
+    ca_error: Option<String>,
     report: Report,
     outgoing: Option<mpsc::Sender<ToProxy>>,
     redirecting: bool,
@@ -510,8 +512,9 @@ impl ProxyModule {
         let state = lock(&self.state);
         let report = &state.report;
         let mut error = state.error.clone();
-        if error.is_none() && !report.failures.is_empty() {
-            error = Some(report.failures.join("; "));
+        if error.is_none() {
+            let problems: Vec<_> = report.failures.iter().chain(&state.ca_error).cloned().collect();
+            error = Some(problems.join("; ")).filter(|problems| !problems.is_empty());
         }
         if state.redirecting && error.is_none() {
             error = self.launcher.redirect_result().and_then(Result::err);
@@ -558,12 +561,16 @@ impl ProxyModule {
     pub async fn rotate_ca(&self) -> Result<(), String> {
         let outgoing = lock(&self.state).outgoing.clone().ok_or("the proxy is not running")?;
         let old = self.ca_pem();
+        lock(&self.state).ca_error = None;
         outgoing.send(ToProxy::RotateCa).await.map_err(|_| "the proxy is not running")?;
         // The new certificate arrives with the next report.
         for _ in 0..50 {
             if self.ca_pem() != old {
                 lock(&self.pairs.current).failures.clear();
                 return Ok(());
+            }
+            if let Some(error) = lock(&self.state).ca_error.clone() {
+                return Err(error);
             }
             sleep(Duration::from_millis(100)).await;
         }
@@ -760,6 +767,11 @@ impl ProxyModule {
                     rule: "the site asks for a client certificate".into(),
                 });
                 self.log(client, host, ProxyKind::Tls, Outcome::Passed, 0, reason, None);
+            }
+            ToCore::CaNotReplaced(error) => {
+                let error = format!("The CA was not replaced: {error}");
+                eprintln!("tipitid: {error}");
+                lock(&self.state).ca_error = Some(error);
             }
             ToCore::Blocked { client, host, rule, url } => {
                 let reason = Some(Reason { lists: vec!["url".into()], rule });
@@ -1141,14 +1153,20 @@ mod tests {
         (request.expect("a request within 20 s").unwrap(), tokio::time::Instant::now())
     }
 
-    #[tokio::test]
+    /// A running module whose supervisor is the test, once a proxy has connected.
     #[cfg(target_os = "linux")]
-    async fn each_sign_of_life_renews_the_redirection_until_the_proxy_hangs() {
-        let directory = std::env::temp_dir().join(format!("tipitid-signs-{}", std::process::id()));
-        let mut config = Config::default();
-        config.proxy.enabled = true;
-        config.transparent.enabled = true;
-        config.transparent.interfaces = vec!["br-lan".into()];
+    struct FakeProxy {
+        module: Arc<ProxyModule>,
+        stream: tokio::net::TcpStream,
+        requests: mpsc::Receiver<Request>,
+        redirect: Arc<Mutex<Option<Result<(), String>>>>,
+        directory: PathBuf,
+        _running: AbortOnDrop,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn fake_proxy(name: &str, config: Config) -> FakeProxy {
+        let directory = std::env::temp_dir().join(format!("tipitid-{name}-{}", std::process::id()));
         let journal = Journal::new(directory.join("log"), &config);
         let policy = tipiti_policy::PolicyEngine::new(&config);
         let rules = policy.domain_rules(Arc::default());
@@ -1156,25 +1174,81 @@ mod tests {
         let resources = tipiti_dns::Resources::new(Vec::new(), tipiti_dns::Resources::public_roots());
         let resolver = Resolver::new(&config, &resources, filter, journal.clone()).unwrap();
         let (requests, mut received) = mpsc::channel(16);
-        let answer = Arc::new(Mutex::new(None));
+        let redirect = Arc::new(Mutex::new(None));
         let launcher = Launcher::Supervised {
             abilities: Abilities { isolated_ca: true, firewall: true },
             requests,
             exit: Arc::default(),
-            redirect: answer.clone(),
+            redirect: redirect.clone(),
         };
         let module = ProxyModule::new(launcher, resolver, journal, &directory);
         module.configure(&config, &[]);
         let lists = Arc::new(Lists::open(directory.join("lists"), true).unwrap());
         let settings = Arc::new(config);
         let running = tokio::spawn(module.clone().run(lists, move || settings.clone()));
-        let _stop = AbortOnDrop(running);
+        let running = AbortOnDrop(running);
 
         let (Request::StartProxy { port, token, .. }, _) = next_request(&mut received).await else {
             panic!("expected: StartProxy first");
         };
-        let mut proxy = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        ipc::write(&mut proxy, &ToCore::Hello { token }).await.unwrap();
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        ipc::write(&mut stream, &ToCore::Hello { token }).await.unwrap();
+        FakeProxy { module, stream, requests: received, redirect, directory, _running: running }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn a_failed_replacement_of_the_ca_reaches_who_asked_until_one_works() {
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        let mut fake = fake_proxy("rotation", config).await;
+        let report = |pem: &str| {
+            let failures = vec!["Proxy cannot listen".to_owned()];
+            ToCore::Status(Box::new(Report { ca_pem: pem.into(), failures, ..Report::default() }))
+        };
+        ipc::write(&mut fake.stream, &report("old")).await.unwrap();
+        while fake.module.ca_pem().is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        for (answer, expected, shown) in [
+            (
+                ToCore::CaNotReplaced("disk full".into()),
+                Err("The CA was not replaced: disk full".to_owned()),
+                "Proxy cannot listen; The CA was not replaced: disk full",
+            ),
+            (report("new"), Ok(()), "Proxy cannot listen"),
+        ] {
+            let module = fake.module.clone();
+            let asking = tokio::spawn(async move { module.rotate_ca().await });
+            loop {
+                let message = ipc::read::<ToProxy>(&mut fake.stream, ipc::MAX_TO_PROXY);
+                let message = timeout(Duration::from_secs(5), message).await.expect("RotateCa").unwrap();
+                if matches!(message, ToProxy::RotateCa) {
+                    break;
+                }
+            }
+            ipc::write(&mut fake.stream, &answer).await.unwrap();
+            assert_eq!(asking.await.unwrap(), expected, "answer to who asked");
+            assert_eq!(fake.module.status().error.as_deref(), Some(shown), "in the panel");
+        }
+        let _ = std::fs::remove_dir_all(&fake.directory);
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn each_sign_of_life_renews_the_redirection_until_the_proxy_hangs() {
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        config.transparent.enabled = true;
+        config.transparent.interfaces = vec!["br-lan".into()];
+        let FakeProxy {
+            module,
+            stream: mut proxy,
+            requests: mut received,
+            redirect: answer,
+            directory,
+            _running,
+        } = fake_proxy("signs", config).await;
         let report = Report { pid: std::process::id(), rules: 3, ..Report::default() };
         ipc::write(&mut proxy, &ToCore::Status(Box::new(report))).await.unwrap();
         assert!(matches!(next_request(&mut received).await.0, Request::Redirect(_)));

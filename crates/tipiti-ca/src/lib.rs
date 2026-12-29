@@ -70,6 +70,8 @@ pub struct Authority {
     /// The same key as handshakes use it.
     leaf_signer: Arc<dyn SigningKey>,
     leaves: Mutex<HashMap<String, Leaf>>,
+    /// Why there is no new intermediate certificate, although one was due.
+    renewal_error: Option<String>,
 }
 
 fn failed(what: &str) -> impl Fn(rcgen::Error) -> CaError + '_ {
@@ -94,6 +96,21 @@ fn read_certificate(path: &Path) -> Result<(CertificateDer<'static>, Validity), 
     let validity = parsed.validity();
     let validity = (validity.not_before.to_datetime(), validity.not_after.to_datetime());
     Ok((der, validity))
+}
+
+/// Whether the certificate is the one of this key.
+fn certifies(certificate: &[u8], key: &KeyPair) -> bool {
+    x509_parser::parse_x509_certificate(certificate)
+        .is_ok_and(|(_, parsed)| *parsed.public_key().subject_public_key.data == *key.public_key_raw())
+}
+
+fn read_intermediate(directory: &Path) -> Result<(CertificateDer<'static>, Validity, KeyPair), CaError> {
+    let (certificate, validity) = read_certificate(&directory.join(INTERMEDIATE_CERT))
+        .map_err(|e| format!("{e}. Put {ROOT_KEY} back to create a new intermediate certificate"))?;
+    let key = fs::read_to_string(directory.join(INTERMEDIATE_KEY))
+        .map_err(|e| format!("cannot read {INTERMEDIATE_KEY}: {e}"))?;
+    let key = KeyPair::from_pem(&key).map_err(failed("the issuer"))?;
+    Ok((certificate, validity, key))
 }
 
 /// Writes a certificate or key that only the owner may read.
@@ -125,7 +142,7 @@ impl Authority {
     pub fn open(directory: &Path, name: &str) -> Result<Self, CaError> {
         create_private_directory(directory)
             .map_err(|e| format!("cannot create {}: {e}", directory.display()))?;
-        Self::finish_rotation(directory)?;
+        Self::finish_replacement(directory)?;
         if !directory.join(ROOT_CERT).is_file() {
             Self::create_root(directory, name)?;
         }
@@ -136,14 +153,23 @@ impl Authority {
         let has_root_key = directory.join(ROOT_KEY).is_file();
         let is_current =
             |(_, validity): &(_, Validity)| !is_outdated(*validity, root_validity, OffsetDateTime::now_utc());
-        if !intermediate.as_ref().is_some_and(is_current) && has_root_key {
-            Self::create_intermediate(directory, &root, name)?;
+        let renewal_error = if !intermediate.as_ref().is_some_and(is_current) && has_root_key {
+            Self::create_intermediate(directory, &root, name).err()
+        } else {
+            None
+        };
+        let current = read_intermediate(directory);
+        // Without a new one, the old one serves as long as it can.
+        if let Some(error) = &renewal_error {
+            let now = OffsetDateTime::now_utc();
+            let is_usable = current.as_ref().is_ok_and(|(certificate, (starts, ends), key)| {
+                *starts <= now && now <= *ends && certifies(certificate, key)
+            });
+            if !is_usable {
+                return Err(error.clone());
+            }
         }
-        let (intermediate, intermediate_validity) = read_certificate(&directory.join(INTERMEDIATE_CERT))
-            .map_err(|e| format!("{e}. Put {ROOT_KEY} back to create a new intermediate certificate"))?;
-        let key = fs::read_to_string(directory.join(INTERMEDIATE_KEY))
-            .map_err(|e| format!("cannot read {INTERMEDIATE_KEY}: {e}"))?;
-        let key = KeyPair::from_pem(&key).map_err(failed("the issuer"))?;
+        let (intermediate, intermediate_validity, key) = current?;
         let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(failed("a key"))?;
         let leaf_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
         let leaf_signer = any_ecdsa_type(&leaf_der).map_err(|e| format!("cannot use the leaf key: {e}"))?;
@@ -161,6 +187,7 @@ impl Authority {
             leaf_key,
             leaf_signer,
             leaves: Mutex::default(),
+            renewal_error,
         })
     }
 
@@ -183,31 +210,44 @@ impl Authority {
         let mut params = ca_params(format!("{name} intermediate CA"), 0, INTERMEDIATE_LIFETIME);
         params.use_authority_key_identifier_extension = true;
         let certificate = params.signed_by(&key, &issuer).map_err(failed("the intermediate certificate"))?;
-        write_pem(directory, INTERMEDIATE_KEY, &key.serialize_pem())?;
-        write_pem(directory, INTERMEDIATE_CERT, &certificate.pem())
+        // Together, so that a full disk cannot leave a key without its certificate.
+        Self::replace_files(directory, |draft| {
+            create_private_directory(draft).map_err(|e| format!("cannot create {DRAFT}: {e}"))?;
+            write_pem(draft, INTERMEDIATE_KEY, &key.serialize_pem())?;
+            write_pem(draft, INTERMEDIATE_CERT, &certificate.pem())
+        })
     }
 
-    /// Replaces root, intermediate and keys. Enrolled devices stop trusting
-    /// this server until they install the new root. The old authority stays
-    /// until the new one is completely on disk.
-    pub fn rotate(directory: &Path, name: &str) -> Result<Self, CaError> {
-        Self::finish_rotation(directory)?;
+    /// Replaces files of the authority by those that `write` puts into a new
+    /// directory. The old ones stay until the new ones are completely on disk.
+    fn replace_files(
+        directory: &Path,
+        write: impl FnOnce(&Path) -> Result<(), CaError>,
+    ) -> Result<(), CaError> {
+        Self::finish_replacement(directory)?;
         let draft = directory.join(DRAFT);
-        let written = Self::open(&draft, name).and_then(|_| {
-            // From here on the new authority counts, even after a power loss.
+        let written = write(&draft).and_then(|()| {
+            // From here on the new files count, even after a power loss.
             fs::rename(&draft, directory.join(NEXT)).map_err(|e| format!("cannot rename {DRAFT}: {e}"))
         });
         if let Err(error) = written {
             let _ = fs::remove_dir_all(&draft);
             return Err(error);
         }
+        Self::finish_replacement(directory)
+    }
+
+    /// Replaces root, intermediate and keys. Enrolled devices stop trusting
+    /// this server until they install the new root.
+    pub fn rotate(directory: &Path, name: &str) -> Result<Self, CaError> {
+        Self::replace_files(directory, |draft| Self::open(draft, name).map(|_| ()))?;
         Self::open(directory, name)
     }
 
-    /// Completes a rotation that was interrupted after its files were written,
-    /// and discards one that was interrupted before.
-    fn finish_rotation(directory: &Path) -> Result<(), CaError> {
-        // A draft that cannot be deleted makes only the next rotation fail.
+    /// Completes a replacement that was interrupted after its files were
+    /// written, and discards one that was interrupted before.
+    fn finish_replacement(directory: &Path) -> Result<(), CaError> {
+        // A draft that cannot be deleted makes only the next replacement fail.
         let _ = fs::remove_dir_all(directory.join(DRAFT));
         let next = directory.join(NEXT);
         if !next.is_dir() {
@@ -215,11 +255,11 @@ impl Authority {
         }
         for file in [ROOT_KEY, ROOT_CERT, INTERMEDIATE_KEY, INTERMEDIATE_CERT] {
             match fs::rename(next.join(file), directory.join(file)) {
-                // It was moved before the interruption.
+                // It was moved before the interruption, or stays as it is.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                other => other.map_err(|e| {
-                    format!("cannot replace {file}: {e}. The next start completes the new CA")
-                })?,
+                other => {
+                    other.map_err(|e| format!("cannot replace {file}: {e}. The next start completes it"))?
+                }
             }
         }
         fs::remove_dir(&next).map_err(|e| format!("cannot delete {}: {e}", next.display()))
@@ -272,8 +312,17 @@ impl Authority {
                  back to create a new one"
             ))
         } else {
-            None
+            self.renewal_error.as_ref().map(|error| {
+                let date = self.intermediate_expires.date();
+                format!("The intermediate certificate of the CA ends on {date} and was not renewed: {error}")
+            })
         }
+    }
+
+    /// Whether `other` would serve and report the same, so that it need not
+    /// take the place of this one and its leaves.
+    pub fn is_same_intermediate(&self, other: &Self) -> bool {
+        self.intermediate == other.intermediate && self.renewal_error == other.renewal_error
     }
 
     /// Whether the user moved the root key away from this machine.
@@ -522,6 +571,93 @@ mod tests {
         fs::remove_file(directory.0.join(ROOT_KEY)).unwrap();
         let problem = authority.problem().unwrap_or_default();
         assert!(!authority.needs_renewal() && problem.contains(ROOT_KEY), "problem: {problem:?}");
+    }
+
+    /// Replaces the intermediate by one with this validity, in days from now.
+    fn write_intermediate(directory: &Path, authority: &Authority, starts: i64, ends: i64) -> KeyPair {
+        let key = KeyPair::from_pem(&fs::read_to_string(directory.join(ROOT_KEY)).unwrap()).unwrap();
+        let issuer = Issuer::from_ca_cert_der(&authority.root, key).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut params = ca_params("old".into(), 0, DAY);
+        params.not_before = OffsetDateTime::now_utc() + time::Duration::days(starts);
+        params.not_after = OffsetDateTime::now_utc() + time::Duration::days(ends);
+        let certificate = params.signed_by(&key, &issuer).unwrap();
+        fs::write(directory.join(INTERMEDIATE_CERT), certificate.pem()).unwrap();
+        fs::write(directory.join(INTERMEDIATE_KEY), key.serialize_pem()).unwrap();
+        key
+    }
+
+    #[test]
+    fn a_failed_renewal_keeps_a_usable_intermediate_and_says_why() {
+        let directory = TestDirectory::new("unrenewable");
+        let authority = Authority::open(&directory.0, "Home").unwrap();
+        write_intermediate(&directory.0, &authority, -1, 10);
+        fs::write(directory.0.join(ROOT_KEY), "not a key").unwrap();
+        let kept = Authority::open(&directory.0, "Home").unwrap();
+        verify(authority.root_der(), &kept.leaf("example.com").unwrap(), "example.com").unwrap();
+        let problem = kept.problem().unwrap_or_default();
+        assert!(
+            problem.contains("was not renewed") && problem.contains("cannot create the issuer"),
+            "problem: {problem:?} | expected: that it was not renewed, and why"
+        );
+        assert!(kept.needs_renewal(), "it is tried again");
+        let again = Authority::open(&directory.0, "Home").unwrap();
+        assert!(kept.is_same_intermediate(&again), "nothing changed");
+        assert!(!kept.is_same_intermediate(&authority), "another intermediate");
+    }
+
+    #[test]
+    fn a_failed_renewal_refuses_an_intermediate_that_cannot_serve() {
+        let directory = TestDirectory::new("unusable");
+        let authority = Authority::open(&directory.0, "Home").unwrap();
+        let root_key = fs::read_to_string(directory.0.join(ROOT_KEY)).unwrap();
+        for (case, starts, ends, is_matching) in
+            [("expired", -20, -1, true), ("not valid yet", 1, 300, true), ("another key", -1, 10, false)]
+        {
+            fs::write(directory.0.join(ROOT_KEY), &root_key).unwrap();
+            write_intermediate(&directory.0, &authority, starts, ends);
+            if !is_matching {
+                let other = KeyPair::generate().unwrap().serialize_pem();
+                fs::write(directory.0.join(INTERMEDIATE_KEY), other).unwrap();
+            }
+            fs::write(directory.0.join(ROOT_KEY), "not a key").unwrap();
+            let error = Authority::open(&directory.0, "Home").err();
+            let is_refused = error.as_ref().is_some_and(|e| e.contains("cannot create the issuer"));
+            assert!(is_refused, "{case}: {error:?} | expected: why there is no new intermediate");
+        }
+    }
+
+    #[test]
+    fn a_renewal_that_cannot_write_its_files_leaves_the_old_pair() {
+        let directory = TestDirectory::new("unwritable");
+        let authority = Authority::open(&directory.0, "Home").unwrap();
+        write_intermediate(&directory.0, &authority, -1, 10);
+        // The key is written, and the certificate is not.
+        let error = Authority::replace_files(&directory.0, |draft| {
+            create_private_directory(draft).unwrap();
+            write_pem(draft, INTERMEDIATE_KEY, &KeyPair::generate().unwrap().serialize_pem())?;
+            Err("the disk is full".into())
+        });
+        assert_eq!(error, Err("the disk is full".into()));
+        assert!(!directory.0.join(DRAFT).exists(), "the draft is left behind");
+        let (certificate, _, key) = read_intermediate(&directory.0).unwrap();
+        assert!(certifies(&certificate, &key), "the key was replaced without its certificate");
+        // With room again, the renewal replaces both.
+        let renewed = Authority::open(&directory.0, "Home").unwrap();
+        let (certificate, _, key) = read_intermediate(&directory.0).unwrap();
+        assert!(certifies(&certificate, &key) && renewed.problem().is_none());
+        verify(authority.root_der(), &renewed.leaf("example.com").unwrap(), "example.com").unwrap();
+    }
+
+    #[test]
+    fn a_certificate_belongs_to_one_key() {
+        let directory = TestDirectory::new("belongs");
+        let authority = Authority::open(&directory.0, "Home").unwrap();
+        let key = write_intermediate(&directory.0, &authority, -1, 10);
+        let (certificate, _, read) = read_intermediate(&directory.0).unwrap();
+        assert!(certifies(&certificate, &key) && certifies(&certificate, &read));
+        assert!(!certifies(&certificate, &KeyPair::generate().unwrap()), "another key");
+        assert!(!certifies(b"not a certificate", &key));
     }
 
     #[test]

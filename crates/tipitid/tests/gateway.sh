@@ -87,6 +87,12 @@ on router sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 mkdir "$work/site" "$work/tipiti"
 printf origin > "$work/site/index.html"
 for port in 80 2222; do on origin python3 -m http.server $port --bind :: --directory "$work/site" >/dev/null 2>&1 & done
+# Takes QUIC datagrams, so that only the router can reject one.
+on origin python3 -c 'import socket,time
+sockets = [socket.socket(f, socket.SOCK_DGRAM) for f in (socket.AF_INET, socket.AF_INET6)]
+sockets[1].setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+for s, any in zip(sockets, ("0.0.0.0", "::")): s.bind((any, 443))
+time.sleep(3600)' &
 cat > "$work/tipiti/tipiti.toml" <<TOML
 [dns]
 bind = ["127.0.0.1"]
@@ -142,6 +148,8 @@ except ConnectionRefusedError: print("rejected")' "$1"
 }
 check "IPv4: QUIC is rejected" rejected "$(quic 198.51.100.2)"
 check "IPv6: QUIC is rejected" rejected "$(quic 2001:db8::2)"
+check "IPv4: QUIC to other local networks is left alone" sent "$(quic 10.8.0.2)"
+check "IPv6: QUIC to other local networks is left alone" sent "$(quic fd08::2)"
 
 echo "# privileges"
 core=$(pgrep -f -- --supervised | head -1)

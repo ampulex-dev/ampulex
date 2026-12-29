@@ -114,6 +114,8 @@ pub enum ToCore {
     },
     /// The proxy cannot work and ends.
     Fatal(String),
+    /// Why `RotateCa` failed. A new certificate shows in the report instead.
+    CaNotReplaced(String),
     /// Asks what to do with a connection of `client` to `host`.
     Ask {
         id: u64,

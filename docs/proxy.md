@@ -3,6 +3,9 @@
 The proxy is off by default and runs as its own process. If it fails, DNS keeps working, and devices that use the
 automatic configuration address or transparent mode connect directly.
 
+When the proxy cannot listen on an address, for example because another program uses the port, the panel says so, and
+the proxy tries again every 15 seconds.
+
 ## Set up a device
 
 1. Turn on the proxy in the panel, under **Proxy**.
@@ -32,6 +35,9 @@ If one site breaks, open the entry in the query log and choose **Never inspect**
 Each installation creates its own root certificate (10 years), an intermediate (1 year, renewed 45 days before its end)
 and leaves for single hosts (14 days, in memory). The keys are in `/var/lib/tipiti-proxy`, which only the proxy's user can
 enter.
+
+If a new intermediate cannot be made, for example because the root key cannot be read or the disk is full, the current
+one stays in use while it is valid, the panel says why, and Tipiti tries again every minute.
 
 A certificate made while the server's clock was ahead is not valid until that time comes. Tipiti replaces such an
 intermediate itself. It never replaces the root, because devices trust it: the panel says that the root is not valid, and
@@ -86,8 +92,8 @@ interfaces = ["br-lan"]
 `tipitid` has to start as root. TCP ports 80 and 443 of devices above level `dns` go to the proxy, and QUIC is rejected for
 them. Devices without the certificate work at level `connection`: Tipiti reads only the server name. Other protocols than
 HTTP and TLS on these ports are forwarded, also those in which the server speaks first. Traffic to private
-networks is never redirected, so your firewall rules between networks keep working. An explicit proxy, too, connects to
-private addresses only in the client's own network.
+networks is never redirected, and QUIC to them is not rejected, so your firewall rules between networks keep working. An
+explicit proxy, too, connects to private addresses only in the client's own network.
 
 All rules are in the nftables table `inet tipiti` and depend on an entry that expires after five seconds unless Tipiti
 renews it. If the proxy or the daemon dies or freezes, traffic flows directly again in less than ten seconds. Stopping the

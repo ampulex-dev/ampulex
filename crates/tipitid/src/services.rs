@@ -85,14 +85,6 @@ pub fn on_link(addresses: &[InterfaceAddress]) -> Vec<Cidr> {
     networks
 }
 
-fn is_missing_loopback(failure: &BindFailure) -> bool {
-    // `localhost` includes `::1`, which does not exist where IPv6 is off.
-    failure.address.is_ipv6()
-        && (failure.address.ip().is_loopback() || failure.address.ip().is_unspecified())
-        && matches!(failure.error.kind(), io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported)
-        || failure.error.raw_os_error() == Some(97)
-}
-
 fn explain(failure: &BindFailure) -> String {
     let hint = match failure.error.kind() {
         io::ErrorKind::PermissionDenied if cfg!(unix) && failure.address.port() < 1024 => {
@@ -153,7 +145,7 @@ impl Services {
                 error,
             };
             statuses.extend(listeners.addresses().filter(|a| wanted.contains(a)).map(|a| status(a, None)));
-            let failures: Vec<_> = failures.into_iter().filter(|f| !is_missing_loopback(f)).collect();
+            let failures: Vec<_> = failures.into_iter().filter(|f| !f.is_missing_loopback()).collect();
             if !wanted.is_empty() && !listeners.addresses().any(|a| wanted.contains(&a)) {
                 let reason = failures.first().map_or_else(
                     || "no matching address exists on this machine".into(),
