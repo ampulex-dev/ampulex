@@ -39,6 +39,8 @@ export function Action(props: {
   kind?: 'primary' | 'danger' | 'link';
   confirm?: string;
   disabled?: boolean;
+  /** The button of a form, which Enter in a field presses. */
+  submit?: boolean;
   children: ComponentChildren;
 }) {
   const [busy, setBusy] = useState(false);
@@ -57,7 +59,12 @@ export function Action(props: {
   };
   return (
     <>
-      <button type="button" class={props.kind ?? ''} disabled={busy || props.disabled} onClick={click}>
+      <button
+        type={props.submit ? 'submit' : 'button'}
+        class={props.kind ?? ''}
+        disabled={busy || props.disabled}
+        onClick={click}
+      >
         {props.children}
       </button>
       {error && (

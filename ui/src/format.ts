@@ -4,6 +4,8 @@ export function compact(value: number): string {
   return value < 10_000 ? number(value) : Intl.NumberFormat('en', { notation: 'compact' }).format(value);
 }
 
+export const queries = (count: number) => `${compact(count)} ${count === 1 ? 'query' : 'queries'}`;
+
 export function bytes(value: number): string {
   if (value >= 2 ** 30) return `${(value / 2 ** 30).toFixed(1)} GiB`;
   if (value >= 2 ** 20) return `${(value / 2 ** 20).toFixed(value < 10 * 2 ** 20 ? 1 : 0)} MiB`;

@@ -5,7 +5,7 @@ import type { Interface, QueryEntry } from '../src/api.gen.ts';
 import { whileVisible } from '../src/api.ts';
 import { resolveBind } from '../src/bind.tsx';
 import { ticks } from '../src/chart.tsx';
-import { ago, bytes, duration, milliseconds, parseBytes, percent } from '../src/format.ts';
+import { ago, bytes, duration, milliseconds, parseBytes, percent, queries } from '../src/format.ts';
 import { fromDetail, toDetail } from '../src/pages/dns.tsx';
 import { uniqueId } from '../src/pages/filters.tsx';
 import { isBlockedUpstream, isRebinding, passes, withArrivals, withRule } from '../src/pages/queries.tsx';
@@ -204,4 +204,8 @@ test('work stops while the page is hidden and starts again', () => {
   } finally {
     globalThis.document = original;
   }
+});
+
+test('one query is not plural', () => {
+  expect([0, 1, 2, 12_345].map(queries)).toEqual(['0 queries', '1 query', '2 queries', '12K queries']);
 });
