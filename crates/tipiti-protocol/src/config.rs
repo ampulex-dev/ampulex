@@ -394,6 +394,16 @@ impl Default for ServerConfig {
 impl Default for DnsConfig {
     fn default() -> Self {
         let url = |u: &str| UpstreamConfig::Url(u.into());
+        // Pinned, so that the reserve needs no lookup. A network without IPv4
+        // gets the second address at once; others never try it while the
+        // first connects quickly.
+        let pinned = |u: &str, addresses: [&str; 2]| {
+            UpstreamConfig::Detail(UpstreamDetail {
+                url: u.into(),
+                addresses: strings(addresses),
+                weight: default_weight(),
+            })
+        };
         Self {
             bind: strings(["loopback", "lan"]),
             port: 53,
@@ -432,7 +442,10 @@ impl Default for DnsConfig {
                 PoolConfig {
                     name: "reserve".into(),
                     strategy: Strategy::Strict,
-                    upstreams: vec![url("tls://9.9.9.9"), url("tls://1.1.1.1")],
+                    upstreams: vec![
+                        pinned("tls://dns.quad9.net", ["9.9.9.9", "2620:fe::fe"]),
+                        pinned("tls://one.one.one.one", ["1.1.1.1", "2606:4700:4700::1111"]),
+                    ],
                     fallback: None,
                 },
             ],
@@ -1180,6 +1193,22 @@ mod tests {
         assert!(!config.dns.rebind_protection);
         config.dns.rebind_exceptions = vec!["plex.direct".into(), "192.168.1.0/24".into()];
         assert_eq!(issue_paths(&config), ["dns.rebind_exceptions[1]"]);
+    }
+
+    #[test]
+    fn the_reserve_pool_reaches_its_servers_over_ipv4_and_ipv6() {
+        let config = Config::default();
+        let reserve = config.dns.pool.iter().find(|pool| pool.name == "reserve").unwrap();
+        for upstream in &reserve.upstreams {
+            let upstream = upstream.detail();
+            let addresses: Vec<IpAddr> = upstream.addresses.iter().map(|a| a.parse().unwrap()).collect();
+            // IPv4 first: a network without IPv6 then never waits for the other.
+            assert!(
+                matches!(addresses[..], [IpAddr::V4(_), IpAddr::V6(_)]),
+                "{}: {addresses:?} | expected: an IPv4 address, then an IPv6 address",
+                upstream.url
+            );
+        }
     }
 
     #[test]

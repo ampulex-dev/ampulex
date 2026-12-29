@@ -1,6 +1,6 @@
 //! DNS over QUIC (RFC 9250): one stream per query.
 
-use super::{CONNECT_TIMEOUT, Connector, IDLE, TransportError};
+use super::{CONNECT_TIMEOUT, Connector, IDLE, TransportError, connect::staggered};
 use crate::wire::{HEADER, MAX_MESSAGE, Query, framed};
 use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::RootCertStore;
@@ -46,29 +46,28 @@ pub fn client_config(roots: Arc<RootCertStore>) -> ClientConfig {
     config
 }
 
+/// Connects to whichever address answers first, each attempt with an endpoint
+/// of its own, so that the others leave nothing behind.
 async fn connect(connector: &Connector) -> Result<(Endpoint, Connection), TransportError> {
-    let mut last_error = TransportError("no address to connect to".into());
-    for address in connector.addresses().await? {
-        let any: SocketAddr = if address.is_ipv4() {
-            (Ipv4Addr::UNSPECIFIED, 0).into()
-        } else {
-            (Ipv6Addr::UNSPECIFIED, 0).into()
-        };
-        let endpoint = Endpoint::client(any)?;
-        let connecting = match endpoint.connect_with(connector.quic_config(), address, &connector.url.host) {
-            Ok(connecting) => connecting,
-            Err(error) => {
-                last_error = TransportError::new("QUIC", error);
-                continue;
-            }
-        };
-        match timeout(CONNECT_TIMEOUT / 2, connecting).await {
-            Ok(Ok(connection)) => return Ok((endpoint, connection)),
-            Ok(Err(error)) => last_error = TransportError::new("QUIC", error),
-            Err(_) => last_error = TransportError("QUIC handshake timed out".into()),
+    let addresses = connector.addresses().await?;
+    let attempts = staggered(&addresses, |address| {
+        let config = connector.quic_config();
+        let host = connector.url.host.clone();
+        async move {
+            let failed = |e: &dyn std::fmt::Display| TransportError::new(&format!("QUIC {address}"), e);
+            let local: SocketAddr = if address.is_ipv4() {
+                (Ipv4Addr::UNSPECIFIED, 0).into()
+            } else {
+                (Ipv6Addr::UNSPECIFIED, 0).into()
+            };
+            let mut endpoint = Endpoint::client(local).map_err(|e| failed(&e))?;
+            endpoint.set_default_client_config(config);
+            let connecting = endpoint.connect(address, &host).map_err(|e| failed(&e))?;
+            let connection = connecting.await.map_err(|e| failed(&e))?;
+            Ok((endpoint, connection))
         }
-    }
-    Err(last_error)
+    });
+    timeout(CONNECT_TIMEOUT, attempts).await.map_err(|_| TransportError("QUIC handshake timed out".into()))?
 }
 
 /// Frees the buffers of a closed connection; they would stay until the next
@@ -153,6 +152,27 @@ mod tests {
         let accept = async { server.accept().await.unwrap().await.unwrap() };
         let (near, far) = tokio::join!(connect(connector), accept);
         (near.unwrap(), far)
+    }
+
+    #[tokio::test]
+    async fn a_silent_address_does_not_hold_up_the_next() {
+        let certified = rcgen::generate_simple_self_signed(vec!["dns.test".to_owned()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certified.cert.der().clone()).unwrap();
+        let resources = super::super::Resources::new(vec![], roots);
+        let (server, address) = fake_server(&certified);
+        // Takes every packet and never answers, like a path without a route.
+        let silent = std::net::UdpSocket::bind(("127.0.0.2", address.port())).unwrap();
+        let url = format!("quic://dns.test:{}", address.port()).parse().unwrap();
+        let addresses = vec![silent.local_addr().unwrap().ip(), address.ip()];
+        let connector = Connector::new(url, addresses, &resources);
+
+        let started = std::time::Instant::now();
+        let ((_endpoint, connection), _far) = connected(&server, &connector).await;
+        let waited = started.elapsed();
+        assert_eq!(connection.remote_address(), address);
+        let limit = CONNECT_TIMEOUT / 2;
+        assert!(waited < limit, "connected after {waited:?} | expected: less than {limit:?}");
     }
 
     #[tokio::test]

@@ -1,13 +1,13 @@
 //! DNS over HTTPS (RFC 8484) on one shared HTTP/2 connection.
 
-use super::{Connector, IDLE, TransportError};
+use super::{Connector, IDLE, MAX_SILENCE, TransportError};
 use crate::wire::{HEADER, MAX_MESSAGE, Query};
 use bytes::Bytes;
 use h2::client::SendRequest;
 use std::{
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -25,11 +25,59 @@ struct Activity {
     /// Milliseconds from `start` to the last query.
     last: AtomicU64,
     closed: AtomicBool,
+    /// Queries that wait for the response to begin.
+    unanswered: AtomicU32,
+    /// Milliseconds from `start`, plus 1, to the oldest query since the last
+    /// answer; 0 when nothing is owed. Queries that were given up count too,
+    /// because they tell the same about the connection.
+    silent_since: AtomicU64,
+}
+
+/// One query from when it is sent until its response begins. Dropping it also
+/// covers a query that was cancelled.
+struct Owed<'a>(&'a Activity);
+
+impl Owed<'_> {
+    fn answered(self) {
+        let others = self.0.unanswered.load(Ordering::Relaxed) > 1;
+        let since = if others { self.0.now() + 1 } else { 0 };
+        self.0.silent_since.store(since, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Owed<'_> {
+    fn drop(&mut self) {
+        self.0.unanswered.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Activity {
-    fn touch(&self) {
-        self.last.store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            unanswered: AtomicU32::new(0),
+            silent_since: AtomicU64::new(0),
+        }
+    }
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+    fn send(&self) -> Owed<'_> {
+        let now = self.now();
+        self.last.store(now, Ordering::Relaxed);
+        self.unanswered.fetch_add(1, Ordering::Relaxed);
+        // Keeps the older time when one is already owed.
+        let _ = self.silent_since.compare_exchange(0, now + 1, Ordering::Relaxed, Ordering::Relaxed);
+        Owed(self)
+    }
+    /// Whether the connection may get new queries: it has not closed, and it
+    /// has not left queries without any answer for [`MAX_SILENCE`].
+    fn is_usable(&self) -> bool {
+        let since = self.silent_since.load(Ordering::Relaxed);
+        let silence = Duration::from_millis((self.now() + 1).saturating_sub(since));
+        !self.closed.load(Ordering::Acquire) && (since == 0 || silence < MAX_SILENCE)
     }
     fn idle(&self) -> Duration {
         self.start.elapsed().saturating_sub(Duration::from_millis(self.last.load(Ordering::Relaxed)))
@@ -54,7 +102,7 @@ pub struct Shared {
 impl Shared {
     /// No while someone else connects, too: that takes just as long.
     pub fn is_open(&self) -> bool {
-        let is_open = |c: &Connection| !c.activity.closed.load(Ordering::Acquire);
+        let is_open = |c: &Connection| c.activity.is_usable();
         self.current.try_lock().is_ok_and(|current| current.as_ref().is_some_and(is_open))
     }
 
@@ -105,8 +153,7 @@ async fn start(
         .handshake(stream)
         .await
         .map_err(|e| TransportError::new("HTTP/2", e))?;
-    let activity =
-        Arc::new(Activity { start: Instant::now(), last: AtomicU64::new(0), closed: AtomicBool::new(false) });
+    let activity = Arc::new(Activity::new());
     let shared = activity.clone();
     let mut ping = connection.ping_pong();
     tokio::spawn(async move {
@@ -148,7 +195,7 @@ pub async fn exchange(
     for _ in 0..2 {
         let (connection, reused) = {
             let mut current = shared.current.lock().await;
-            match current.as_ref().filter(|c| !c.activity.closed.load(Ordering::Acquire)) {
+            match current.as_ref().filter(|c| c.activity.is_usable()) {
                 Some(connection) => (connection.clone(), true),
                 None => {
                     let connection =
@@ -159,8 +206,8 @@ pub async fn exchange(
                 }
             }
         };
-        connection.activity.touch();
-        let result = request(connector, shared, connection.sender, query).await;
+        let owed = connection.activity.send();
+        let result = request(connector, shared, connection.sender, query, owed).await;
         match result {
             // The server may have just closed the idle connection.
             Err(Failure::Connection(_)) if reused => {
@@ -187,6 +234,7 @@ async fn request(
     shared: &Shared,
     sender: SendRequest<Bytes>,
     query: &Query,
+    owed: Owed<'_>,
 ) -> Result<Vec<u8>, Failure> {
     let broken = |e: h2::Error| Failure::Connection(TransportError::new("HTTP/2", e));
     let body = query.encode(0, true);
@@ -195,6 +243,7 @@ async fn request(
     let (response, mut stream) = sender.send_request(request, false).map_err(broken)?;
     stream.send_data(body.into(), true).map_err(broken)?;
     let response = response.await.map_err(broken)?;
+    owed.answered();
     if response.status() != http::StatusCode::OK {
         return Err(Failure::Response(TransportError(format!("HTTP status {}", response.status().as_u16()))));
     }
@@ -245,6 +294,70 @@ mod tests {
         tokio::time::sleep(IDLE * 3 / 4).await;
         assert!(old.activity.closed.load(Ordering::Acquire), "the old one is closed");
         assert!(current.lock().await.is_some(), "the end of the old connection dropped the new one");
+    }
+
+    /// A connection to a server that answers only the requests that `answers`
+    /// picks by their number, counted from 0, and keeps the others open.
+    async fn selective_connection(shared: &Shared, answers: fn(usize) -> bool) {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let mut server = h2::server::handshake(far).await.unwrap();
+            let mut unanswered = Vec::new();
+            let mut number = 0;
+            while let Some(Ok((request, mut respond))) = server.accept().await {
+                if answers(number) {
+                    let mut body = respond.send_response(http::Response::new(()), false).unwrap();
+                    body.send_data(Bytes::from_static(&[0; HEADER]), true).unwrap();
+                } else {
+                    unanswered.push((request, respond));
+                }
+                number += 1;
+            }
+        });
+        let connection = start(near, Arc::downgrade(&shared.current)).await.unwrap();
+        *shared.current.lock().await = Some(connection);
+    }
+
+    /// Sends a query and gives up after `patience`, as the resolver does.
+    async fn ask(shared: &Shared, patience: Duration) -> bool {
+        let resources = Resources::new(vec![], rustls::RootCertStore::empty());
+        let url = "https://dns.example/dns-query".parse().unwrap();
+        let connector = Connector::new(url, vec![], &resources);
+        let query = Query::new("example.com".parse().unwrap(), crate::wire::qtype::A);
+        let answer = tokio::time::timeout(patience, exchange(&connector, shared, &query)).await;
+        answer.is_ok_and(|answer| answer.is_ok())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_stopped_answering_gets_no_new_queries() {
+        let shared = Shared::default();
+        selective_connection(&shared, |number| number == 0).await;
+        assert!(ask(&shared, Duration::from_secs(5)).await, "the first query is answered");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(shared.is_open(), "a pause without queries is no silence");
+
+        let second = Duration::from_secs(1);
+        for n in 1..5 {
+            assert!(!ask(&shared, second).await, "query {n} is lost");
+            assert!(shared.is_open(), "too early to tell after {n} s");
+        }
+        assert!(!ask(&shared, second).await);
+        assert!(!shared.is_open(), "still open after 5 s without an answer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_slow_name_does_not_condemn_a_connection_that_answers_others() {
+        let shared = Shared::default();
+        selective_connection(&shared, |number| number != 0).await;
+        let answered = async {
+            for n in 1..10 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(ask(&shared, Duration::from_secs(5)).await, "query {n} is answered");
+                assert!(shared.is_open(), "it just answered query {n}");
+            }
+        };
+        let (slow, ()) = tokio::join!(ask(&shared, Duration::from_secs(15)), answered);
+        assert!(!slow, "the first query is never answered");
     }
 
     #[tokio::test(start_paused = true)]

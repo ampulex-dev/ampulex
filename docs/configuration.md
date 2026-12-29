@@ -55,7 +55,10 @@ fallback = "reserve"
 [[dns.pool]]
 name = "reserve"
 strategy = "strict"
-upstreams = ["tls://9.9.9.9", "tls://1.1.1.1"]
+upstreams = [
+    { url = "tls://dns.quad9.net", addresses = ["9.9.9.9", "2620:fe::fe"] },
+    { url = "tls://one.one.one.one", addresses = ["1.1.1.1", "2606:4700:4700::1111"] },
+]
 
 [filter]
 enabled = true
@@ -170,6 +173,9 @@ upstreams = [
 | `parallel` | All at once; the first answer wins |
 | `sticky` | Each client keeps its upstream |
 
+Tipiti tries the addresses of an upstream in the listed order and does not wait for a slow one before it starts the
+next. The default `reserve` pool has an IPv4 and an IPv6 address for each server, so that it works on either network.
+
 The `fallback` pool gets a query when no upstream of the first pool answers within half of `dns.timeout_ms`. After several
 failures, queries go to the fallback at once until the first pool works again. Tipiti tests an upstream with a question
 about the root of the DNS. Outside the first pool, any reply to it counts, because servers for single zones refuse it.
@@ -195,6 +201,8 @@ A record says where its name leads: Tipiti answers A and AAAA queries from it, a
 that no other address gets past it. Other types, such as MX and TXT, are asked upstream for the name, unless the name
 stays on this network, as one without a dot does unless a route names it. A name with a record always exists, so it gets
 an answer without data instead of "no such name". Reverse lookups find the names of exact records, not of wildcards.
+A name may lead to another name with a record, over up to eight such steps. Aliases that go in a circle, and longer
+chains, give an answer without addresses.
 
 `dns.block_ipv6` answers AAAA queries without data and removes the IPv6 hints from HTTPS and SVCB answers.
 

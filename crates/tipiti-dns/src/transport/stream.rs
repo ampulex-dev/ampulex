@@ -1,6 +1,6 @@
 //! DNS over TCP and TLS, with many queries sharing one connection.
 
-use super::{Connector, IDLE, TransportError};
+use super::{Connector, IDLE, MAX_SILENCE, TransportError};
 use crate::wire::{HEADER, Query, framed};
 use std::{
     collections::HashMap,
@@ -9,7 +9,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{Mutex as AsyncMutex, mpsc, oneshot},
-    time::{Duration, Instant, timeout},
+    time::{Instant, timeout},
 };
 
 /// What an open connection waits for.
@@ -26,9 +26,6 @@ type Waiting = Arc<Mutex<Option<Unanswered>>>;
 const QUEUE: usize = 64;
 /// Ids in flight on one connection; far more than one household needs.
 const MAX_PENDING: usize = 1024;
-/// A connection that owes an answer for this long gets no new queries. A lost
-/// path reports no error for many minutes.
-const MAX_SILENCE: Duration = Duration::from_secs(5);
 
 /// Handle to a running connection.
 #[derive(Clone)]
@@ -189,7 +186,7 @@ pub async fn exchange_once(
 mod tests {
     use super::*;
     use crate::wire::qtype;
-    use tokio::time::sleep;
+    use tokio::time::{Duration, sleep};
 
     /// Sends a query and gives up after `patience`, as the resolver does.
     async fn ask(connection: &Connection, patience: Duration) -> bool {

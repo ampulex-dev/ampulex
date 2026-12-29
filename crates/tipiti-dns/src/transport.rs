@@ -17,6 +17,9 @@ use tipiti_protocol::config::{UpstreamDetail, UpstreamUrl};
 /// Connections close after this long without a query, to free their buffers.
 const IDLE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+/// A connection that owes an answer for this long gets no new queries. A lost
+/// path reports no error for many minutes.
+const MAX_SILENCE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct TransportError(pub String);
