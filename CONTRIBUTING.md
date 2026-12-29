@@ -24,6 +24,9 @@ cargo test --workspace
 cd ui && bun run check && bun test
 ```
 
+[`cargo nextest run`](https://nexte.st) runs the same tests in a fraction of the time, because it does not wait for one
+program of tests after the other.
+
 After changing the API types, update what is generated from them:
 
 ```sh
