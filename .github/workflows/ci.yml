@@ -67,6 +67,15 @@ jobs:
       - name: Transparent mode and privilege separation
         if: matrix.os == 'ubuntu-latest'
         run: sudo crates/tipitid/tests/gateway.sh target/debug/tipitid
+      # Users may have either of the two PowerShells.
+      - name: The service of Windows, with Windows PowerShell 5.1
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: packaging\windows\test-service.ps1 target\debug
+      - name: The service of Windows, with PowerShell 7
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: packaging\windows\test-service.ps1 target\debug
 
   release:
     strategy:

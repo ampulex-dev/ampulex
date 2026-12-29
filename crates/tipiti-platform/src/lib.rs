@@ -15,4 +15,6 @@ mod netlink;
 pub mod pipe;
 pub mod privileges;
 pub mod redirect;
+#[cfg(windows)]
+pub mod service;
 pub mod udp;

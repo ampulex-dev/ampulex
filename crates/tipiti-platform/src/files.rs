@@ -167,6 +167,29 @@ pub fn create_private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Sends the messages of this process, and of those that it starts from now on,
+/// to a new file. The file of the previous start stays as `.old`.
+#[cfg(windows)]
+pub fn print_to(path: &Path) -> io::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    match fs::rename(path, path.with_extension("old")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    // Appending keeps the lines of several processes apart.
+    let file = File::options().create(true).append(true).open(path)?;
+    // Never closed, because it is in use until the process ends.
+    let handle = file.into_raw_handle();
+    for stream in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: the handle is open and stays so.
+        if unsafe { SetStdHandle(stream, handle) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
