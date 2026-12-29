@@ -1,0 +1,49 @@
+// The script of the automatic proxy configuration, evaluated as a browser does.
+import { describe, expect, test } from 'bun:test';
+import { createContext, runInContext } from 'node:vm';
+
+const script = await Bun.file(new URL('../../crates/tipiti-proxy/src/pac.js', import.meta.url)).text();
+
+/** The script behind the names that the proxy puts ahead of it. */
+function findProxy(host: string): string {
+  // The two functions of the PAC environment that the script uses.
+  const browser = createContext({
+    isPlainHostName: (name: string) => !name.includes('.'),
+    shExpMatch: (text: string, pattern: string) =>
+      new RegExp(`^${pattern.replaceAll('.', '\\.').replaceAll('*', '.*')}$`).test(text),
+  });
+  const set = (...names: string[]) => JSON.stringify(Object.fromEntries(names.map((name) => [name, 1])));
+  runInContext(
+    `var proxy = "PROXY", domains = ${set('home.arpa', 'test')},
+     names = ${set('nas.example.com')}, parents = ${set('apps.example.org')};\n${script}`,
+    browser,
+  );
+  return runInContext(`FindProxyForURL('', ${JSON.stringify(host)})`, browser);
+}
+
+describe('the automatic proxy configuration', () => {
+  for (const [host, expected] of [
+    // Names of this network, which the proxy would refuse to connect to.
+    ['home.arpa', 'DIRECT'],
+    ['printer.office.home.arpa', 'DIRECT'],
+    ['nas.example.com', 'DIRECT'],
+    ['NAS.Example.com.', 'DIRECT'],
+    ['git.apps.example.org', 'DIRECT'],
+    ['a.b.apps.example.org', 'DIRECT'],
+    ['192.168.1.2', 'DIRECT'],
+    ['router', 'DIRECT'],
+    // Only what the records and local names say.
+    ['example.com', 'PROXY'],
+    ['www.nas.example.com', 'PROXY'],
+    ['apps.example.org', 'PROXY'],
+    ['nothome.arpa', 'PROXY'],
+    ['contest', 'DIRECT'],
+    ['a.contest', 'PROXY'],
+    ['constructor.example.com', 'PROXY'],
+    ['x.constructor', 'PROXY'],
+  ] as const) {
+    test(`${host} goes ${expected}`, () => {
+      expect(findProxy(host)).toBe(expected);
+    });
+  }
+});

@@ -462,6 +462,8 @@ fn wanted(config: &Config, addresses: &[InterfaceAddress], can_redirect: bool) -
         cosmetics: proxy.cosmetics,
         scriptlets: proxy.scriptlets,
         full_urls: config.log.full_urls,
+        local_names: config.dns.local_names.clone(),
+        record_names: config.dns.record.iter().map(|record| record.name.clone()).collect(),
     };
     Some(Wanted { settings, redirect })
 }
@@ -740,6 +742,8 @@ impl ProxyModule {
             }
             ToCore::HandshakeFailed { client, host } => {
                 let device = self.device(client);
+                // As `decide` looks it up.
+                let host = tipiti_policy::normalize_host(&host);
                 let is_new = lock(&self.pairs.current).failed(device, host, unix_seconds());
                 if is_new {
                     self.pairs.save();
@@ -1620,10 +1624,9 @@ mod tests {
         assert_eq!(pairs.pairs.iter().filter(|p| p.host == "1000.example").count(), 1);
     }
 
-    #[tokio::test]
-    async fn a_question_for_a_client_certificate_is_logged_and_listed_but_not_saved() {
-        let directory = std::env::temp_dir().join(format!("tipitid-asked-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
+    /// A module with the default configuration that keeps its files in `directory`.
+    fn module_in(directory: &Path) -> Arc<ProxyModule> {
+        std::fs::create_dir_all(directory).unwrap();
         let config = Config::default();
         let journal = Journal::new(directory.join("log"), &config);
         let policy = tipiti_policy::PolicyEngine::new(&config);
@@ -1631,7 +1634,29 @@ mod tests {
         let filter = tipiti_dns::Filter { policy, rules, enabled: true };
         let resources = tipiti_dns::Resources::new(Vec::new(), tipiti_dns::Resources::public_roots());
         let resolver = Resolver::new(&config, &resources, filter, journal.clone()).unwrap();
-        let module = ProxyModule::new(Launcher::direct(directory.join("ca")), resolver, journal, &directory);
+        ProxyModule::new(Launcher::direct(directory.join("ca")), resolver, journal, directory)
+    }
+
+    #[tokio::test]
+    async fn a_refused_host_is_listed_as_the_lookup_spells_it() {
+        let directory = std::env::temp_dir().join(format!("tipitid-spelling-{}", std::process::id()));
+        let module = module_in(&directory);
+        let client = IpAddr::from([192, 168, 1, 9]);
+        let device = module.device(client);
+        // An earlier failure, so that the next one adds the pair.
+        let before = unix_seconds() - SAME_ATTEMPT - 1;
+        lock(&module.pairs.current).failed(device.clone(), "pinned.example".into(), before);
+        let (outgoing, _sent) = mpsc::channel(1);
+        module.handle(ToCore::HandshakeFailed { client, host: "Pinned.Example.".into() }, &outgoing);
+        let listed: Vec<_> = module.status().passthrough.into_iter().map(|p| p.host).collect();
+        assert_eq!(listed, ["pinned.example"], "hosts that are not inspected");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn a_question_for_a_client_certificate_is_logged_and_listed_but_not_saved() {
+        let directory = std::env::temp_dir().join(format!("tipitid-asked-{}", std::process::id()));
+        let module = module_in(&directory);
         let client = IpAddr::from([192, 168, 1, 9]);
         let (outgoing, _sent) = mpsc::channel(1);
         module.handle(ToCore::CertificateAsked { client, host: "Bank.example.".into() }, &outgoing);

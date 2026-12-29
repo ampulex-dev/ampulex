@@ -17,8 +17,9 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::{convert::Infallible, fmt::Write as _, io, sync::Arc, time::Duration};
+use std::{convert::Infallible, fmt::Write as _, io, net::IpAddr, sync::Arc, time::Duration};
 use tipiti_platform::activity::Watched;
+use tipiti_protocol::config::is_host_name;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -27,6 +28,10 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
+const PAC: &str = include_str!("pac.js");
+/// Bytes of names that the proxy configuration holds. Browsers limit its size,
+/// and a name that is left out only goes to the proxy.
+const PAC_NAMES: usize = 64 << 10;
 const TRUSTED: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='40'><rect width='260' height='40' rx='8' fill='#0a7a2f'/><text x='130' y='26' fill='#fff' font-family='system-ui' font-size='16' text-anchor='middle'>This browser trusts Tipiti</text></svg>";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,14 +82,63 @@ fn respond(content_type: &'static str, body: impl Into<bytes::Bytes>) -> Respons
 /// when the proxy is down.
 pub fn pac(shared: &Shared, host: &str) -> Response<Body> {
     let Some(host) = safe_host(host) else { return message(StatusCode::BAD_REQUEST, "Unknown host") };
-    let port = shared.settings.load().proxy_port;
-    let script = format!(
-        "function FindProxyForURL(url, host) {{\n\
-         \x20 if (isPlainHostName(host) || shExpMatch(host, \"*.local\") || shExpMatch(host, \"*.lan\") ||\n\
-         \x20     /^(127|10|192\\.168|172\\.(1[6-9]|2\\d|3[01]))\\./.test(host) || host.indexOf(\":\") >= 0) return \"DIRECT\";\n\
-         \x20 return \"PROXY {host}:{port}; DIRECT\";\n}}\n"
-    );
+    let settings = shared.settings.load();
+    let port = settings.proxy_port;
+    // A website can lead its own name here (DNS rebinding) and read the script
+    // as part of itself, so only hosts of this network learn its names.
+    let names = if is_of_this_network(host, &settings.local_names, &settings.record_names) {
+        pac_names(&settings.local_names, &settings.record_names)
+    } else {
+        pac_names(&[], &[])
+    };
+    let script = format!("var proxy = \"PROXY {host}:{port}; DIRECT\";\n{names}{PAC}");
     respond("application/x-ns-proxy-autoconfig", script)
+}
+
+/// Whether `host` is an address, a name without dots, or one that
+/// `dns.local_names` or `dns.record` cover. Others may belong to anyone.
+fn is_of_this_network(host: &str, local_names: &[String], record_names: &[String]) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    if bare.parse::<IpAddr>().is_ok() || !name.contains('.') {
+        return true;
+    }
+    let is_name = |other: &str, name: &str| other.trim_end_matches('.').eq_ignore_ascii_case(name);
+    let is_below = |parent: &str| {
+        std::iter::successors(name.split_once('.'), |(_, rest)| rest.split_once('.'))
+            .any(|(_, rest)| is_name(parent, rest))
+    };
+    local_names.iter().any(|local| is_name(local, &name) || is_below(local))
+        || record_names.iter().any(|record| match record.strip_prefix("*.") {
+            Some(parent) => is_below(parent),
+            None => is_name(record, &name),
+        })
+}
+
+/// The names of this network as the objects that `pac.js` reads. The proxy
+/// refuses this server and private addresses, where they lead.
+fn pac_names(local_names: &[String], record_names: &[String]) -> String {
+    let [mut domains, mut names, mut parents] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut room = PAC_NAMES;
+    let locals = local_names.iter().map(|name| (true, name.as_str()));
+    let records = record_names.iter().map(|name| (false, name.as_str()));
+    for (is_local, name) in locals.chain(records) {
+        let (table, name) = match name.strip_prefix("*.") {
+            Some(parent) if !is_local => (&mut parents, parent),
+            _ if is_local => (&mut domains, name),
+            _ => (&mut names, name),
+        };
+        // Only names go into the script, never other text.
+        if !is_host_name(name) {
+            continue;
+        }
+        let entry = format!("\"{}\":1", name.trim_end_matches('.').to_ascii_lowercase());
+        let Some(left) = room.checked_sub(entry.len() + 1) else { break };
+        room = left;
+        table.push(entry);
+    }
+    let [domains, names, parents] = [domains, names, parents].map(|table| table.join(","));
+    format!("var domains = {{{domains}}}, names = {{{names}}}, parents = {{{parents}}};\n")
 }
 
 /// A profile that installs the root on iPhones, iPads and Macs.
@@ -300,6 +354,17 @@ pub async fn serve_test(shared: Arc<Shared>, stream: TcpStream) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_that_exceed_the_room_of_the_script_are_left_out() {
+        let records: Vec<String> = (0..10_000).map(|n| format!("host{n}.example.org")).collect();
+        let script = pac_names(&["home.arpa".into()], &records);
+        assert!(script.len() < PAC_NAMES + 100, "{} bytes | expected: about {PAC_NAMES}", script.len());
+        for present in ["\"home.arpa\":1", "\"host0.example.org\":1"] {
+            assert!(script.contains(present), "missing {present}");
+        }
+        assert!(!script.contains("host9999."), "a name beyond the limit");
+    }
 
     #[test]
     fn platforms() {

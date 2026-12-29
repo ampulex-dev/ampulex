@@ -250,6 +250,18 @@ impl FakeCore {
         actions: &[(&str, Action)],
         change: impl FnOnce(&mut Settings),
     ) -> Self {
+        let core = Self::start_with_ca(authority, actions, change, |_| {}).await;
+        assert_eq!(core.report.lock().unwrap().failures, Vec::<String>::new());
+        core
+    }
+
+    /// Like `start`, with `prepare` putting files where the proxy keeps its CA.
+    async fn start_with_ca(
+        authority: &FakeAuthority,
+        actions: &[(&str, Action)],
+        change: impl FnOnce(&mut Settings),
+        prepare: impl FnOnce(&std::path::Path),
+    ) -> Self {
         let actions: HashMap<String, Action> = actions.iter().map(|(h, a)| ((*h).to_owned(), *a)).collect();
         let (proxy, enroll, test) = (free_address().await, free_address().await, free_address().await);
         let mut settings = Settings {
@@ -268,6 +280,8 @@ impl FakeCore {
             cosmetics: true,
             scriptlets: true,
             full_urls: true,
+            local_names: Vec::new(),
+            record_names: Vec::new(),
         };
         change(&mut settings);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -320,6 +334,7 @@ impl FakeCore {
         to_proxy.send(ToProxy::Configure(Box::new(settings.clone()))).unwrap();
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let directory = std::env::temp_dir().join(format!("tipiti-proxy-{}-{id}", std::process::id()));
+        prepare(&directory);
         let mut roots = RootCertStore::empty();
         roots.add(authority.der.clone()).unwrap();
         let bootstrap = Bootstrap {
@@ -344,7 +359,6 @@ impl FakeCore {
             directory,
         };
         core.wait("the first report", |r| r.ca.is_some()).await;
-        assert_eq!(core.report.lock().unwrap().failures, Vec::<String>::new());
         core
     }
 
@@ -888,6 +902,78 @@ async fn enrollment_page_and_trust_test() {
         let stream = TcpStream::connect(core.settings.enroll_test[0]).await.unwrap();
         let result = connect_tls(stream, core.device_roots(&authority, enrolled), "127.0.0.1", &[]).await;
         assert_eq!(result.is_ok(), trusted);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proxy_configuration_knows_the_names_of_this_network() {
+    let authority = FakeAuthority::new();
+    let core = FakeCore::start(&authority, &[], |settings| {
+        settings.local_names = vec!["home.arpa".into()];
+        // The core validates names; the script must not depend on that.
+        settings.record_names =
+            vec!["Nas.Example.com.".into(), "*.apps.example.org".into(), "x\"};alert(1)//".into()];
+    })
+    .await;
+    let mut sender = http1(TcpStream::connect(core.enroll).await.unwrap()).await;
+    let named =
+        r#"var domains = {"home.arpa":1}, names = {"nas.example.com":1}, parents = {"apps.example.org":1};"#;
+    let empty = "var domains = {}, names = {}, parents = {};";
+    // A website that leads here by DNS rebinding reads the script as its own.
+    for (host, expected) in [
+        ("192.168.1.2:8081", named),
+        ("[fd00::1]:8081", named),
+        ("tipiti:8081", named),
+        ("Nas.example.com.", named),
+        ("git.apps.example.org:8081", named),
+        ("server.home.arpa", named),
+        ("evil.example:8081", empty),
+        ("apps.example.org", empty),
+        ("www.nas.example.com", empty),
+    ] {
+        sender.ready().await.unwrap();
+        let request = Request::builder().uri("/proxy.pac").header("host", host).body(Empty::new()).unwrap();
+        let script = text(sender.send_request(request).await.unwrap()).await;
+        assert!(script.contains(expected), "as {host}: received: {script} | expected: {expected}");
+        assert!(script.contains("function FindProxyForURL") && !script.contains("alert"), "{script}");
+    }
+}
+
+/// Writes a root that is valid for a year from `starts_in_days` on.
+fn write_root(directory: &std::path::Path, starts_in_days: i64) {
+    std::fs::create_dir_all(directory).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
+    params.not_before = time::OffsetDateTime::now_utc() + time::Duration::days(starts_in_days);
+    params.not_after = params.not_before + time::Duration::days(365);
+    let certificate = params.self_signed(&key).unwrap();
+    std::fs::write(directory.join("root-cert.pem"), certificate.pem()).unwrap();
+    std::fs::write(directory.join("root-key.pem"), key.serialize_pem()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_outside_its_validity_is_reported_and_kept() {
+    let authority = FakeAuthority::new();
+    for (starts_in_days, expected) in [(30, "is valid only from"), (-400, "expired on")] {
+        let mut written = String::new();
+        let core = FakeCore::start_with_ca(
+            &authority,
+            &[],
+            |_| {},
+            |directory| {
+                write_root(directory, starts_in_days);
+                written = std::fs::read_to_string(directory.join("root-cert.pem")).unwrap();
+            },
+        )
+        .await;
+        let report = core.report.lock().unwrap().clone();
+        let problems = report.failures.join("; ");
+        assert!(
+            problems.contains(expected) && problems.contains("replace the CA"),
+            "a root from day {starts_in_days}: received {problems:?} | expected: it {expected} and what to do"
+        );
+        assert_eq!(report.ca_pem, written, "the root was replaced");
     }
 }
 

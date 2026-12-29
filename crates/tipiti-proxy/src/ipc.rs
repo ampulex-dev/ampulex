@@ -53,6 +53,11 @@ pub struct Settings {
     pub cosmetics: bool,
     pub scriptlets: bool,
     pub full_urls: bool,
+    /// Names of this network, which the automatic proxy configuration sends
+    /// past the proxy: `dns.local_names` with all below them, and the names of
+    /// `dns.record`, of which `*.` ones stand for all below a name.
+    pub local_names: Vec<String>,
+    pub record_names: Vec<String>,
 }
 
 /// Ids of the lists that a policy chose, or `None` for all of them.
