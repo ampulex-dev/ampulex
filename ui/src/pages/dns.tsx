@@ -67,6 +67,8 @@ export function Dns() {
         />
       </Card>
 
+      <Encrypted />
+
       <Upstreams />
       <Routes />
       <Records />
@@ -469,6 +471,37 @@ function Records() {
           </li>
         ))}
       </ul>
+    </Card>
+  );
+}
+
+function Encrypted() {
+  const isOn = useStore(
+    (s) => s.value<boolean>('dns.encrypted.tls') || s.value<boolean>('dns.encrypted.https'),
+  );
+  const hasFiles = useStore(
+    (s) => !!(s.value<string>('dns.encrypted.cert') || s.value<string>('panel.cert')),
+  );
+  const selfSigned = isOn && !hasFiles;
+  return (
+    <Card
+      title="Encrypted queries"
+      help="DNS over TLS and DNS over HTTPS, on the addresses above. Others on the network cannot read these queries."
+    >
+      <Toggle path="dns.encrypted.tls" label="DNS over TLS" help="For Android’s Private DNS." />
+      <Toggle path="dns.encrypted.https" label="DNS over HTTPS" help="For browsers, at /dns-query." />
+      <div class="grid">
+        <Num path="dns.encrypted.tls_port" label="TLS port" min={1} max={65535} />
+        <Num path="dns.encrypted.https_port" label="HTTPS port" min={1} max={65535} />
+        <Text path="dns.encrypted.cert" label="Certificate file" placeholder="That of the panel" />
+        <Text path="dns.encrypted.key" label="Key file" placeholder="That of the panel" />
+      </div>
+      {selfSigned && (
+        <p class="help">
+          The certificate is self-signed. Android’s Private DNS and browsers accept only one of a public
+          authority, for a name that leads to this server.
+        </p>
+      )}
     </Card>
   );
 }

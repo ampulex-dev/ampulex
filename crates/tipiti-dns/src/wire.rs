@@ -657,6 +657,58 @@ fn finish_reply(out: &mut Vec<u8>, request: &[u8], query: &Query, age: Option<Ag
     }
 }
 
+/// The EDNS option that only fills a message (RFC 7830).
+const PADDING: u16 = 12;
+/// Answers to clients that pad are filled to a multiple of this (RFC 8467).
+const ANSWER_BLOCK: usize = 468;
+
+/// Whether a query asks for a padded answer, by padding itself.
+pub fn wants_padding(request: &[u8]) -> bool {
+    let Ok(records) = Records::new(request) else { return false };
+    records.map_while(Result::ok).filter(|r| r.rtype == qtype::OPT).any(|opt| {
+        let mut options = &request[opt.data..opt.end];
+        while let [a, b, c, d, rest @ ..] = options {
+            if u16::from_be_bytes([*a, *b]) == PADDING {
+                return true;
+            }
+            options = rest.get(usize::from(u16::from_be_bytes([*c, *d]))..).unwrap_or_default();
+        }
+        false
+    })
+}
+
+/// Pads a reply to the next block, or as far as a message can go. Only a reply
+/// that ends with the empty EDNS record written here can take it.
+pub fn pad(reply: &mut Vec<u8>) {
+    let Ok(mut records) = Records::new(reply) else { return };
+    let end = reply.len();
+    let is_last_and_empty = |r: Record| r.rtype == qtype::OPT && r.data == r.end && r.end == end;
+    if !records.any(|r| r.is_ok_and(is_last_and_empty)) || end + 4 > MAX_MESSAGE {
+        return;
+    }
+    let missing = ((ANSWER_BLOCK - (end + 4) % ANSWER_BLOCK) % ANSWER_BLOCK).min(MAX_MESSAGE - end - 4);
+    reply[end - 2..].copy_from_slice(&(missing as u16 + 4).to_be_bytes());
+    reply.extend_from_slice(&PADDING.to_be_bytes());
+    reply.extend_from_slice(&(missing as u16).to_be_bytes());
+    reply.resize(end + 4 + missing, 0);
+}
+
+/// Seconds a reply stays good, for caches that only see the message around it:
+/// its smallest TTL. 0 for errors and replies without records.
+pub fn freshness(reply: &[u8]) -> u32 {
+    if reply.len() < HEADER || !matches!(reply[3] & 0x0f, rcode::NOERROR | rcode::NXDOMAIN) {
+        return 0;
+    }
+    let Ok(records) = Records::new(reply) else { return 0 };
+    let ttls = records.map_while(Result::ok).filter(|r| r.rtype != qtype::OPT).map(|record| {
+        // "Nothing here" lasts no longer than the minimum of the SOA.
+        let is_soa = record.section == Section::Authority && record.rtype == qtype::SOA;
+        let minimum = is_soa.then(|| u32_at(reply, record.end.saturating_sub(4)).ok()).flatten();
+        minimum.map_or(record.ttl, |minimum| minimum.min(record.ttl))
+    });
+    ttls.min().unwrap_or(0)
+}
+
 /// Data of a locally generated answer.
 #[derive(Clone, Copy, Debug)]
 pub enum LocalData<'a> {
@@ -932,6 +984,72 @@ mod tests {
             .filter(|r| r.rtype != qtype::OPT)
             .map(|r| r.ttl)
             .collect()
+    }
+
+    /// A query for `name` whose EDNS record carries `options`.
+    fn with_options(name: &str, options: &[u8]) -> Vec<u8> {
+        let mut request = query(name, qtype::A).encode(7, false);
+        let at = request.len() - 2;
+        request[at..].copy_from_slice(&(options.len() as u16).to_be_bytes());
+        request.extend_from_slice(options);
+        request
+    }
+
+    #[test]
+    fn only_a_query_with_padding_asks_for_a_padded_answer() {
+        assert!(wants_padding(&query("example.com", qtype::A).encode(7, true)));
+        // Behind a cookie option.
+        assert!(wants_padding(&with_options("example.com", &[0, 10, 0, 1, 9, 0, 12, 0, 0])));
+        assert!(!wants_padding(&query("example.com", qtype::A).encode(7, false)));
+        assert!(!wants_padding(&with_options("example.com", &[0, 10, 0, 1, 12])));
+        assert!(!wants_padding(&with_options("example.com", &[0, 10, 255, 255])), "cut off");
+        assert!(!wants_padding(&[0; 4]));
+    }
+
+    #[test]
+    fn answers_are_padded_to_whole_blocks() {
+        let request = query("example.com", qtype::A).encode(7, true);
+        let parsed = Query::parse(&request).unwrap();
+        // Around the sizes at which a second block begins, and a large one.
+        for count in [1, 24, 25, 26, 27, 4000] {
+            let addresses = vec![IpAddr::from([192, 0, 2, 1]); count];
+            let mut reply = Vec::new();
+            write_local(&mut reply, &request, &parsed, 0, LocalData::Addresses(&addresses), 60, MAX_MESSAGE);
+            let plain = reply.len();
+            pad(&mut reply);
+            let expected = (plain + 4).next_multiple_of(ANSWER_BLOCK).min(MAX_MESSAGE);
+            assert_eq!(reply.len(), expected, "{count} addresses, {plain} bytes");
+            let records: Vec<_> = Records::new(&reply).unwrap().map(Result::unwrap).collect();
+            assert_eq!(records.last().unwrap().end, reply.len(), "{count} addresses");
+        }
+        // Without EDNS there is no place for it.
+        let mut reply = Vec::new();
+        let bare = Query::new("example.com".parse().unwrap(), qtype::A);
+        write_local(&mut reply, &request, &bare, 0, LocalData::Empty, 60, MAX_MESSAGE);
+        let plain = reply.clone();
+        pad(&mut reply);
+        assert_eq!(reply, plain);
+    }
+
+    #[test]
+    fn an_answer_stays_good_as_long_as_its_shortest_record() {
+        let request = query("example.com", qtype::A).encode(7, false);
+        let parsed = Query::parse(&request).unwrap();
+        let local = |code, data, ttl| {
+            let mut reply = Vec::new();
+            write_local(&mut reply, &request, &parsed, code, data, ttl, MAX_MESSAGE);
+            reply
+        };
+        let address = [IpAddr::from([192, 0, 2, 1])];
+        assert_eq!(freshness(&local(rcode::NOERROR, LocalData::Addresses(&address), 60)), 60);
+        assert_eq!(freshness(&local(rcode::NXDOMAIN, LocalData::Empty, 90)), 90);
+        assert_eq!(freshness(&local(rcode::SERVFAIL, LocalData::Empty, 90)), 0);
+        assert_eq!(freshness(&[0; 4]), 0);
+        // The minimum of an SOA is smaller than its TTL.
+        let mut negative = local(rcode::NOERROR, LocalData::Empty, 300);
+        let at = negative.len() - 11 - 4;
+        negative[at..at + 4].copy_from_slice(&30u32.to_be_bytes());
+        assert_eq!(freshness(&negative), 30);
     }
 
     #[test]

@@ -35,6 +35,14 @@ rebind_exceptions = []
 route = []
 record = []
 
+[dns.encrypted]
+tls = false
+tls_port = 853
+https = false
+https_port = 443
+cert = ""                      # empty: the certificate of the panel
+key = ""
+
 [dns.cache]
 min_ttl = 0
 max_ttl = 86400
@@ -231,6 +239,43 @@ as local, too. The protection cannot know which public IPv6 addresses belong to 
 
 `dns.block.mode` is `null` (`0.0.0.0` and `::`), `nxdomain`, `nodata`, `refused` or `address` with `addresses`.
 
+## Encrypted queries
+
+Tipiti can also answer over DNS over TLS and DNS over HTTPS, so that others on the network cannot read the queries. Both
+are off until you turn them on, listen on the addresses of `dns.bind`, and follow the same access list, rate limit,
+connection limits, policies and query log as plain DNS. A new connection counts against the rate limit like a query.
+Turning one off closes its connections. A device is known by its address here too.
+
+```toml
+[dns.encrypted]
+tls = true                     # DNS over TLS on port 853
+https = true                   # DNS over HTTPS on port 443, at /dns-query
+cert = "/etc/tipiti/dns.pem"   # the full chain
+key = "/etc/tipiti/dns.key"
+```
+
+Without `cert` and `key`, Tipiti uses the certificate of the panel: `panel.cert` and `panel.key`, or else its self-signed
+one. Most clients accept only a certificate of a public authority, issued for the name that they are given. Get one for a
+name of your own, for example from Let's Encrypt with a DNS challenge, and let that name lead to this server in your
+network with a `[[dns.record]]`. Renewed files are loaded within an hour, without a restart. An idle connection is closed
+after 10 seconds, and clients open a new one, which costs little because they resume the session.
+
+If another web server has port 443, choose another `https_port`. Do not set `dns.allow` to `any` to reach Tipiti from
+outside your network, because that opens plain DNS to everyone too; use a VPN.
+
+**Android** (9 and later): turn on `tls`, then under Settings, Network & internet, Private DNS, give the name of the
+certificate. Android uses port 853 only. It accepts no self-signed certificate there, and a phone with a public server as
+its Private DNS skips the filter. Left on "Automatic", Android uses DNS over TLS with the DNS server of the network when
+port 853 answers, and then does not check the certificate.
+
+**Browsers**: turn on `https` and enter `https://dns.example.com/dns-query`, with your name. Firefox has it under Privacy &
+Security, DNS over HTTPS; Chrome and Edge under Security, Use secure DNS.
+
+**iOS and macOS** have no setting to type this in. A configuration profile with a DNS settings payload sets it: the
+protocol `TLS` with `ServerName`, or `HTTPS` with `ServerURL`.
+
+The OpenWrt and other minimal builds have DNS over TLS only.
+
 ## OpenWrt
 
 As installed, Tipiti listens on port 5353 of the router itself, and dnsmasq can send its queries there. The commands are in
@@ -339,7 +384,7 @@ Sizes are written as `256KiB`, `8MiB` or `1GiB`. Each limit has a minimum, so th
 | `limits.dns_cache` | Names that were not used lately leave |
 | `limits.lists` | The previous lists stay, with a warning |
 | `limits.log_memory`, `limits.log_disk` | The oldest entries leave |
-| `limits.tcp_connections` | New TCP connections close at once; UDP is not affected. One client gets a quarter |
+| `limits.tcp_connections` | New TCP connections close at once; UDP is not affected. One address gets a quarter, one IPv6 `/64` half |
 | `limits.inflight` | New queries get SERVFAIL |
 | `proxy.max_connections` | `over_limit`: connect without filtering, or refuse. One client gets half |
 | `proxy.body_buffer` | The rest of that page passes unchanged |

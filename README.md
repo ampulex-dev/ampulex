@@ -41,6 +41,8 @@ device at the server's address. The panel's certificate is self-signed, so brows
 - **DNS upstreams** over UDP, TCP, TLS, HTTPS and QUIC, in pools with five strategies. By default the best upstream is
   asked first and a second one only when it is unusually slow. Domains can have their own pool that is never left.
 - **Lists** in hosts, domain and AdBlock syntax. Every blocked query shows the list and rule responsible.
+- **Encrypted DNS for devices**, off by default: DNS over TLS and DNS over HTTPS. See
+  [docs/configuration.md](docs/configuration.md#encrypted-queries).
 - **Policies per device**, by address, network or MAC address.
 - **Listening** on loopback, the local network, everything, or chosen interfaces and addresses. It follows address changes.
 - **Limits** for every cache, log and queue, with current use beside each one in the panel.

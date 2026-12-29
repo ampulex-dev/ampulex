@@ -1,11 +1,11 @@
 //! `tipitid`: the Tipiti daemon.
 
 mod app;
+mod certificate;
 mod config_file;
 mod fetch;
 mod journal;
 mod lists;
-mod panel_tls;
 #[cfg(feature = "proxy")]
 mod proxy;
 #[cfg(not(feature = "proxy"))]

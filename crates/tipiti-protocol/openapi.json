@@ -312,6 +312,14 @@
                 "prefetch": true,
                 "stale": 86400
               },
+              "encrypted": {
+                "cert": "",
+                "https": false,
+                "https_port": 443,
+                "key": "",
+                "tls": false,
+                "tls_port": 853
+              },
               "keep_browsers_local": true,
               "local_names": [
                 "lan",
@@ -709,6 +717,17 @@
               "stale": 86400
             }
           },
+          "encrypted": {
+            "$ref": "#/components/schemas/EncryptedConfig",
+            "default": {
+              "cert": "",
+              "https": false,
+              "https_port": 443,
+              "key": "",
+              "tls": false,
+              "tls_port": 853
+            }
+          },
           "keep_browsers_local": {
             "default": true,
             "description": "Tell Firefox to keep using this resolver.",
@@ -829,6 +848,44 @@
         "type": "object"
       },
       "Empty": {
+        "type": "object"
+      },
+      "EncryptedConfig": {
+        "additionalProperties": false,
+        "description": "DNS over TLS and DNS over HTTPS for clients, on the addresses of\n`dns.bind`.",
+        "properties": {
+          "cert": {
+            "default": "",
+            "description": "PEM files; the certificate of the panel is used when both are empty.",
+            "type": "string"
+          },
+          "https": {
+            "default": false,
+            "description": "DNS over HTTPS (RFC 8484) at `/dns-query`.",
+            "type": "boolean"
+          },
+          "https_port": {
+            "default": 443,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "default": "",
+            "type": "string"
+          },
+          "tls": {
+            "default": false,
+            "description": "DNS over TLS (RFC 7858).",
+            "type": "boolean"
+          },
+          "tls_port": {
+            "default": 853,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "type": "object"
       },
       "EnrollConfig": {

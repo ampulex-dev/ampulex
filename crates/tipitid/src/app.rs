@@ -1,11 +1,11 @@
 //! The running daemon: owns every module and applies configuration changes.
 
 use crate::{
+    certificate::{self, Encrypted},
     config_file::{self, ConfigError, ConfigFile, Document},
     fetch::{self, Lookup},
     journal::Journal,
     lists::Lists,
-    panel_tls,
     proxy::{self, Launcher, ProxyModule},
     services::{self, Services},
 };
@@ -45,7 +45,7 @@ const EARLY_PAUSE: Duration = Duration::from_secs(1);
 const INTERFACE_SETTLE: Duration = Duration::from_millis(500);
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
-/// How often the files of the panel certificate are looked at.
+/// How often the files of the certificates are looked at.
 const CERTIFICATE_INTERVAL: Duration = Duration::from_secs(3600);
 /// Older entries are hidden at once, so this is only about deleting them.
 const EXPIRY_INTERVAL: Duration = Duration::from_secs(3600);
@@ -91,6 +91,8 @@ pub struct App {
     panel_problem: RwLock<Option<String>>,
     /// The certificate in the panel's access rules.
     certificate: RwLock<Certificate>,
+    /// The certificate of the listeners for encrypted DNS.
+    encrypted: Encrypted,
     /// Held by the one search of the log that runs.
     searches: Arc<Mutex<()>>,
     /// Own rules that do nothing, found when they were applied.
@@ -110,7 +112,7 @@ pub struct App {
 #[derive(Clone, Default)]
 struct Certificate {
     acceptor: Option<TlsAcceptor>,
-    written: panel_tls::Written,
+    written: certificate::Written,
 }
 
 /// What the panel accepts, on a machine with these interface addresses.
@@ -173,6 +175,9 @@ struct Prepared {
     new: Arc<Document>,
     access_rules: Access,
     certificate: Certificate,
+    /// Why the panel's certificate is the one from before.
+    panel_error: Option<String>,
+    encrypted: certificate::Prepared,
     filter: Filter,
     ignored_rules: Arc<[String]>,
 }
@@ -219,6 +224,7 @@ impl App {
             listeners: RwLock::default(),
             panel_problem: RwLock::default(),
             certificate: RwLock::default(),
+            encrypted: Encrypted::default(),
             searches: Arc::default(),
             ignored_rules,
             resolver,
@@ -235,6 +241,7 @@ impl App {
         let config = app.settings();
         let (rules, certificate) = app.access_or_fallback(&config)?;
         write(&app.certificate, certificate);
+        app.encrypted.start(&config, &app.paths.data)?;
         let panel = Panel::new(app.clone(), app.auth.clone(), Assets::new(app.paths.panel.clone()), rules);
         let _ = app.panel.set(panel);
         app.slots.set_limit(config.limits.tcp_connections);
@@ -277,37 +284,48 @@ impl App {
     fn access(&self, config: &Config) -> Result<(Access, Certificate), String> {
         let panel = &config.panel;
         // Read first, so that a change while loading is seen by the hourly check.
-        let written = panel_tls::written(panel);
+        let written = certificate::written(certificate::panel_files(panel));
         let acceptor = match panel.tls {
             TlsMode::Off => None,
-            _ => Some(panel_tls::acceptor(panel, &self.paths.data, &config.server.name)?),
+            _ => Some(certificate::panel_acceptor(panel, &self.paths.data, &config.server.name)?),
         };
         let addresses = interfaces::addresses().unwrap_or_default();
         Ok((access(config, acceptor.clone(), &addresses), Certificate { acceptor, written }))
+    }
+
+    /// Like [`access`](Self::access), but while the settings name the same
+    /// files, a certificate that does not load any more does not stop a change:
+    /// the one in use stays, and the error says why.
+    fn access_or_kept(
+        &self,
+        old: &Config,
+        config: &Config,
+    ) -> Result<(Access, Certificate, Option<String>), String> {
+        let loaded = self.access(config).map(|(rules, certificate)| (rules, certificate, None));
+        loaded.or_else(|error| {
+            let kept = read(&self.certificate);
+            let is_same = certificate::panel_files(&old.panel) == certificate::panel_files(&config.panel);
+            if !is_same || kept.acceptor.is_none() {
+                return Err(error);
+            }
+            let addresses = interfaces::addresses().unwrap_or_default();
+            Ok((access(config, kept.acceptor.clone(), &addresses), kept, Some(error)))
+        })
     }
 
     /// Takes a certificate that was renewed on disk. Returns whether there is one.
     fn reload_certificate(&self, config: &Config) -> bool {
         let mut certificate = read(&self.certificate);
         let data = &self.paths.data;
-        match panel_tls::renewed(&config.panel, data, &config.server.name, &mut certificate.written) {
-            None => false,
-            Some(Ok(acceptor)) => {
-                certificate.acceptor = Some(acceptor);
-                write(&self.certificate, certificate);
-                write(&self.panel_problem, None);
-                true
-            }
-            Some(Err(error)) => {
-                let problem =
-                    format!("The panel cannot load its certificate and keeps the previous one: {error}");
-                if read(&self.panel_problem).as_ref() != Some(&problem) {
-                    eprintln!("tipitid: {problem}");
-                }
-                write(&self.panel_problem, Some(problem));
-                false
-            }
-        }
+        let name = &config.server.name;
+        let written = &mut certificate.written;
+        let mut problem = read(&self.panel_problem);
+        let renewed = certificate::renewed_panel(&config.panel, data, name, written, &mut problem);
+        write(&self.panel_problem, problem);
+        let Some(acceptor) = renewed else { return false };
+        certificate.acceptor = Some(acceptor);
+        write(&self.certificate, certificate);
+        true
     }
 
     /// Binds listeners for `config` and returns the services left without any address.
@@ -317,7 +335,13 @@ impl App {
         self.resolver.set_on_link(services::on_link(&addresses));
         let panel = self.panel.get().ok_or("the panel is not ready")?;
         let plan = services::plan(config, &addresses);
-        let (statuses, issues) = services.apply(&plan, &self.resolver, &self.slots, panel).await;
+        let certificate = &self.encrypted.certificate;
+        let (statuses, mut issues) =
+            services.apply(&plan, &self.resolver, &self.slots, certificate, panel).await;
+        if config.dns.encrypted.https && !cfg!(feature = "https") {
+            let message = "invalid value: true | expected: false, as this build has no DNS over HTTPS";
+            issues.push(ConfigIssue { path: "dns.encrypted.https".into(), message: message.into() });
+        }
         write(&self.listeners, statuses);
         self.proxy.configure(config, &addresses);
         self.write_local_access(services.local_panel());
@@ -380,10 +404,11 @@ impl App {
         // The lock stays held, so saves keep their order.
         let prepared = {
             let (app, old) = (self.clone(), old.clone());
-            tokio::task::spawn_blocking(move || app.prepare(change(&old)?))
+            tokio::task::spawn_blocking(move || app.prepare(&old.config, change(&old)?))
         };
-        let Prepared { new, access_rules, certificate, filter, ignored_rules } =
-            prepared.await.map_err(|error| ApiFailure::new(500, error.to_string()))??;
+        let prepared = prepared.await.map_err(|error| ApiFailure::new(500, error.to_string()))??;
+        let Prepared { new, access_rules, certificate, panel_error, encrypted, filter, ignored_rules } =
+            prepared;
         let config = &*new.config;
         let is_new_resolver = changes_resolver(&old.config, config);
         if is_new_resolver {
@@ -416,8 +441,17 @@ impl App {
         if let Some(panel) = self.panel.get() {
             panel.set_access(access_rules);
             write(&self.certificate, certificate);
-            write(&self.panel_problem, None);
+            // A problem that is already known says more.
+            let problem = panel_error.map(|error| {
+                read(&self.panel_problem).unwrap_or_else(|| {
+                    let new = certificate::kept_panel_problem(&error);
+                    eprintln!("tipitid: {new}");
+                    new
+                })
+            });
+            write(&self.panel_problem, problem);
         }
+        self.encrypted.take(encrypted);
         // Policy and rules change together.
         self.resolver.set_filter(filter);
         self.slots.set_limit(config.limits.tcp_connections);
@@ -425,6 +459,9 @@ impl App {
         let revision = new.revision();
         let restart = config.server.workers != old.config.server.workers;
         let mut warnings = ignored_rules.to_vec();
+        // Nothing else tells the one who saves that a certificate did not load.
+        warnings.extend(read(&self.panel_problem));
+        warnings.extend(self.encrypted.problem());
         write(&self.ignored_rules, ignored_rules);
         write(&self.document, new);
         self.configured.notify_waiters();
@@ -439,14 +476,19 @@ impl App {
 
     /// What applying `document` needs and only takes time to make. Changes
     /// nothing, and belongs off the async threads.
-    fn prepare(&self, document: Document) -> ApiResult<Prepared> {
+    fn prepare(&self, old: &Config, document: Document) -> ApiResult<Prepared> {
         let config = &*document.config;
-        let (access_rules, certificate) = self.access(config).map_err(|message| {
+        let loaded = self.access_or_kept(old, config);
+        let (access_rules, certificate, panel_error) = loaded.map_err(|message| {
             ApiFailure::invalid_config(vec![ConfigIssue { path: "panel.cert".into(), message }])
+        })?;
+        let encrypted = self.encrypted.prepare(old, config, &self.paths.data).map_err(|message| {
+            ApiFailure::invalid_config(vec![ConfigIssue { path: "dns.encrypted.cert".into(), message }])
         })?;
         let filter = filter(config, self.resolver.filter().rules.compiled().clone());
         let ignored_rules = rule_warnings(config);
-        Ok(Prepared { new: Arc::new(document), access_rules, certificate, filter, ignored_rules })
+        let new = Arc::new(document);
+        Ok(Prepared { new, access_rules, certificate, panel_error, encrypted, filter, ignored_rules })
     }
 
     fn listener_warnings(&self) -> Vec<String> {
@@ -481,7 +523,12 @@ impl App {
                 let mut is_renewed = false;
                 if certificate_checked.elapsed() >= CERTIFICATE_INTERVAL {
                     certificate_checked = Instant::now();
-                    is_renewed = app.reload_certificate(&config);
+                    let (app, config) = (app.clone(), config.clone());
+                    let check = tokio::task::spawn_blocking(move || {
+                        app.encrypted.renew(&config, &app.paths.data);
+                        app.reload_certificate(&config)
+                    });
+                    is_renewed = check.await.unwrap_or(false);
                 }
                 // Binding tells DNS about new networks; the panel needs them too.
                 if (follows || is_renewed)
@@ -601,6 +648,7 @@ impl App {
     fn warnings(&self, config: &Config, memory: &MemoryUse) -> Vec<String> {
         let mut warnings = self.listener_warnings();
         warnings.extend(read(&self.panel_problem));
+        warnings.extend(self.encrypted.problem());
         warnings.extend(self.lists.warnings(config));
         warnings.extend(self.proxy.warnings(config));
         warnings.extend(read(&self.ignored_rules).iter().cloned());

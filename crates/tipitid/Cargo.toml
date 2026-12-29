@@ -10,9 +10,11 @@ license.workspace = true
 [features]
 default = ["standard"]
 # Everything. OpenWrt minimal builds use `--no-default-features`.
-standard = ["panel", "quic", "proxy"]
+standard = ["panel", "quic", "proxy", "https"]
 panel = ["tipiti-api/panel"]
 quic = ["tipiti-dns/quic"]
+# DNS over HTTPS for clients; DNS over TLS is always there.
+https = ["tipiti-dns/https"]
 # HTTP proxy with optional inspection.
 proxy = ["dep:tipiti-proxy"]
 

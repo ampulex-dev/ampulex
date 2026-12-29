@@ -32,6 +32,6 @@ RUN mkdir -p /image/etc/tipiti /image/usr/bin /image/var/lib \
 FROM scratch
 COPY --from=build /image /
 VOLUME ["/etc/tipiti", "/var/lib"]
-EXPOSE 53/udp 53/tcp 8053 8080 8081 8082
+EXPOSE 53/udp 53/tcp 443/tcp 853/tcp 8053 8080 8081 8082
 HEALTHCHECK --interval=30s --timeout=5s CMD ["/usr/bin/tipitid", "health"]
 ENTRYPOINT ["/usr/bin/tipitid"]
