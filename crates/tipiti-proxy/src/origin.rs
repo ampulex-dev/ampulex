@@ -251,8 +251,11 @@ async fn start(
     let stream = TokioIo::new(LenientEnd(stream));
     if http2 {
         let (sender, connection) = conn::http2::Builder::new(TokioExecutor::new())
-            .initial_stream_window_size(256 << 10)
-            .initial_connection_window_size(1 << 20)
+            // What an origin may send ahead of the client, so also what a slow
+            // client can make the proxy hold for one connection. Twice the
+            // stream window, so that one stalled stream leaves room for others.
+            .initial_stream_window_size(1 << 20)
+            .initial_connection_window_size(2 << 20)
             .max_header_list_size(MAX_HEADERS)
             .handshake(stream)
             .await?;

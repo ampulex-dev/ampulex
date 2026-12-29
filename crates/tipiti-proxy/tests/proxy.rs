@@ -77,6 +77,24 @@ impl FakeAuthority {
 
 /// How much of the endless download the origin managed to send.
 static ENDLESS: AtomicUsize = AtomicUsize::new(0);
+static ENDLESS_H2: AtomicUsize = AtomicUsize::new(0);
+
+/// Waits until an origin stops sending because nobody reads. A slow machine
+/// needs a while to fill the buffers of the system, which hold most of it. A
+/// busy one also pauses in between, so one quiet second is not a halt.
+async fn assert_it_halts(sent_by_origin: &AtomicUsize) {
+    let (mut sent, mut quiet_seconds) = (0, 0);
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = std::mem::replace(&mut sent, sent_by_origin.load(Ordering::Relaxed));
+        assert!(sent < 24 << 20, "{sent} bytes left the origin");
+        quiet_seconds = if sent == before { quiet_seconds + 1 } else { 0 };
+        if quiet_seconds == 3 {
+            break;
+        }
+    }
+    assert_eq!(quiet_seconds, 3, "the origin keeps sending: {sent} bytes so far");
+}
 
 async fn origin_response(
     mut request: Request<Incoming>,
@@ -97,9 +115,26 @@ async fn origin_response(
             builder.header("x-large", "y".repeat(40_000)).body(body).unwrap()
         }
         "/endless" => {
-            let body = StreamBody::new(Endless);
+            let body = StreamBody::new(Endless(&ENDLESS));
             builder.body(body.boxed_unsync()).unwrap()
         }
+        "/endless-h2" => {
+            let body = StreamBody::new(Endless(&ENDLESS_H2));
+            builder.body(body.boxed_unsync()).unwrap()
+        }
+        "/moved" => builder
+            .status(StatusCode::FOUND)
+            .header("location", "/page")
+            .header("content-type", "text/html")
+            .header("etag", "\"m\"")
+            .body(Full::from(PAGE).boxed_unsync())
+            .unwrap(),
+        // Redirect statuses whose body a browser shows, without a `location`.
+        path @ ("/300" | "/302") => builder
+            .status(path[1..].parse::<u16>().unwrap())
+            .header("content-type", "text/html")
+            .body(Full::from(PAGE).boxed_unsync())
+            .unwrap(),
         "/socket" => {
             let upgrade = hyper::upgrade::on(&mut request);
             tokio::spawn(async move {
@@ -123,7 +158,7 @@ async fn origin_response(
     })
 }
 
-struct Endless;
+struct Endless(&'static AtomicUsize);
 
 impl futures_core::Stream for Endless {
     type Item = Result<Frame<Bytes>, Infallible>;
@@ -131,7 +166,7 @@ impl futures_core::Stream for Endless {
         self: std::pin::Pin<&mut Self>,
         _: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        ENDLESS.fetch_add(64 << 10, Ordering::Relaxed);
+        self.0.fetch_add(64 << 10, Ordering::Relaxed);
         std::task::Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(&[7; 64 << 10])))))
     }
 }
@@ -497,6 +532,8 @@ async fn passes_blocks_and_inspects() {
     let policy = page.headers()["content-security-policy"].to_str().unwrap().to_owned();
     assert!(policy.starts_with("script-src 'self' 'nonce-"), "{policy}");
     assert!(!page.headers().contains_key("alt-svc") && !page.headers().contains_key("content-length"));
+    // Stored for going back, unlike with `no-store`.
+    assert_eq!(page.headers()["cache-control"], "private, no-cache");
     let html = text(page).await;
     assert!(html.contains(".ad{display:none!important}") && html.contains("tipitiSetConstant"), "{html}");
     assert!(
@@ -654,21 +691,117 @@ async fn slow_clients_do_not_make_the_proxy_buffer() {
         core.tls(core.device_roots(&authority, true), "site.example", port, &[b"http/1.1"]).await.unwrap();
     let mut sender = http1(stream).await;
     let response = sender.send_request(get("/endless", "empty")).await.unwrap();
-    // Nobody reads the body, so the origin must come to a halt. A slow machine
-    // needs a while to fill the buffers of the system, which hold most of it.
-    // A busy one also pauses in between, so one quiet second is not a halt.
-    let (mut sent, mut quiet_seconds) = (0, 0);
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let before = std::mem::replace(&mut sent, ENDLESS.load(Ordering::Relaxed));
-        assert!(sent < 24 << 20, "{sent} bytes left the origin");
-        quiet_seconds = if sent == before { quiet_seconds + 1 } else { 0 };
-        if quiet_seconds == 3 {
-            break;
-        }
-    }
-    assert_eq!(quiet_seconds, 3, "the origin keeps sending: {sent} bytes so far");
+    // Nobody reads the body, so the origin must come to a halt.
+    assert_it_halts(&ENDLESS).await;
     drop(response);
+}
+
+/// Over HTTP/2 the windows limit what waits in the proxy, however many streams
+/// there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_http2_downloads_do_not_make_the_proxy_buffer() {
+    let authority = FakeAuthority::new();
+    let port = origin(Some(authority.server("site.example", false, &[b"h2"]))).await;
+    let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    let stream = core.tls(core.device_roots(&authority, true), "site.example", port, &[b"h2"]).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.unwrap();
+    tokio::spawn(connection);
+    let mut unread = Vec::new();
+    for _ in 0..32 {
+        let request = get(&format!("https://site.example:{port}/endless-h2"), "empty");
+        sender.ready().await.unwrap();
+        unread.push(sender.send_request(request).await.unwrap());
+    }
+    assert_it_halts(&ENDLESS_H2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirects_are_not_rewritten() {
+    let authority = FakeAuthority::new();
+    let port = origin(None).await;
+    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    core.load(RULES).await;
+    let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
+    let request = get(&format!("http://site.example:{port}/moved"), "document");
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers().get("etag").map(|v| v.as_bytes()), Some(&b"\"m\""[..]));
+    assert!(!response.headers().contains_key("cache-control"), "{:?}", response.headers());
+    assert_eq!(text(response).await, PAGE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirect_statuses_that_browsers_show_are_rewritten() {
+    let authority = FakeAuthority::new();
+    let port = origin(None).await;
+    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    core.load(RULES).await;
+    let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
+    for status in [300, 302] {
+        sender.ready().await.unwrap();
+        let request = get(&format!("http://site.example:{port}/{status}"), "document");
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        let body = text(response).await;
+        assert!(
+            body.contains(".ad{display:none!important}"),
+            "{status} without location: received {body:?} | expected: the rewritten page"
+        );
+    }
+}
+
+/// An HTTP/2 origin that reports the windows that the proxy gives it: for a
+/// stream and for the connection.
+async fn windows_origin(tls: Arc<ServerConfig>) -> (u16, mpsc::UnboundedReceiver<(u32, u32)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (windows, received) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut stream = TlsAcceptor::from(tls.clone()).accept(stream).await.unwrap();
+            let windows = windows.clone();
+            tokio::spawn(async move {
+                let mut preface = [0; 24];
+                stream.read_exact(&mut preface).await.unwrap();
+                stream.write_all(&http2_frame(4, 0, 0, &[])).await.unwrap();
+                // Without a setting or an update, a window has this size.
+                let (mut per_stream, mut connection) = (None, None);
+                while per_stream.is_none() || connection.is_none() {
+                    let mut header = [0; 9];
+                    stream.read_exact(&mut header).await.unwrap();
+                    let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                    let mut payload = vec![0; length as usize];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    let number = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap());
+                    match header[3] {
+                        4 if header[4] & 1 == 0 => {
+                            let initial =
+                                payload.as_chunks::<6>().0.iter().find(|entry| entry[..2] == [0, 4]);
+                            per_stream = Some(initial.map_or(65_535, |entry| number(&entry[2..])));
+                        }
+                        8 if number(&header[5..]) == 0 => connection = Some(65_535 + number(&payload)),
+                        _ => {}
+                    }
+                }
+                let _ = windows.send((per_stream.unwrap(), connection.unwrap()));
+                // Keeps the connection open for as long as the proxy does.
+                let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+            });
+        }
+    });
+    (port, received)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_stream_leaves_an_http2_origin_room_for_others() {
+    let authority = FakeAuthority::new();
+    let (port, mut windows) = windows_origin(authority.server("site.example", false, &[b"h2"])).await;
+    let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    let roots = core.device_roots(&authority, true);
+    let _stream = core.tls(roots, "site.example", port, &[b"h2"]).await.unwrap();
+    let found = timeout(Duration::from_secs(5), windows.recv()).await.expect("the windows in time").unwrap();
+    assert_eq!(found, (1 << 20, 2 << 20), "expected: 1 MiB for a stream and 2 MiB for the connection");
 }
 
 #[tokio::test(flavor = "multi_thread")]

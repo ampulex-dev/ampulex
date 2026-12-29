@@ -198,7 +198,9 @@ impl PageRewriter {
             None => self.rewrite(chunk),
             Some(_) if self.ended => {}
             Some(decoder) => {
-                let result = decoder.write_all(chunk);
+                // The decoder keeps up to 32 KiB until more arrives, which would
+                // hold back the start of a page that the server sends early.
+                let result = decoder.write_all(chunk).and_then(|()| decoder.flush());
                 let plain = std::mem::take(decoder.get_mut());
                 self.decoded |= !plain.is_empty();
                 match result {
@@ -326,6 +328,28 @@ mod tests {
             format!("<html><head></head><body><a title=\"{}\">x</a></body></html>", "y".repeat(200_000));
         let out = String::from_utf8(rewrite(page.as_bytes(), Encoding::Identity, 64 << 10).unwrap()).unwrap();
         assert_eq!(out.replace(&injection().html(), ""), page);
+    }
+
+    /// A server may send the head of a page long before the rest.
+    #[test]
+    fn a_flushed_part_of_a_gzip_page_is_passed_on_at_once() {
+        // Longer than the decoder's buffer of 32 KiB, and compressible.
+        let start = format!("<html><head></head><body>{}", "<p>first part</p>".repeat(4000));
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(start.as_bytes()).unwrap();
+        encoder.flush().unwrap();
+        let mut rewriter =
+            PageRewriter::new(injection(), Encoding::Gzip, charset("text/html").unwrap(), 1 << 20);
+        let mut out = Vec::new();
+        for part in encoder.get_ref().chunks(rewriter.step()) {
+            out.extend(rewriter.write(part).unwrap());
+        }
+        let out = String::from_utf8(out).unwrap().replace(&injection().html(), "");
+        assert_eq!(
+            out.len(),
+            start.len(),
+            "bytes of the first part that were passed on before the rest came"
+        );
     }
 
     #[test]
