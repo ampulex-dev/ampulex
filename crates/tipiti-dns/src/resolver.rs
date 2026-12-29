@@ -28,7 +28,10 @@ use tipiti_protocol::{
     config::{BlockMode, Config, Level, NO_FALLBACK},
     net::{Cidr, Network, canonical, is_internal, is_private},
 };
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::{Notify, watch},
+    time::timeout,
+};
 
 /// Names that ask whether this network filters DNS. Answering "no such name"
 /// keeps Firefox or an Apple device on this resolver.
@@ -409,6 +412,7 @@ pub struct Resolver {
     on_link: ArcSwap<Vec<Cidr>>,
     filter: ArcSwap<Filter>,
     neighbors: ArcSwap<HashMap<IpAddr, [u8; 6]>>,
+    neighbor_missed: Notify,
     cache: Cache,
     flights: Mutex<Flights>,
     inflight: AtomicU32,
@@ -453,6 +457,7 @@ impl Resolver {
             on_link: ArcSwap::default(),
             filter: ArcSwap::from_pointee(filter),
             neighbors: ArcSwap::default(),
+            neighbor_missed: Notify::new(),
             cache: Cache::new(config.limits.dns_cache.as_usize(), random()),
             flights: Mutex::default(),
             inflight: AtomicU32::new(0),
@@ -495,6 +500,12 @@ impl Resolver {
 
     pub fn neighbors(&self) -> Arc<HashMap<IpAddr, [u8; 6]>> {
         self.neighbors.load_full()
+    }
+
+    /// Returns when a client was not in the neighbor table although a device
+    /// is matched by MAC address, as with a new address of one.
+    pub async fn neighbor_missed(&self) {
+        self.neighbor_missed.notified().await;
     }
 
     /// Networks attached to this machine, for the `onlink` access rule.
@@ -571,7 +582,16 @@ impl Resolver {
     }
 
     fn identify_with(&self, filter: &Filter, client: IpAddr) -> Client {
-        let mac = if filter.policy.needs_mac() { self.neighbors.load().get(&client).copied() } else { None };
+        let mac = filter.policy.needs_mac().then(|| {
+            let mac = self.neighbors.load().get(&client).copied();
+            // The query goes on with what is known now. The machine itself is in
+            // no table.
+            if mac.is_none() && !client.is_loopback() {
+                self.neighbor_missed.notify_one();
+            }
+            mac
+        });
+        let mac = mac.flatten();
         filter.policy.identify(client, mac)
     }
 
@@ -1235,6 +1255,30 @@ mod tests {
         fn last_outcome(&self) -> Outcome {
             self.observer.0.lock().unwrap().last().unwrap().1
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_without_a_mac_asks_for_the_neighbor_table() {
+        let by_mac = |c: &mut Config| {
+            c.device = vec![DeviceConfig {
+                id: "tv".into(),
+                matches: vec!["aa:bb:cc:dd:ee:ff".into()],
+                ..DeviceConfig::default()
+            }];
+        };
+        let missed =
+            async |resolver: &Resolver| timeout(Duration::ZERO, resolver.neighbor_missed()).await.is_ok();
+        let resolver = bench(|_| {}).resolver;
+        resolver.identify(CLIENT.parse().unwrap());
+        assert!(!missed(&resolver).await, "asked although no device is matched by MAC address");
+        let resolver = bench(by_mac).resolver;
+        resolver.identify("127.0.0.1".parse().unwrap());
+        assert!(!missed(&resolver).await, "asked for this machine");
+        resolver.set_neighbors([(CLIENT.parse().unwrap(), [1; 6])].into());
+        resolver.identify(CLIENT.parse().unwrap());
+        assert!(!missed(&resolver).await, "asked for a client that is in the table");
+        resolver.identify("192.168.1.51".parse().unwrap());
+        assert!(missed(&resolver).await, "expected: a new table for an unknown client");
     }
 
     fn record(name: &str, value: &str) -> RecordConfig {

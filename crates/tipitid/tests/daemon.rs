@@ -630,6 +630,33 @@ fn the_health_check_asks_the_running_daemon() {
     }
 }
 
+/// A save that takes long, here because a certificate is read from a pipe, is
+/// no reason for DNS to wait.
+#[test]
+#[cfg(unix)]
+fn dns_answers_while_settings_are_saved() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    let (cert, key) = (daemon.directory.join("cert.pem"), daemon.directory.join("key.pem"));
+    assert!(Command::new("mkfifo").arg(&cert).status().unwrap().success(), "cannot make a pipe");
+    fs::write(&key, "").unwrap();
+    let mut settings = daemon.api("GET", "/config", None).json();
+    settings["config"]["panel"]["cert"] = json!(cert);
+    settings["config"]["panel"]["key"] = json!(key);
+    let (opened, is_read) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let save = scope.spawn(|| daemon.api("PUT", "/config", Some(&settings)));
+        // Opening to write returns once the daemon has opened the pipe to read.
+        scope.spawn(|| opened.send(fs::OpenOptions::new().write(true).open(&cert)));
+        let writer =
+            is_read.recv_timeout(Duration::from_secs(20)).expect("the daemon to read the certificate");
+        let answer = daemon.resolve_at(daemon.dns, "sub.ads.example", false);
+        drop(writer);
+        assert!(answer.is_some(), "no DNS answer during a save | expected: one");
+        assert_eq!(save.join().unwrap().status, 422, "an empty certificate");
+    });
+}
+
 #[test]
 fn starting_without_a_usable_dns_address_fails() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
