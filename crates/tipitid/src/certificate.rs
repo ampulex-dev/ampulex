@@ -141,22 +141,31 @@ fn build(cert: &[u8], key: &[u8]) -> Result<ServerConfig, String> {
         .map_err(|e| format!("invalid certificate: {e}"))
 }
 
+/// Before the Unix seconds at which the self-signed certificate was made.
+const MADE: &str = "made: ";
+
+/// Whether a self-signed certificate is far from its end. `text` starts with
+/// its date. One from the future was made with a wrong clock.
+fn is_fresh(text: &[u8], now: OffsetDateTime) -> bool {
+    let line = text.split(|byte| *byte == b'\n').next().and_then(|line| std::str::from_utf8(line).ok());
+    let made = line.and_then(|line| line.strip_prefix(MADE)?.parse().ok());
+    let made = made.and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());
+    made.is_some_and(|made| made <= now && now < made + (LIFETIME - RENEW_BEFORE))
+}
+
 /// Loads the generated certificate, or makes a new one when it is missing,
 /// damaged, close to its end, or lacks a configured host name.
 fn self_signed(data: &Path, hosts: &[String], name: &str) -> Result<ServerConfig, String> {
-    // Names, key and certificate share one file, so they always fit together.
+    // Names, date, key and certificate share one file, so they always fit
+    // together. The time of the file would be new after a copy.
     let path = data.join("panel-tls.pem");
     let mut names = vec!["localhost".to_owned()];
     names.extend(hosts.iter().map(|h| h.to_ascii_lowercase()));
     let header = format!("names: {}\n", names.join(" "));
-    let is_fresh = fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|written| SystemTime::now().duration_since(written).ok())
-        .is_some_and(|age| age < LIFETIME - RENEW_BEFORE);
-    if is_fresh
-        && let Ok(pem) = fs::read(&path)
-        && pem.starts_with(header.as_bytes())
+    let now = OffsetDateTime::now_utc();
+    if let Ok(pem) = fs::read(&path)
+        && let Some(rest) = pem.strip_prefix(header.as_bytes())
+        && is_fresh(rest, now)
         && let Ok(server) = build(&pem, &pem)
     {
         return Ok(server);
@@ -165,12 +174,11 @@ fn self_signed(data: &Path, hosts: &[String], name: &str) -> Result<ServerConfig
     let key = rcgen::KeyPair::generate().map_err(failed)?;
     let mut params = rcgen::CertificateParams::new(names).map_err(failed)?;
     params.distinguished_name.push(rcgen::DnType::CommonName, format!("{name} panel"));
-    let now = OffsetDateTime::now_utc();
     params.not_before = now - Duration::from_secs(86_400);
     params.not_after = now + LIFETIME;
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     let cert = params.self_signed(&key).map_err(failed)?.pem();
-    let pem = header + &key.serialize_pem() + &cert;
+    let pem = header + &format!("{MADE}{}\n", now.unix_timestamp()) + &key.serialize_pem() + &cert;
     if let Err(error) = tipiti_platform::files::write_private(&path, pem.as_bytes()) {
         // TLS works anyway; browsers only ask again after a restart.
         eprintln!("tipitid: cannot write {}: {error}", path.display());
@@ -471,6 +479,27 @@ mod tests {
         encrypted.renew(&config, &data);
         assert!(shows(&encrypted, &late));
         assert_eq!(encrypted.problem(), None);
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_copied_certificate_is_as_old_as_it_was() {
+        let data = directory("panel-copied");
+        let path = data.join("panel-tls.pem");
+        let config = PanelConfig::default();
+        panel_acceptor(&config, &data, "Tipiti").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let (start, rest) = text.split_once(MADE).expect("the date");
+        let (_, rest) = rest.split_once('\n').unwrap();
+        for (case, days, is_kept) in [("recent", 789, true), ("ending", 791, false), ("future", -1, false)] {
+            let made = now - days * 86_400;
+            let copy = format!("{start}{MADE}{made}\n{rest}");
+            // Written just now, as a restored backup is.
+            fs::write(&path, &copy).unwrap();
+            panel_acceptor(&config, &data, "Tipiti").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap() == copy, is_kept, "kept the {case} one");
+        }
         fs::remove_dir_all(data).unwrap();
     }
 
