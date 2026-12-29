@@ -47,10 +47,19 @@ export function ago(unixSeconds: number, now = Date.now() / 1000): string {
   return seconds < 5 ? 'now' : `${duration(seconds).split(' ').slice(0, 2).join(' ')} ago`;
 }
 
+// Built once: making them costs far more than using them.
+const TIME = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+const DAY = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+
 /** The time of day, with the date when that is not today. */
 export function moment(unixMs: number, now = Date.now()): string {
   const date = new Date(unixMs);
-  const time = date.toLocaleTimeString([], { hour12: false });
+  const time = TIME.format(date);
   if (date.toDateString() === new Date(now).toDateString()) return time;
-  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+  return `${DAY.format(date)}, ${time}`;
 }

@@ -13,7 +13,7 @@ import { post } from '../api.ts';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, NumberInput, Select, Text, Toggle } from '../fields.tsx';
 import { milliseconds, number } from '../format.ts';
-import { usePolling, useStore } from '../store.ts';
+import { store, usePolling, useStore } from '../store.ts';
 import { Action, Badge, Card, Empty } from '../ui.tsx';
 import { uniqueId } from './filters.tsx';
 
@@ -43,10 +43,6 @@ export function fromDetail(detail: UpstreamDetail): UpstreamConfig {
 }
 
 export function Dns() {
-  const store = useStore();
-  const pools = store.value<PoolConfig[]>('dns.pool');
-  const { data } = usePolling<UpstreamStatus[]>('/upstreams', 3);
-  const poolNames = pools.map((p): [string, string] => [p.name, p.name]);
   return (
     <>
       <Card
@@ -71,81 +67,10 @@ export function Dns() {
         />
       </Card>
 
-      <Card
-        title="Upstream servers"
-        help="The first pool answers everything that no route covers. When a pool fails, its fallback takes over."
-        actions={
-          <button
-            type="button"
-            onClick={() =>
-              store.set('dns.pool', [
-                ...pools,
-                {
-                  name: uniqueId(
-                    'pool',
-                    pools.map((p) => p.name),
-                  ),
-                  strategy: 'strict',
-                  upstreams: ['udp://192.168.1.1'],
-                  fallback: null,
-                },
-              ])
-            }
-          >
-            Add pool
-          </button>
-        }
-      >
-        {pools.map((pool, index) => (
-          <Pool
-            key={index}
-            index={index}
-            pool={pool}
-            others={poolNames.filter(([name]) => name !== pool.name)}
-            status={data?.filter((s) => s.pool === pool.name) ?? []}
-            remove={
-              pools.length > 1
-                ? () =>
-                    store.set(
-                      'dns.pool',
-                      pools.filter((p) => p !== pool),
-                    )
-                : undefined
-            }
-          />
-        ))}
-        <div class="grid">
-          <Num path="dns.timeout_ms" label="Give up after" unit="ms" min={250} max={60000} />
-        </div>
-        <Lines
-          path="dns.bootstrap"
-          label="Bootstrap servers"
-          help="Plain DNS servers used only to find the addresses of the servers above."
-        />
-      </Card>
-
-      <Routes pools={poolNames} />
+      <Upstreams />
+      <Routes />
       <Records />
-
-      <Card title="Blocked answers">
-        <div class="grid">
-          <Select
-            path="dns.block.mode"
-            label="Answer blocked names with"
-            options={[
-              ['null', '0.0.0.0 and :: (recommended)'],
-              ['nxdomain', 'No such name'],
-              ['nodata', 'An empty answer'],
-              ['refused', 'A refusal'],
-              ['address', 'The addresses below'],
-            ]}
-          />
-          <Num path="dns.block.ttl" label="Devices remember it for" unit="s" />
-          {store.value<string>('dns.block.mode') === 'address' && (
-            <Lines path="dns.block.addresses" label="Addresses" placeholder="192.168.1.2" />
-          )}
-        </div>
-      </Card>
+      <BlockedAnswers />
 
       <Card
         title="Cache"
@@ -196,6 +121,95 @@ export function Dns() {
   );
 }
 
+/** Choices of a pool, as a text that stays the same while no name changes. */
+function usePoolNames(): [string, string][] {
+  const names = useStore((s) => JSON.stringify(s.value<PoolConfig[]>('dns.pool').map((p) => p.name)));
+  return (JSON.parse(names) as string[]).map((name) => [name, name]);
+}
+
+function Upstreams() {
+  const pools = useStore((s) => s.value<PoolConfig[]>('dns.pool'));
+  const { data } = usePolling<UpstreamStatus[]>('/upstreams', 3);
+  const poolNames = pools.map((p): [string, string] => [p.name, p.name]);
+  return (
+    <Card
+      title="Upstream servers"
+      help="The first pool answers everything that no route covers. When a pool fails, its fallback takes over."
+      actions={
+        <button
+          type="button"
+          onClick={() =>
+            store.set('dns.pool', [
+              ...pools,
+              {
+                name: uniqueId(
+                  'pool',
+                  pools.map((p) => p.name),
+                ),
+                strategy: 'strict',
+                upstreams: ['udp://192.168.1.1'],
+                fallback: null,
+              },
+            ])
+          }
+        >
+          Add pool
+        </button>
+      }
+    >
+      {pools.map((pool, index) => (
+        <Pool
+          key={index}
+          index={index}
+          pool={pool}
+          others={poolNames.filter(([name]) => name !== pool.name)}
+          status={data?.filter((s) => s.pool === pool.name) ?? []}
+          remove={
+            pools.length > 1
+              ? () =>
+                  store.set(
+                    'dns.pool',
+                    pools.filter((p) => p !== pool),
+                  )
+              : undefined
+          }
+        />
+      ))}
+      <div class="grid">
+        <Num path="dns.timeout_ms" label="Give up after" unit="ms" min={250} max={60000} />
+      </div>
+      <Lines
+        path="dns.bootstrap"
+        label="Bootstrap servers"
+        help="Plain DNS servers used only to find the addresses of the servers above."
+      />
+    </Card>
+  );
+}
+
+function BlockedAnswers() {
+  const byAddress = useStore((s) => s.value<string>('dns.block.mode') === 'address');
+  return (
+    <Card title="Blocked answers">
+      <div class="grid">
+        <Select
+          path="dns.block.mode"
+          label="Answer blocked names with"
+          options={[
+            ['null', '0.0.0.0 and :: (recommended)'],
+            ['nxdomain', 'No such name'],
+            ['nodata', 'An empty answer'],
+            ['refused', 'A refusal'],
+            ['address', 'The addresses below'],
+          ]}
+        />
+        <Num path="dns.block.ttl" label="Devices remember it for" unit="s" />
+        {byAddress && <Lines path="dns.block.addresses" label="Addresses" placeholder="192.168.1.2" />}
+      </div>
+    </Card>
+  );
+}
+
 function Pool(props: {
   index: number;
   pool: PoolConfig;
@@ -203,11 +217,12 @@ function Pool(props: {
   status: UpstreamStatus[];
   remove: (() => void) | undefined;
 }) {
-  const store = useStore();
   const path = `dns.pool.${props.index}`;
   const { upstreams, strategy } = props.pool;
   const setUpstreams = (next: UpstreamConfig[]) => store.set(`${path}.upstreams`, next);
-  const issue = store.issues.find((i) => i.path.startsWith(`dns.pool[${props.index}].upstreams`))?.message;
+  const issue = useStore(
+    (s) => s.issues.find((i) => i.path.startsWith(`dns.pool[${props.index}].upstreams`))?.message,
+  );
   return (
     <div class={`pool${issue ? ' invalid' : ''}`} data-path="dns.pool.*.upstreams">
       <div class="grid">
@@ -360,9 +375,10 @@ function Upstream(props: {
   );
 }
 
-function Routes({ pools }: { pools: [string, string][] }) {
-  const store = useStore();
-  const routes = store.value<RouteConfig[]>('dns.route');
+function Routes() {
+  const pools = usePoolNames();
+  const count = useStore((s) => s.value<RouteConfig[]>('dns.route').length);
+  const routes = () => store.value<RouteConfig[]>('dns.route');
   return (
     <Card
       title="Routes"
@@ -372,7 +388,7 @@ function Routes({ pools }: { pools: [string, string][] }) {
           type="button"
           onClick={() =>
             store.set('dns.route', [
-              ...routes,
+              ...routes(),
               { domains: ['lan'], pool: pools[0]?.[0] ?? 'main', fallback: 'none' },
             ])
           }
@@ -381,8 +397,8 @@ function Routes({ pools }: { pools: [string, string][] }) {
         </button>
       }
     >
-      {routes.length === 0 && <Empty>All domains use the first pool.</Empty>}
-      {routes.map((route, index) => (
+      {count === 0 && <Empty>All domains use the first pool.</Empty>}
+      {Array.from({ length: count }, (_, index) => (
         <div class="pool" key={index}>
           <Lines path={`dns.route.${index}.domains`} label="Domains, with their subdomains" />
           <div class="grid">
@@ -403,7 +419,7 @@ function Routes({ pools }: { pools: [string, string][] }) {
             onClick={() =>
               store.set(
                 'dns.route',
-                routes.filter((r) => r !== route),
+                routes().filter((_, n) => n !== index),
               )
             }
           >
@@ -416,8 +432,8 @@ function Routes({ pools }: { pools: [string, string][] }) {
 }
 
 function Records() {
-  const store = useStore();
-  const records = store.value<RecordConfig[]>('dns.record');
+  const count = useStore((s) => s.value<RecordConfig[]>('dns.record').length);
+  const records = () => store.value<RecordConfig[]>('dns.record');
   return (
     <Card
       title="Local records"
@@ -425,15 +441,15 @@ function Records() {
       actions={
         <button
           type="button"
-          onClick={() => store.set('dns.record', [...records, { name: '', value: '', ttl: 300 }])}
+          onClick={() => store.set('dns.record', [...records(), { name: '', value: '', ttl: 300 }])}
         >
           Add record
         </button>
       }
     >
-      {records.length === 0 && <Empty>No records.</Empty>}
+      {count === 0 && <Empty>No records.</Empty>}
       <ul class="items">
-        {records.map((_, index) => (
+        {Array.from({ length: count }, (_, index) => (
           <li key={index} class="grid record">
             <Text path={`dns.record.${index}.name`} label="Name" placeholder="nas.lan" />
             <Text path={`dns.record.${index}.value`} label="Address or name" placeholder="192.168.1.10" />
@@ -444,7 +460,7 @@ function Records() {
               onClick={() =>
                 store.set(
                   'dns.record',
-                  records.filter((_, n) => n !== index),
+                  records().filter((_, n) => n !== index),
                 )
               }
             >

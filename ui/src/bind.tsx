@@ -1,8 +1,9 @@
 // Chooses where a service listens and shows which addresses that means.
-import { useId, useState } from 'preact/hooks';
+import { useEffect, useId, useState } from 'preact/hooks';
 import type { Interface } from './api.gen.ts';
+import { get, whileVisible } from './api.ts';
 import { describedBy } from './fields.tsx';
-import { usePolling, useStore } from './store.ts';
+import { store, useStore } from './store.ts';
 import { Chip } from './ui.tsx';
 
 const CHOICES: [value: string, label: string, help: string][] = [
@@ -33,13 +34,49 @@ export function resolveBind(targets: string[], interfaces: Interface[]): string[
   return [...new Set(found)];
 }
 
+// One answer for all controls of a page.
+let known: Interface[] = [];
+let asking = false;
+const readers = new Set<(found: Interface[]) => void>();
+
+function askForInterfaces() {
+  if (asking) return;
+  asking = true;
+  get<Interface[]>('/interfaces')
+    .then((found) => {
+      if (JSON.stringify(found) === JSON.stringify(known)) return;
+      known = found;
+      for (const reader of readers) reader(found);
+    })
+    .catch(() => {})
+    .finally(() => {
+      asking = false;
+    });
+}
+
+/** The interfaces of the server, asked when the page opens or becomes visible. */
+function useInterfaces(): Interface[] {
+  const [found, setFound] = useState(known);
+  useEffect(() => {
+    readers.add(setFound);
+    setFound(known);
+    const end = whileVisible(() => {
+      askForInterfaces();
+      return () => {};
+    });
+    return () => {
+      readers.delete(setFound);
+      end();
+    };
+  }, []);
+  return found;
+}
+
 export function Bind(props: { path: string; label: string }) {
-  const store = useStore();
-  const { data } = usePolling<Interface[]>('/interfaces', 15);
+  const interfaces = useInterfaces();
   const [address, setAddress] = useState('');
   const id = useId();
-  const interfaces = data ?? [];
-  const targets = store.value<string[]>(props.path);
+  const targets = useStore((s) => s.value<string[]>(props.path));
   const toggle = (target: string) =>
     store.set(
       props.path,
@@ -47,7 +84,7 @@ export function Bind(props: { path: string; label: string }) {
     );
   const known = new Set([...CHOICES.map(([value]) => value), ...interfaces.map((i) => `if:${i.name}`)]);
   const custom = targets.filter((target) => !known.has(target));
-  const issue = store.issues.find((i) => i.path.startsWith(props.path))?.message;
+  const issue = useStore((s) => s.issues.find((i) => i.path.startsWith(props.path))?.message);
   const add = () => {
     const value = address.trim();
     if (value && !targets.includes(value)) store.set(props.path, [...targets, value]);

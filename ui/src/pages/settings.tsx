@@ -1,21 +1,13 @@
 import { useEffect, useState } from 'preact/hooks';
-import type { ApiToken, Applied, CreatedToken, RawConfig } from '../api.gen.ts';
+import type { ApiToken, Applied, CreatedToken, RawConfig, Status } from '../api.gen.ts';
 import { call, get, post, startSession } from '../api.ts';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
 import { bytes, parseBytes } from '../format.ts';
-import { usePolling, useStore } from '../store.ts';
+import { store, usePolling, useStore } from '../store.ts';
 import { Action, Card, Empty } from '../ui.tsx';
-import { useStatus } from './overview.tsx';
 
 export function Settings() {
-  const { status } = useStatus();
-  const store = useStore();
-  const used = (path: string) => status?.memory.limits.find((l) => l.path === path)?.used;
-  const total = ['limits.dns_cache', 'limits.lists', 'limits.log_memory']
-    .map((path) => parseBytes(store.value<string>(path)) ?? 0)
-    .reduce((sum, size) => sum + size, 0);
-  const free = (status?.memory.available ?? 0) + (status?.memory.resident ?? 0);
   return (
     <>
       <Card
@@ -57,46 +49,7 @@ export function Settings() {
         />
       </Card>
 
-      <Card
-        title="Limits"
-        id="limits"
-        help={`The memory limits add up to ${bytes(total)}. ${status ? `${bytes(status.memory.available)} are free on this machine.` : ''}`}
-      >
-        {free > 0 && total > free && (
-          <p class="issue">These limits allow more memory than this machine has free.</p>
-        )}
-        <div class="grid">
-          <Size path="limits.dns_cache" label="DNS cache" used={used('limits.dns_cache')} minimum="256KiB" />
-          <Size
-            path="limits.lists"
-            label="Compiled lists"
-            used={used('limits.lists')}
-            minimum="1MiB"
-            help="About 7 MB for each million domains."
-          />
-          <Size path="limits.list_download" label="Largest list download" minimum="256KiB" />
-          <Size
-            path="limits.log_memory"
-            label="Query log in memory"
-            used={used('limits.log_memory')}
-            minimum="64KiB"
-          />
-          <Size
-            path="limits.log_disk"
-            label="Query log on disk"
-            used={used('limits.log_disk')}
-            minimum="1MiB, or 0 to never write to disk"
-          />
-          <Num path="limits.tcp_connections" label="TCP connections" min={16} />
-          <Num path="limits.inflight" label="Queries waiting for an answer" min={64} />
-          <Num
-            path="server.workers"
-            label="Worker threads"
-            max={255}
-            help="0 means one, enough for a home network. Needs a restart."
-          />
-        </div>
-      </Card>
+      <Limits />
 
       <Card title="Privacy">
         <Select
@@ -156,6 +109,73 @@ export function Settings() {
       <Tokens />
       <Raw />
     </>
+  );
+}
+
+const MEMORY_LIMITS = ['limits.dns_cache', 'limits.lists', 'limits.log_memory'];
+
+/** The sum of the memory limits in the draft, in bytes. */
+const useMemoryTotal = () =>
+  useStore((s) => MEMORY_LIMITS.reduce((sum, path) => sum + (parseBytes(s.value<string>(path)) ?? 0), 0));
+
+// These two follow the sum on their own, so that typing a limit renders no other field.
+function MemorySum({ status }: { status: Status | null }) {
+  const total = useMemoryTotal();
+  return (
+    <>
+      The memory limits add up to {bytes(total)}.{' '}
+      {status && `${bytes(status.memory.available)} are free on this machine.`}
+    </>
+  );
+}
+
+function MemoryWarning({ status }: { status: Status | null }) {
+  const total = useMemoryTotal();
+  const free = (status?.memory.available ?? 0) + (status?.memory.resident ?? 0);
+  if (free === 0 || total <= free) return null;
+  return <p class="issue">These limits allow more memory than this machine has free.</p>;
+}
+
+/** Asks for the status now and then: what is in use needs no live stream. */
+function Limits() {
+  const saved = useStore((s) => s.saved);
+  const { data: status } = usePolling<Status>('/status', 30, saved);
+  const used = (path: string) => status?.memory.limits.find((l) => l.path === path)?.used;
+  return (
+    <Card title="Limits" id="limits" help={<MemorySum status={status} />}>
+      <MemoryWarning status={status} />
+      <div class="grid">
+        <Size path="limits.dns_cache" label="DNS cache" used={used('limits.dns_cache')} minimum="256KiB" />
+        <Size
+          path="limits.lists"
+          label="Compiled lists"
+          used={used('limits.lists')}
+          minimum="1MiB"
+          help="About 7 MB for each million domains."
+        />
+        <Size path="limits.list_download" label="Largest list download" minimum="256KiB" />
+        <Size
+          path="limits.log_memory"
+          label="Query log in memory"
+          used={used('limits.log_memory')}
+          minimum="64KiB"
+        />
+        <Size
+          path="limits.log_disk"
+          label="Query log on disk"
+          used={used('limits.log_disk')}
+          minimum="1MiB, or 0 to never write to disk"
+        />
+        <Num path="limits.tcp_connections" label="TCP connections" min={16} />
+        <Num path="limits.inflight" label="Queries waiting for an answer" min={64} />
+        <Num
+          path="server.workers"
+          label="Worker threads"
+          max={255}
+          help="0 means one, enough for a home network. Needs a restart."
+        />
+      </div>
+    </Card>
   );
 }
 
@@ -252,7 +272,8 @@ function Tokens() {
 
 /** The configuration file itself, comments included. */
 function Raw() {
-  const store = useStore();
+  const saved = useStore((s) => s.saved);
+  const dirty = useStore((s) => s.dirty);
   const [raw, setRaw] = useState<RawConfig | null>(null);
   const [text, setText] = useState('');
   const load = async () => {
@@ -262,9 +283,9 @@ function Raw() {
   };
   useEffect(() => {
     if (raw && text === raw.toml) load().catch(() => {});
-  }, [store.saved]);
+  }, [saved]);
   // Both buttons below load the configuration, which drops what was not saved.
-  const lost = store.dirty ? 'Unsaved changes of the settings above are lost. Continue?' : '';
+  const lost = dirty ? 'Unsaved changes of the settings above are lost. Continue?' : '';
   return (
     <Card title="Configuration file" help="Everything above in one file. Invalid content is never applied.">
       {raw === null ? (

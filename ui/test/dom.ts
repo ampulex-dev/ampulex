@@ -18,6 +18,8 @@ export class Refusal {
 /** Answers `fetch` from a table of `METHOD /path`, without the query. */
 export class FakeDaemon {
   requests: string[] = [];
+  /** Requests that their sender gave up. */
+  aborted: string[] = [];
   private routes = new Map<string, Handler>();
 
   on(route: string, handler: Handler) {
@@ -30,7 +32,9 @@ export class FakeDaemon {
     this.requests.push(`${method} ${path}`);
     const handler = this.routes.get(`${method} ${path.split('?')[0]}`);
     if (!handler) throw new TypeError(`no fake answer for ${method} ${path}`);
+    init?.signal?.addEventListener('abort', () => this.aborted.push(`${method} ${path}`));
     const content = await handler(init?.body === undefined ? path : JSON.parse(String(init.body)));
+    if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
     if (content instanceof Refusal)
       return { ok: false, status: content.status, json: async () => ({ error: content.error }) };
     return { ok: true, status: 200, json: async () => content };

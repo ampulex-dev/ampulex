@@ -3,7 +3,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
 import { bytes, parseBytes } from './format.ts';
-import { getPath, same, useStore } from './store.ts';
+import { getPath, same, store, useStore } from './store.ts';
 
 interface Common {
   path: string;
@@ -20,18 +20,23 @@ const shownBelow = (id: string, issue: string | undefined, help: ComponentChildr
   describedBy(issue !== undefined && `${id}-issue`, !!help && `${id}-help`);
 
 function Field(props: Common & { id: string; wide?: boolean; children: ComponentChildren }) {
-  const store = useStore();
-  const issue = store.issue(props.path);
+  const issue = useStore((s) => s.issue(props.path));
   // Entries of a list have no default.
-  const initial =
-    props.path.includes('.') && !/\.\d+\./.test(props.path) ? getPath(store.defaults, props.path) : undefined;
-  const changed = initial !== undefined && !same(store.value(props.path), initial);
+  const hasDefault = props.path.includes('.') && !/\.\d+\./.test(props.path);
+  const changed = useStore((s) => {
+    const initial = hasDefault ? getPath(s.defaults, props.path) : undefined;
+    return initial !== undefined && !same(s.value(props.path), initial);
+  });
   return (
     <div class={`field${props.wide ? ' wide' : ''}${issue ? ' invalid' : ''}`}>
       <div class="field-label">
         <label for={props.id}>{props.label}</label>
         {changed && (
-          <button type="button" class="link" onClick={() => store.set(props.path, initial)}>
+          <button
+            type="button"
+            class="link"
+            onClick={() => store.set(props.path, getPath(store.defaults, props.path))}
+          >
             Use default
           </button>
         )}
@@ -52,14 +57,15 @@ function Field(props: Common & { id: string; wide?: boolean; children: Component
 }
 
 export function Text(props: Common & { placeholder?: string; wide?: boolean }) {
-  const store = useStore();
+  const value = useStore((s) => s.value<string | null>(props.path) ?? '');
+  const issue = useStore((s) => s.issue(props.path));
   const id = useId();
   return (
     <Field {...props} id={id}>
       <input
         id={id}
-        value={store.value<string | null>(props.path) ?? ''}
-        aria-describedby={shownBelow(id, store.issue(props.path), props.help)}
+        value={value}
+        aria-describedby={shownBelow(id, issue, props.help)}
         placeholder={props.placeholder}
         spellcheck={false}
         autocomplete="off"
@@ -79,7 +85,7 @@ function useTypedText<T extends string | number>(
   read: (text: string) => T | null,
   change: (value: T) => void,
 ) {
-  const { resets } = useStore();
+  const resets = useStore((s) => s.resets);
   const [text, setText] = useState(String(value));
   /** What the draft holds through this input. */
   const own = useRef(value);
@@ -149,17 +155,18 @@ export function NumberInput(props: {
 }
 
 export function Num(props: Common & { min?: number; max?: number; unit?: string }) {
-  const store = useStore();
+  const value = useStore((s) => s.value<number>(props.path));
+  const issue = useStore((s) => s.issue(props.path));
   const id = useId();
   return (
     <Field {...props} id={id}>
       <div class="with-unit">
         <NumberInput
           id={id}
-          value={store.value<number>(props.path)}
+          value={value}
           min={props.min ?? 0}
           max={props.max}
-          describedBy={shownBelow(id, store.issue(props.path), props.help)}
+          describedBy={shownBelow(id, issue, props.help)}
           onValue={(value) => store.set(props.path, value)}
         />
         {props.unit && <span>{props.unit}</span>}
@@ -170,9 +177,9 @@ export function Num(props: Common & { min?: number; max?: number; unit?: string 
 
 /** A byte count. Text that is not a size never reaches the draft. */
 export function Size(props: Common & { used?: number; minimum: string }) {
-  const store = useStore();
+  const value = useStore((s) => s.value<string>(props.path) ?? '');
+  const issue = useStore((s) => s.issue(props.path));
   const id = useId();
-  const value = store.value<string>(props.path);
   const typed = useTypedText(
     value,
     (text) => (parseBytes(text) === null ? null : text.trim()),
@@ -188,7 +195,7 @@ export function Size(props: Common & { used?: number; minimum: string }) {
         aria-describedby={describedBy(
           invalid && `${id}-size`,
           `${id}-limits`,
-          shownBelow(id, store.issue(props.path), props.help),
+          shownBelow(id, issue, props.help),
         )}
         spellcheck={false}
       />
@@ -206,17 +213,17 @@ export function Size(props: Common & { used?: number; minimum: string }) {
 }
 
 export function Toggle(props: Common & { disabled?: boolean }) {
-  const store = useStore();
+  const value = useStore((s) => s.value<boolean>(props.path));
+  const issue = useStore((s) => s.issue(props.path));
   const id = useId();
-  const issue = store.issue(props.path);
   return (
     <div class="field toggle">
       <input
         id={id}
         type="checkbox"
         role="switch"
-        aria-checked={store.value<boolean>(props.path)}
-        checked={store.value<boolean>(props.path)}
+        aria-checked={value}
+        checked={value}
         disabled={props.disabled}
         aria-describedby={shownBelow(id, issue, props.help)}
         onChange={(e) => store.set(props.path, e.currentTarget.checked)}
@@ -239,14 +246,15 @@ export function Toggle(props: Common & { disabled?: boolean }) {
 }
 
 export function Select(props: Common & { options: [value: string, label: string][]; empty?: string }) {
-  const store = useStore();
+  const value = useStore((s) => s.value<string | null>(props.path) ?? '');
+  const issue = useStore((s) => s.issue(props.path));
   const id = useId();
   return (
     <Field {...props} id={id}>
       <select
         id={id}
-        value={store.value<string | null>(props.path) ?? ''}
-        aria-describedby={shownBelow(id, store.issue(props.path), props.help)}
+        value={value}
+        aria-describedby={shownBelow(id, issue, props.help)}
         onChange={(e) => store.set(props.path, e.currentTarget.value === '' ? null : e.currentTarget.value)}
       >
         {props.empty && <option value="">{props.empty}</option>}
@@ -262,9 +270,12 @@ export function Select(props: Common & { options: [value: string, label: string]
 
 /** One entry per line. Blank lines are kept while typing and dropped on blur. */
 export function Lines(props: Common & { placeholder?: string; rows?: number }) {
-  const store = useStore();
+  // A removed entry has no lines for a moment.
+  const saved = useStore((s) => (s.value<string[] | undefined>(props.path) ?? []).join('\n'));
+  const issue = useStore((s) => s.issue(props.path));
+  // Errors of single lines have their own path below this one.
+  const inside = useStore((s) => (s.issue(props.path) === undefined ? s.issueBelow(props.path) : undefined));
   const id = useId();
-  const saved = store.value<string[]>(props.path).join('\n');
   const [text, setText] = useState(saved);
   const parse = (value: string) =>
     value
@@ -274,8 +285,6 @@ export function Lines(props: Common & { placeholder?: string; rows?: number }) {
   useEffect(() => {
     setText((current) => (parse(current).join('\n') === saved ? current : saved));
   }, [saved]);
-  // Errors of single lines have their own path below this one.
-  const inside = store.issue(props.path) === undefined ? store.issueBelow(props.path) : undefined;
   return (
     <Field {...props} id={id} wide>
       <textarea
@@ -286,7 +295,7 @@ export function Lines(props: Common & { placeholder?: string; rows?: number }) {
         value={text}
         aria-describedby={describedBy(
           inside !== undefined && `${id}-line`,
-          shownBelow(id, store.issue(props.path), props.help),
+          shownBelow(id, issue, props.help),
         )}
         onInput={(e) => {
           setText(e.currentTarget.value);

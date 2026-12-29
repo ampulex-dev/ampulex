@@ -1,18 +1,20 @@
-import { beforeEach, describe, expect, test } from 'bun:test';
+import { beforeEach, describe, expect, jest, test } from 'bun:test';
+import { options, type VNode } from 'preact';
 import { act } from 'preact/test-utils';
 import type { Config, ListenerStatus, QueryEntry } from '../src/api.gen.ts';
 import { listen, Reachability } from '../src/api.ts';
 import { App, SaveBar } from '../src/app.tsx';
+import { Bind } from '../src/bind.tsx';
 import { Lines, Num, Size } from '../src/fields.tsx';
 import { moment } from '../src/format.ts';
 import { Devices } from '../src/pages/devices.tsx';
 import { Dns } from '../src/pages/dns.tsx';
 import { Filters } from '../src/pages/filters.tsx';
-import { dnsServer } from '../src/pages/overview.tsx';
+import { dnsServer, Overview } from '../src/pages/overview.tsx';
 import { Queries } from '../src/pages/queries.tsx';
 import { Settings } from '../src/pages/settings.tsx';
-import { panelAddress, store } from '../src/store.ts';
-import { Meter } from '../src/ui.tsx';
+import { panelAddress, store, usePolling } from '../src/store.ts';
+import { Ago, Meter } from '../src/ui.tsx';
 import { browser, button, click, FakeEventSource, find, Refusal, settle, show, type } from './dom.ts';
 
 const page = browser();
@@ -517,4 +519,200 @@ test('the address for devices is one that they can reach', () => {
     port: 53,
   });
   expect(dnsServer(listeners('[fd00::1]:53'), '[fd00::1]').addresses).toEqual(['fd00::1']);
+});
+
+/** The names of the components that render while `work` runs. */
+async function rendered(work: () => unknown): Promise<string[]> {
+  const names: string[] = [];
+  const hooks = options as { diffed?: (vnode: VNode) => void };
+  const previous = hooks.diffed;
+  hooks.diffed = (vnode) => {
+    if (typeof vnode.type === 'function' && vnode.type.name !== 'Fragment') names.push(vnode.type.name);
+    previous?.(vnode);
+  };
+  try {
+    await act(async () => void (await work()));
+  } finally {
+    hooks.diffed = previous;
+  }
+  return names;
+}
+
+describe('work that is not needed', () => {
+  const status = {
+    blocking: true,
+    paused_seconds: 0,
+    uptime_seconds: 1,
+    blocked_domains: 1,
+    counters: { queries: 1, blocked: 0, cached: 0, forwarded: 1, failed: 0, refused: 0, upstream_us: 0 },
+    memory: { resident: 1, available: 1, limits: [] },
+    listeners: [],
+    warnings: [],
+  };
+
+  test('a typed character renders only its field', async () => {
+    const records = Array.from({ length: 100 }, (_, n) => ({
+      name: `n${n}.lan`,
+      value: '10.0.0.1',
+      ttl: 300,
+    }));
+    store.draft = store.saved = { ...config(), dns: { ...config().dns, record: records } } as Config;
+    page.daemon.on('GET /upstreams', () => []);
+    page.daemon.on('GET /interfaces', () => []);
+    await show(page, <Dns />);
+    const name = find(page.root, '.record input');
+    // The first one also turns "Use default" and the save bar on.
+    await type(name, 'x');
+    const names = await rendered(() => type(name, 'xy'));
+    expect(names.sort()).toEqual(['Field', 'Text']);
+    // An error still shows, and goes with the next character.
+    await act(() => {
+      store.issues = [{ path: 'dns.record[0].name', message: 'not a name' }];
+      store.set('server.name', 'other');
+    });
+    expect(page.root.textContent).toContain('not a name');
+    await type(name, 'xyz');
+    expect(page.root.textContent).not.toContain('not a name');
+  });
+
+  test('the settings ask for the status now and then, and after a save', async () => {
+    page.daemon.on('GET /status', () => ({ memory: { limits: [], available: 1, resident: 1 } }));
+    page.daemon.on('GET /interfaces', () => []);
+    page.daemon.on('GET /tokens', () => []);
+    const asked = () => page.daemon.requests.filter((r) => r === 'GET /status').length;
+    await show(page, <Settings />);
+    expect([asked(), FakeEventSource.opened.length]).toEqual([1, 0]);
+    await settle(30_000);
+    expect(asked()).toBe(2);
+    // What a save does to the store.
+    await act(() => {
+      store.saved = config();
+      store.set('server.name', 'x');
+    });
+    await settle();
+    expect(asked()).toBe(3);
+  });
+
+  test('an answer like the last one renders nothing', async () => {
+    let answer = { n: 1 };
+    // A new object each time, as a parsed answer is.
+    page.daemon.on('GET /lists', () => ({ ...answer }));
+    let renders = 0;
+    function Probe() {
+      const { data } = usePolling<{ n: number }>('/lists', 5);
+      renders++;
+      return <p>{data?.n}</p>;
+    }
+    await show(page, <Probe />);
+    const before = renders;
+    await settle(5000);
+    expect(renders).toBe(before);
+    answer = { n: 2 };
+    await settle(5000);
+    expect(page.root.textContent).toBe('2');
+  });
+
+  test('ages still move while the answer stays the same', async () => {
+    jest.setSystemTime(1_000_000_000_000);
+    await show(page, <Ago at={1_000_000_000 - 60} />);
+    expect(page.root.textContent).toBe('1 min ago');
+    await settle(60_000);
+    expect(page.root.textContent).toBe('2 min ago');
+  });
+
+  test('one answer serves all address choices', async () => {
+    page.daemon.on('GET /interfaces', () => [{ name: 'eth7', addresses: [], loopback: false, up: true }]);
+    await show(
+      page,
+      <>
+        <Bind path="dns.bind" label="a" />
+        <Bind path="dns.bind" label="b" />
+      </>,
+    );
+    expect(page.daemon.requests).toEqual(['GET /interfaces']);
+    expect(page.root.textContent?.match(/eth7/g)).toHaveLength(2);
+    await settle(60_000);
+    expect(page.daemon.requests).toHaveLength(1);
+  });
+
+  test('typing a filter keeps the live stream and gives up the older search', async () => {
+    const answers: (() => void)[] = [];
+    page.daemon.on(
+      'GET /queries',
+      () => new Promise((done) => answers.push(() => done({ entries: [], next: null }))),
+    );
+    await show(page, <Queries />);
+    await settle(200);
+    const search = find(page.root, 'input[aria-label="Domain"]');
+    await type(search, 'ads');
+    await settle(200);
+    expect(FakeEventSource.opened).toHaveLength(1);
+    expect(page.daemon.aborted).toEqual(['GET /queries?limit=100&search=&client=&outcome=']);
+    for (const answer of answers) answer();
+    await settle();
+    // The stream is older than the filter, which counts all the same.
+    const live = (id: number, domain: string) =>
+      ({ id, domain, time: 0, client: 'c', kind: 'A', outcome: 'forwarded', duration_us: 1 }) as QueryEntry;
+    await act(() => {
+      FakeEventSource.opened[0]?.send('query', live(1, 'ads.example'));
+      FakeEventSource.opened[0]?.send('query', live(2, 'other.example'));
+    });
+    await settle(500);
+    expect(page.root.querySelectorAll('td.domain')).toHaveLength(1);
+    // Waiting entries are checked again when they are shown.
+    await act(() => FakeEventSource.opened[0]?.send('query', live(3, 'ads.net')));
+    await type(search, 'ads.example');
+    await settle(500);
+    expect(page.root.textContent).not.toContain('ads.net');
+  });
+
+  test('new entries render new rows only', async () => {
+    const entry = (id: number) =>
+      ({
+        id,
+        domain: 'a.example',
+        time: 0,
+        client: 'c',
+        kind: 'A',
+        outcome: 'forwarded',
+        duration_us: 1,
+      }) as QueryEntry;
+    page.daemon.on('GET /queries', () => ({ entries: [entry(2), entry(1)], next: null }));
+    await show(page, <Queries />);
+    await settle(200);
+    await act(() => FakeEventSource.opened[0]?.send('query', entry(3)));
+    const names = await rendered(() => jest.advanceTimersByTime(500));
+    expect(names.filter((name) => name === 'Row')).toHaveLength(1);
+    // Opening a row renders that row.
+    const opened = await rendered(() => click(button(page.root, 'a.example')));
+    expect(opened.filter((name) => name === 'Row')).toHaveLength(1);
+  });
+
+  test('a logged-in start asks for the session and the configuration at once', async () => {
+    page.daemon.on('GET /info', () => ({ name: 'T', authenticated: true, capabilities: {} }));
+    page.daemon.on('GET /session', () => new Promise(() => {}));
+    page.daemon.on('GET /config', () => new Promise(() => {}));
+    await show(page, <App />);
+    expect(page.daemon.requests).toEqual(['GET /info', 'GET /session', 'GET /config']);
+  });
+
+  test('the overview takes its status from the stream alone', async () => {
+    page.daemon.on('GET /stats', () => new Promise(() => {}));
+    await show(page, <Overview />);
+    expect(page.daemon.requests.filter((r) => r.includes('/status'))).toEqual([]);
+    expect(FakeEventSource.opened.map((source) => source.url)).toEqual(['/api/v1/events?only=status']);
+    await act(() => FakeEventSource.opened[0]?.send('status', status));
+    await settle(1000);
+    expect(page.daemon.requests.filter((r) => r.includes('/status'))).toEqual([]);
+  });
+
+  test('the overview asks for the status once when the stream brings none', async () => {
+    page.daemon.on('GET /stats', () => new Promise(() => {}));
+    page.daemon.on('GET /status', () => status);
+    await show(page, <Overview />);
+    await settle(1000);
+    expect(page.root.textContent).toContain('Blocking is on');
+    await settle(10_000);
+    expect(page.daemon.requests.filter((r) => r.includes('/status'))).toHaveLength(1);
+  });
 });

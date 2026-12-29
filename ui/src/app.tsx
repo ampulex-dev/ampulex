@@ -37,9 +37,10 @@ export function App() {
 
   const start = async () => {
     try {
-      const next = await connect();
       // A session can end while something is being edited. That stays.
-      if (next.authenticated && !store.dirty) await store.load();
+      const next = await connect(async () => {
+        if (!store.dirty) await store.load();
+      });
       setInfo(next);
       setError('');
     } catch (failure) {
@@ -128,12 +129,18 @@ export function App() {
 }
 
 export function SaveBar() {
-  const store = useStore();
+  const dirty = useStore((s) => s.dirty);
+  const error = useStore((s) => s.error);
+  const saving = useStore((s) => s.saving);
+  const conflict = useStore((s) => s.conflict);
+  const issues = useStore((s) => s.issues);
+  const moved = useStore((s) => s.moved);
+  const saved = useStore((s) => s.warnings);
   const [warnings, setWarnings] = useState<string[]>([]);
   useEffect(() => {
-    if (store.warnings.length > 0) setWarnings(store.warnings);
-  }, [store.warnings]);
-  const visible = store.dirty || !!store.error || warnings.length > 0 || store.moved !== null;
+    if (saved.length > 0) setWarnings(saved);
+  }, [saved]);
+  const visible = dirty || !!error || warnings.length > 0 || moved !== null;
   const save = () => {
     // Its value is not in the draft, so saving would send another one.
     const invalid = document.querySelector<HTMLElement>('main [aria-invalid="true"]');
@@ -151,40 +158,36 @@ export function SaveBar() {
       {visible && (
         <>
           <div>
-            {store.error ? (
-              <span class="issue">{store.error}</span>
-            ) : (
-              store.dirty && 'You have unsaved changes.'
-            )}
-            {store.issues
+            {error ? <span class="issue">{error}</span> : dirty && 'You have unsaved changes.'}
+            {issues
               .filter((issue) => issue.path)
               .map((issue) => (
                 <p key={issue.path} class="issue">
                   {issue.path}: {issue.message}
                 </p>
               ))}
-            {!store.dirty &&
+            {!dirty &&
               warnings.map((warning) => (
                 <p key={warning} class="help">
                   Saved, but: {warning}
                 </p>
               ))}
-            {store.moved && (
+            {moved && (
               <p>
-                The panel is now at <a href={store.moved}>{store.moved}</a>
+                The panel is now at <a href={moved}>{moved}</a>
               </p>
             )}
           </div>
-          {store.conflict ? (
+          {conflict ? (
             <button type="button" class="primary" onClick={reload}>
               Reload the configuration
             </button>
-          ) : store.dirty || store.error ? (
+          ) : dirty || error ? (
             <>
-              <button type="button" onClick={() => (store.error ? store.load() : store.discard())}>
+              <button type="button" onClick={() => (error ? store.load() : store.discard())}>
                 Discard
               </button>
-              <button type="button" class="primary" disabled={store.saving} onClick={save}>
+              <button type="button" class="primary" disabled={saving} onClick={save}>
                 Save
               </button>
             </>

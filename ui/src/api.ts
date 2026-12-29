@@ -76,7 +76,12 @@ export function setUnauthorizedHandler(handler: () => void) {
   onUnauthorized = handler;
 }
 
-export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function call<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (method !== 'GET') headers['x-tipiti-csrf'] = csrf;
@@ -86,13 +91,17 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
       method,
       headers,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(signal ? { signal } : {}),
     });
-  } catch {
+  } catch (error) {
+    // Given up on purpose, which says nothing about the daemon.
+    if (signal?.aborted) throw error;
     reachability.failed();
     throw new ApiFailure(0, { error: 'The server cannot be reached.' });
   }
   reachability.reached();
   const content = await response.json().catch(() => ({ error: `HTTP status ${response.status}` }));
+  signal?.throwIfAborted();
   if (!response.ok) {
     if (response.status === 401 && path !== '/login' && path !== '/setup') onUnauthorized();
     throw new ApiFailure(response.status, content as ApiError);
@@ -100,13 +109,19 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
   return content as T;
 }
 
-export const get = <T>(path: string) => call<T>('GET', path);
+export const get = <T>(path: string, signal?: AbortSignal) => call<T>('GET', path, undefined, signal);
 export const post = <T = unknown>(path: string, body: unknown = {}) => call<T>('POST', path, body);
 
-/** Loads the public facts and, with a valid cookie, the CSRF token. */
-export async function connect(): Promise<Info> {
+/**
+ * Loads the public facts and, with a valid cookie, the CSRF token. `load`
+ * fetches what the logged-in panel needs, at the same time as the token.
+ */
+export async function connect(load: () => Promise<unknown>): Promise<Info> {
   const info = await get<Info>('/info');
-  if (info.authenticated) csrf = (await get<Session>('/session')).csrf;
+  if (info.authenticated) {
+    const [session] = await Promise.all([get<Session>('/session'), load()]);
+    csrf = session.csrf;
+  }
   return info;
 }
 

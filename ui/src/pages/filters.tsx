@@ -2,9 +2,9 @@ import { useState } from 'preact/hooks';
 import type { ListConfig, ListStatus, PolicyConfig } from '../api.gen.ts';
 import { post } from '../api.ts';
 import { Lines, Num, Select, Text, Toggle } from '../fields.tsx';
-import { ago, bytes, number } from '../format.ts';
-import { usePolling, useStore } from '../store.ts';
-import { Action, Badge, Card, Chip, Empty } from '../ui.tsx';
+import { bytes, number } from '../format.ts';
+import { store, usePolling, useStore } from '../store.ts';
+import { Action, Ago, Badge, Card, Chip, Empty } from '../ui.tsx';
 
 const ADGUARD = 'https://adguardteam.github.io/HostlistsRegistry/assets';
 const HAGEZI = 'https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock';
@@ -58,109 +58,13 @@ export function uniqueId(name: string, taken: string[]): string {
   return id;
 }
 
+const currentLists = () => store.value<ListConfig[]>('filter.list');
+const setLists = (next: ListConfig[]) => store.set('filter.list', next);
+
 export function Filters() {
-  const store = useStore();
-  const { data, reload } = usePolling<ListStatus[]>('/lists', 5);
-  const lists = store.value<ListConfig[]>('filter.list');
-  const setLists = (next: ListConfig[]) => store.set('filter.list', next);
-  const [url, setUrl] = useState('');
-  const add = (name: string, location: string, id?: string) =>
-    setLists([
-      ...lists,
-      {
-        id: uniqueId(
-          id ?? name,
-          lists.map((l) => l.id),
-        ),
-        name,
-        url: location,
-        enabled: true,
-        kind: 'block',
-      },
-    ]);
-  const addUrl = (event: Event) => {
-    event.preventDefault();
-    const name = url
-      .trim()
-      .replace(/^https?:\/\//, '')
-      .split(/[?#]/)[0]
-      ?.split('/')
-      .filter(Boolean)
-      .slice(-2)
-      .join(' ');
-    add(name || 'List', url.trim());
-    setUrl('');
-  };
-  const missing = CATALOG.filter(([, , location]) => !lists.some((l) => l.url === location));
   return (
     <>
-      <Card
-        title="Lists"
-        help="Lists update in the background. A failed or damaged download never replaces a working version."
-        actions={
-          <Action
-            run={async () => {
-              await post('/lists/update', {});
-              setTimeout(reload, 1500);
-            }}
-          >
-            Update all now
-          </Action>
-        }
-      >
-        <Toggle
-          path="filter.enabled"
-          label="Filter queries"
-          help="Off answers everything and keeps the lists."
-        />
-        {lists.length === 0 && <Empty>No lists yet. Add one below.</Empty>}
-        <ul class="items">
-          {lists.map((list, index) => (
-            <ListItem
-              // Not the id, which is edited inside this item.
-              key={index}
-              index={index}
-              list={list}
-              status={data?.find((s) => s.id === list.id && s.url === list.url)}
-              remove={() => setLists(lists.filter((l) => l !== list))}
-            />
-          ))}
-        </ul>
-        <form class="filters" onSubmit={addUrl}>
-          <input
-            placeholder="https://… or a file path on the server"
-            aria-label="Address of a list"
-            required
-            value={url}
-            onInput={(e) => setUrl(e.currentTarget.value)}
-          />
-          <button type="submit">Add list</button>
-        </form>
-        {missing.length > 0 && (
-          <details>
-            <summary>Well-known lists</summary>
-            <ul class="items">
-              {missing.map(([id, name, location, about]) => (
-                <li key={id} class="row">
-                  <div class="grow">
-                    <strong>{name}</strong>
-                    <p class="help">{about}</p>
-                  </div>
-                  <button type="button" onClick={() => add(name, location, id)}>
-                    Add
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </details>
-        )}
-        <Num
-          path="filter.update_hours"
-          label="Update every"
-          unit="hours"
-          help="0 updates only when you ask."
-        />
-      </Card>
+      <Lists />
 
       <Card
         title="Your rules"
@@ -179,19 +83,114 @@ export function Filters() {
         />
       </Card>
 
-      <Policies lists={lists} />
+      <Policies />
     </>
   );
 }
 
-function ListItem(props: {
-  index: number;
-  list: ListConfig;
-  status: ListStatus | undefined;
-  remove: () => void;
-}) {
-  const { list, status } = props;
-  const path = `filter.list.${props.index}`;
+function Lists() {
+  const { data, reload } = usePolling<ListStatus[]>('/lists', 5);
+  // Their number and addresses, which the catalog below needs.
+  const addresses = useStore((s) => JSON.stringify(s.value<ListConfig[]>('filter.list').map((l) => l.url)));
+  const urls = JSON.parse(addresses) as string[];
+  const [url, setUrl] = useState('');
+  const add = (name: string, location: string, id?: string) => {
+    const lists = currentLists();
+    setLists([
+      ...lists,
+      {
+        id: uniqueId(
+          id ?? name,
+          lists.map((l) => l.id),
+        ),
+        name,
+        url: location,
+        enabled: true,
+        kind: 'block',
+      },
+    ]);
+  };
+  const addUrl = (event: Event) => {
+    event.preventDefault();
+    const name = url
+      .trim()
+      .replace(/^https?:\/\//, '')
+      .split(/[?#]/)[0]
+      ?.split('/')
+      .filter(Boolean)
+      .slice(-2)
+      .join(' ');
+    add(name || 'List', url.trim());
+    setUrl('');
+  };
+  const missing = CATALOG.filter(([, , location]) => !urls.includes(location));
+  return (
+    <Card
+      title="Lists"
+      help="Lists update in the background. A failed or damaged download never replaces a working version."
+      actions={
+        <Action
+          run={async () => {
+            await post('/lists/update', {});
+            setTimeout(reload, 1500);
+          }}
+        >
+          Update all now
+        </Action>
+      }
+    >
+      <Toggle
+        path="filter.enabled"
+        label="Filter queries"
+        help="Off answers everything and keeps the lists."
+      />
+      {urls.length === 0 && <Empty>No lists yet. Add one below.</Empty>}
+      <ul class="items">
+        {urls.map((_, index) => (
+          // Not keyed by the id, which is edited inside the item.
+          <ListItem key={index} index={index} statuses={data} />
+        ))}
+      </ul>
+      <form class="filters" onSubmit={addUrl}>
+        <input
+          placeholder="https://… or a file path on the server"
+          aria-label="Address of a list"
+          required
+          value={url}
+          onInput={(e) => setUrl(e.currentTarget.value)}
+        />
+        <button type="submit">Add list</button>
+      </form>
+      {missing.length > 0 && (
+        <details>
+          <summary>Well-known lists</summary>
+          <ul class="items">
+            {missing.map(([id, name, location, about]) => (
+              <li key={id} class="row">
+                <div class="grow">
+                  <strong>{name}</strong>
+                  <p class="help">{about}</p>
+                </div>
+                <button type="button" onClick={() => add(name, location, id)}>
+                  Add
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      <Num path="filter.update_hours" label="Update every" unit="hours" help="0 updates only when you ask." />
+    </Card>
+  );
+}
+
+function ListItem({ index, statuses }: { index: number; statuses: ListStatus[] | null }) {
+  const list = useStore((s) => s.value<ListConfig | undefined>(`filter.list.${index}`));
+  // Gone for a moment when the last list is removed.
+  if (!list) return null;
+  const status = statuses?.find((s) => s.id === list.id && s.url === list.url);
+  const path = `filter.list.${index}`;
+  const remove = () => setLists(currentLists().filter((_, n) => n !== index));
   const state = () => {
     if (!list.enabled) return <Badge kind="plain">Off</Badge>;
     if (status?.error) return <Badge kind="bad">Not updated</Badge>;
@@ -205,9 +204,14 @@ function ListItem(props: {
           <span class="grow">
             <strong>{list.name || list.id}</strong> {state()}
             <span class="help">
-              {status && status.updated > 0
-                ? `${number(status.domains)} domains, ${number(status.skipped)} rules only for inspected devices or unsupported, ${bytes(status.bytes)}, changed ${ago(status.updated)}`
-                : 'Not downloaded yet'}
+              {status && status.updated > 0 ? (
+                <>
+                  {`${number(status.domains)} domains, ${number(status.skipped)} rules only for inspected devices or unsupported, ${bytes(status.bytes)}, changed `}
+                  <Ago at={status.updated} />
+                </>
+              ) : (
+                'Not downloaded yet'
+              )}
             </span>
             {status?.error && <span class="issue">{status.error}</span>}
           </span>
@@ -230,7 +234,7 @@ function ListItem(props: {
           <Action run={() => post('/lists/update', { id: list.id })} disabled={!status}>
             Update now
           </Action>
-          <button type="button" class="danger" onClick={props.remove}>
+          <button type="button" class="danger" onClick={remove}>
             Remove
           </button>
         </div>
@@ -239,10 +243,10 @@ function ListItem(props: {
   );
 }
 
-function Policies({ lists }: { lists: ListConfig[] }) {
-  const store = useStore();
-  const policies = store.value<PolicyConfig[]>('policy');
-  const add = () =>
+function Policies() {
+  const count = useStore((s) => s.value<PolicyConfig[]>('policy').length);
+  const add = () => {
+    const policies = store.value<PolicyConfig[]>('policy');
     store.set('policy', [
       ...policies,
       {
@@ -256,6 +260,7 @@ function Policies({ lists }: { lists: ListConfig[] }) {
         allow: [],
       },
     ]);
+  };
   return (
     <Card
       title="Policies"
@@ -266,68 +271,74 @@ function Policies({ lists }: { lists: ListConfig[] }) {
         </button>
       }
     >
-      {policies.length === 0 && <Empty>Every device uses all lists.</Empty>}
+      {count === 0 && <Empty>Every device uses all lists.</Empty>}
       <ul class="items">
-        {policies.map((policy, index) => {
-          const path = `policy.${index}`;
-          const toggle = (id: string) =>
-            store.set(
-              `${path}.lists`,
-              policy.lists.includes(id) ? policy.lists.filter((l) => l !== id) : [...policy.lists, id],
-            );
-          return (
-            <li key={index}>
-              <details>
-                <summary>
-                  <strong>{policy.name}</strong>{' '}
-                  <span class="help">
-                    {policy.blocking
-                      ? policy.lists.length === 0
-                        ? 'All lists'
-                        : `${policy.lists.length} of ${lists.length} lists`
-                      : 'Blocks nothing'}
-                  </span>
-                </summary>
-                <div class="grid">
-                  <Text path={`${path}.name`} label="Name" />
-                  <Toggle path={`${path}.blocking`} label="Block" help="Off lets everything through." />
-                  <fieldset class="field wide" data-path="policy.*.lists">
-                    <legend>Lists</legend>
-                    <div class="chips">
-                      <Chip on={policy.lists.length === 0} onClick={() => store.set(`${path}.lists`, [])}>
-                        All
-                      </Chip>
-                      {lists.map((list) => (
-                        <Chip
-                          key={list.id}
-                          on={policy.lists.includes(list.id)}
-                          onClick={() => toggle(list.id)}
-                        >
-                          {list.name || list.id}
-                        </Chip>
-                      ))}
-                    </div>
-                  </fieldset>
-                  <Lines path={`${path}.block`} label="Always block" placeholder="games.example.com" />
-                  <Lines path={`${path}.allow`} label="Always allow" placeholder="school.example.com" />
-                </div>
-                <button
-                  type="button"
-                  class="danger"
-                  onClick={() =>
-                    store.set(
-                      'policy',
-                      policies.filter((_, n) => n !== index),
-                    )
-                  }
-                >
-                  Remove policy
-                </button>
-              </details>
-            </li>
-          );
-        })}
+        {Array.from({ length: count }, (_, index) => (
+          <Policy key={index} index={index} />
+        ))}
       </ul>
     </Card>
+  );
+}
+
+function Policy({ index }: { index: number }) {
+  const policy = useStore((s) => s.value<PolicyConfig | undefined>(`policy.${index}`));
+  const names = useStore((s) =>
+    JSON.stringify(s.value<ListConfig[]>('filter.list').map(({ id, name }) => [id, name || id])),
+  );
+  if (!policy) return null;
+  const lists = JSON.parse(names) as [id: string, name: string][];
+  const path = `policy.${index}`;
+  const toggle = (id: string) =>
+    store.set(
+      `${path}.lists`,
+      policy.lists.includes(id) ? policy.lists.filter((l) => l !== id) : [...policy.lists, id],
+    );
+  return (
+    <li>
+      <details>
+        <summary>
+          <strong>{policy.name}</strong>{' '}
+          <span class="help">
+            {policy.blocking
+              ? policy.lists.length === 0
+                ? 'All lists'
+                : `${policy.lists.length} of ${lists.length} lists`
+              : 'Blocks nothing'}
+          </span>
+        </summary>
+        <div class="grid">
+          <Text path={`${path}.name`} label="Name" />
+          <Toggle path={`${path}.blocking`} label="Block" help="Off lets everything through." />
+          <fieldset class="field wide" data-path="policy.*.lists">
+            <legend>Lists</legend>
+            <div class="chips">
+              <Chip on={policy.lists.length === 0} onClick={() => store.set(`${path}.lists`, [])}>
+                All
+              </Chip>
+              {lists.map(([id, name]) => (
+                <Chip key={id} on={policy.lists.includes(id)} onClick={() => toggle(id)}>
+                  {name}
+                </Chip>
+              ))}
+            </div>
+          </fieldset>
+          <Lines path={`${path}.block`} label="Always block" placeholder="games.example.com" />
+          <Lines path={`${path}.allow`} label="Always allow" placeholder="school.example.com" />
+        </div>
+        <button
+          type="button"
+          class="danger"
+          onClick={() =>
+            store.set(
+              'policy',
+              store.value<PolicyConfig[]>('policy').filter((_, n) => n !== index),
+            )
+          }
+        >
+          Remove policy
+        </button>
+      </details>
+    </li>
   );
 }
