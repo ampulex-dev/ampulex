@@ -30,7 +30,13 @@ docker logs tipiti
 If port 53 is already in use, as on Ubuntu and Fedora, where systemd-resolved listens on 127.0.0.53, publish it on the
 address of the server only: `-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp`.
 
-**Windows**, in a terminal: `tipitid.exe`. Configuration and data are in `C:\ProgramData\Tipiti`.
+**Windows**, as a service, from a build. In a terminal of an administrator:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1 target\release
+```
+
+To only try it, run `tipitid.exe` in a terminal. Configuration and data are in `C:\ProgramData\Tipiti`.
 
 **OpenWrt**: the package in [`packaging/openwrt`](packaging/openwrt/tipiti) contains DNS, lists, API and command line. By
 default dnsmasq keeps port 53. For policies per device, [give Tipiti that port](docs/configuration.md#openwrt).

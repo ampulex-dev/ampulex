@@ -491,7 +491,31 @@ A forgotten password: `echo 'new password' | sudo tipitid set-password`, then re
 | `/usr/share/tipiti/panel` | `--panel`, `TIPITI_PANEL` | Panel files for builds without an embedded panel |
 
 Only the account that runs Tipiti can enter the data directories, on Windows also administrators and the system. Tipiti sets
-this at every start, so use directories that nothing else needs. FAT and exFAT cannot protect files from other users.
+this at every start, so use directories that nothing else needs. On Windows it refuses one that belongs to another account. FAT and exFAT cannot protect files from other users.
+
+### Windows
+
+The files are in `C:\ProgramData\Tipiti`, and `packaging\windows\install.ps1` installs the service `tipitid`. It copies the
+programs to `C:\Program Files\Tipiti`, so run it again with a new build to upgrade. The service starts with Windows, comes
+back after a crash and runs as `NT SERVICE\tipitid`, an account of its own without rights elsewhere. What it prints, such as
+the setup address, is in `data\messages.log`. The script also opens the firewall for Tipiti in private and domain networks,
+not in public ones. `-Uninstall` removes all of that and keeps `C:\ProgramData\Tipiti`.
+
+Use `tipiti.exe` in a terminal of an administrator.
+
+Any user may create directories in `C:\ProgramData`, so the script refuses a `C:\ProgramData\Tipiti` that it did not make,
+such as the one of `tipitid.exe` in a terminal. To move your settings from there, in a terminal of an administrator:
+
+```powershell
+Rename-Item C:\ProgramData\Tipiti Tipiti.old
+powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1 target\release
+Stop-Service tipitid
+Copy-Item C:\ProgramData\Tipiti.old\* C:\ProgramData\Tipiti -Recurse -Force
+powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1 target\release -Repair
+```
+
+`-Repair` gives the service all files in its directory. The last three commands also restore a
+backup, with its path in place of `C:\ProgramData\Tipiti.old`.
 
 ## Back up and move
 
@@ -518,6 +542,9 @@ sudo systemctl stop tipitid
 sudo tar -xzpf tipiti-backup.tar.gz -C /
 sudo systemctl start tipitid
 ```
+
+**Windows.** In a terminal of an administrator, `Stop-Service tipitid`, copy `C:\ProgramData\Tipiti`, then
+`Start-Service tipitid`. [Windows](#windows) above has the commands to restore it.
 
 **Docker.** The image has no shell, so another container reads and writes the volumes:
 

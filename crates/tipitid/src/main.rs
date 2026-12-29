@@ -141,6 +141,8 @@ fn main() -> ExitCode {
             "check" => check(&arguments.paths.config),
             "health" => health(&arguments.paths.data),
             "set-password" => set_password(&arguments.paths.data),
+            #[cfg(windows)]
+            "service" => run_service(arguments),
             #[cfg(feature = "proxy")]
             "proxy" => proxy::run_process(),
             #[cfg(feature = "proxy")]
@@ -322,11 +324,31 @@ fn run(arguments: Arguments) -> Result<(), String> {
         let app = App::start(arguments.paths, Config::for_profile(arguments.profile), launcher).await?;
         app.spawn_background();
         announce(&app);
+        #[cfg(windows)]
+        tipiti_platform::service::started();
         wait_for_shutdown(&app, reloads).await;
         app.shutdown();
         Ok(())
     })
 }
+
+/// Runs as a service of Windows, see `packaging/windows/install.ps1`. Nobody
+/// sees what a service prints, so that goes to a file next to its data.
+#[cfg(windows)]
+fn run_service(arguments: Arguments) -> Result<(), String> {
+    tipiti_platform::service::run(move || {
+        let data = &arguments.paths.data;
+        tipiti_platform::files::create_private_directory(data)
+            .and_then(|()| tipiti_platform::files::print_to(&data.join(MESSAGES_FILE)))
+            .map_err(|e| format!("cannot write to {}: {e}", data.display()))?;
+        run(arguments)
+    })
+    .map_err(|e| format!("cannot run as a service: {e} | expected: a start by the service manager"))
+}
+
+/// What the service prints, in the data directory.
+#[cfg(windows)]
+const MESSAGES_FILE: &str = "messages.log";
 
 /// How long work on other threads, such as compiling lists, gets to end after a
 /// signal. Service managers kill a process that stays longer.
@@ -453,9 +475,18 @@ fn listen_for_reloads() -> Reloads {
 
 #[cfg(not(unix))]
 async fn wait_for_shutdown(_: &Arc<App>, _: Reloads) {
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
+    let interrupted = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(windows)]
+    tokio::select! {
+        () = interrupted => {}
+        () = tipiti_platform::service::stop_requested() => {}
     }
+    #[cfg(not(windows))]
+    interrupted.await;
 }
 
 #[cfg(test)]

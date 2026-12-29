@@ -9,9 +9,9 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
         },
-        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-        GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW},
     System::SystemServices::FILE_PERSISTENT_ACLS,
@@ -140,31 +140,41 @@ fn has_access_lists(path: &Path) -> io::Result<bool> {
     Ok(flags & FILE_PERSISTENT_ACLS != 0)
 }
 
-/// Gives a directory and what is in it to the account of this process. Besides
-/// it, only the system and administrators have access. Whoever created the
-/// directory earlier loses it, because an owner could always change the list.
-/// Does nothing on a file system without access lists.
+/// Fails if a file belongs to an account that could do harm with it. Its owner
+/// may change the access list at any time, and a handle from before the list was
+/// changed keeps that right.
+fn check_owner(path: &Path, owner: &str, user: &str) -> io::Result<()> {
+    if [user, SYSTEM, ADMINISTRATORS].contains(&owner) {
+        return Ok(());
+    }
+    let what = if path.is_symlink() { "is a link of" } else { "belongs to" };
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} {what} another account: {owner} | expected: {user}, the system or administrators",
+            path.display()
+        ),
+    ))
+}
+
+/// Closes a directory and what is in it to all but the account of this process,
+/// the system and administrators. Refuses one of another account. Does nothing
+/// on a file system without access lists.
 pub fn make_private(directory: &Path) -> io::Result<()> {
     let user = current_user()?;
-    let is_trusted = |owner: &str| [user.as_str(), SYSTEM, ADMINISTRATORS].contains(&owner);
     // Every user may create directories in `C:\ProgramData`. A link there would
     // choose which directory this account takes over.
     for link in directory.ancestors().filter(|path| path.is_symlink()) {
-        let owner = owner(link)?;
-        if !is_trusted(&owner) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{} is a link of another account: {owner} | expected: {user}", link.display()),
-            ));
-        }
+        check_owner(link, &owner(link)?, &user)?;
     }
     // The list would only apply to a link, not to where it leads.
     let directory = &std::fs::canonicalize(directory)?;
     if !has_access_lists(directory)? {
         return Ok(());
     }
+    check_owner(directory, &owner(directory)?, &user)?;
     // P: nothing from the parent. OICI: also for files and directories inside.
-    let list = format!("O:{user}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})");
+    let list = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})");
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: the text ends with a zero, and `descriptor` receives the result.
     check(unsafe {
@@ -176,11 +186,10 @@ pub fn make_private(directory: &Path) -> io::Result<()> {
         )
     })?;
     let descriptor = Local(descriptor);
-    let (mut new_owner, mut entries) = (null_mut(), null_mut());
+    let mut entries = null_mut();
     let (mut is_present, mut is_default) = (0, 0);
-    // SAFETY: the descriptor is valid, and both results point into it.
+    // SAFETY: the descriptor is valid, and the result points into it.
     unsafe {
-        check(GetSecurityDescriptorOwner(descriptor.0, &raw mut new_owner, &raw mut is_default))?;
         check(GetSecurityDescriptorDacl(
             descriptor.0,
             &raw mut is_present,
@@ -188,19 +197,13 @@ pub fn make_private(directory: &Path) -> io::Result<()> {
             &raw mut is_default,
         ))?;
     }
-    let mut parts = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-    // An owner may always change the list, but not always the owner. What an
-    // administrator creates may belong to all of them.
-    if !is_trusted(&owner(directory)?) {
-        parts |= OWNER_SECURITY_INFORMATION;
-    }
     // SAFETY: the path ends with a zero, and the descriptor outlives the call.
     let result = unsafe {
         SetNamedSecurityInfoW(
             wide(directory.as_os_str()).as_ptr(),
             SE_FILE_OBJECT,
-            parts,
-            new_owner,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
             null_mut(),
             entries,
             null_mut(),
@@ -245,4 +248,23 @@ pub fn sddl(path: &Path) -> io::Result<String> {
     let text = Local(text.cast());
     // SAFETY: the system wrote a text that ends with a zero.
     Ok(unsafe { read_wide(text.0.cast()) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_belongs_to_another_account_is_refused() {
+        let me = "S-1-5-21-1-2-3-1001";
+        for owner in [me, SYSTEM, ADMINISTRATORS] {
+            check_owner(Path::new("data"), owner, me).unwrap();
+        }
+        let error = check_owner(Path::new("data"), "S-1-5-21-1-2-3-1002", me).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().starts_with("data belongs to another account: S-1-5-21-1-2-3-1002"),
+            "{error}"
+        );
+    }
 }
