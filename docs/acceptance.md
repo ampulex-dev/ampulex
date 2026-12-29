@@ -3,12 +3,12 @@
 State of the acceptance criteria of the plan, with the evidence for each. A criterion is checked only when a test covers it
 or a measurement is recorded here. The open ones need hardware, devices or time that no automated test provides.
 
-Measured on 2026-12-24. "CI" means GitHub's x86-64 and ARM64 Linux runners; ARM64 there is a server, not a router.
+Measured on 2026-12-24, and the table of phase 0 on 2026-12-28. "CI" means GitHub's x86-64 and ARM64 Linux runners; ARM64 there is a server, not a router.
 
 ## Phase 0: assumptions
 
 - [ ] RAM, CPU, latency and size on a real ARM64 router. *Open: needs the router.* On x86-64 and ARM64 servers, see below.
-- [ ] AdGuard Home on the same hardware. Done on x86-64, see below. *Open on a router.*
+- [ ] AdGuard Home on the same hardware. Done on x86-64, see [comparison.md](comparison.md). *Open on a router.*
 - [x] The proxy tried on 50 real sites (`bench/sites.sh`). 47 answered with the same status as without it. The other three
   (`nytimes.com`, `theguardian.com`, `amazon.com`) treat `curl` as a bot and gave the *fuller* page through Tipiti. Two
   sites were also loaded in Chromium: elements were hidden and scriptlets ran, also under GitHub's strict content policy.
@@ -18,23 +18,17 @@ Measured on 2026-12-24. "CI" means GitHub's x86-64 and ARM64 Linux runners; ARM6
 
 | 500,000 domains | Budget | x86-64 | ARM64 |
 |---|---|---|---|
-| Program, minimal / standard | 10 / 30 MB | 9 / 14 MB | 7 / 12 MB |
-| Resident memory, minimal | 40 MiB | 27 MiB | 24 MiB |
-| Resident memory, standard | 60 MiB | 27 MiB | 28 MiB |
-| Resident memory, everything on, plus 60,000 browser rules | 150 MiB | 62 MiB | 63 MiB |
+| Program, minimal / standard | 10 / 30 MB | 10 / 16 MB | 8 / 14 MB |
+| Resident memory, minimal | 40 MiB | 11 MiB | 10 MiB |
+| Resident memory, standard | 60 MiB | 16 MiB | 14 MiB |
+| Resident memory, everything on, plus 60,000 browser rules | 150 MiB | 32 MiB | 28 MiB |
 | Disk writes at idle | 0 | 0 | 0 |
-| Local answers per second, 32 in flight | | 126,000 | 135,000 |
-| Latency, median / 99th percentile | | 0.22 / 0.52 ms | 0.23 / 0.36 ms |
+| Local answers per second, standard, 32 in flight | | 206,000 | 84,000 to 182,000 |
+| Latency, median / 99th percentile | | 0.15 / 0.21 ms | 0.37 / 0.46 ms |
 
-Compared with AdGuard Home 1.0.3 (`bench/compare-adguard-home.sh`, same machine under WSL2, whose slow system calls limit
-both):
+The ARM64 runners are of two kinds, one twice as fast as the other; the latency is from the slower one.
 
-| | Tipiti | AdGuard Home |
-|---|---|---|
-| Resident memory, idle | 16 MiB | 129 MiB |
-| Resident memory, after load | 23 MiB | 293 MiB |
-| Median latency, one query at a time | 0.12 ms | 0.35 ms |
-| Queries per second, 32 in flight | 13,400 at 115% CPU | 18,300 at 317% CPU |
+[comparison.md](comparison.md) has the numbers of AdGuard Home, Pi-hole, Blocky and other filtering proxies.
 
 ## Phase 1: DNS core
 

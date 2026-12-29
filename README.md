@@ -5,6 +5,8 @@ lists, and has a control panel for every setting. An optional proxy filters conn
 inspects HTTPS to block single URLs, hide page elements and run scriptlets.
 
 Everything is one program. DNS needs about 15 MB of memory with 200,000 blocked domains, and nothing you leave off runs.
+[Compared with AdGuard Home, Pi-hole, Blocky and other proxies](docs/comparison.md), it needs the least memory and CPU in
+almost every measurement.
 
 ## Start
 
