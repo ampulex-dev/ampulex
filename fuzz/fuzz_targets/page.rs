@@ -7,6 +7,9 @@ use tipiti_rewrite::{Encoding, Injection, PageRewriter, charset, csp};
 
 const INJECTED: &[u8] = b"<style nonce=\"abc\">.ad{display:none!important}\n</style>";
 
+/// Smaller than in the proxy, because inputs have at most 4 KiB.
+const LIMIT: usize = 4 << 10;
+
 fuzz_target!(|input: (&str, &str, u8, bool, &[u8])| {
     let (policy, content_type, step, compressed, page) = input;
     let allow = csp::Allowance { nonce: "abc", connect: "https://site.example/x" };
@@ -16,7 +19,7 @@ fuzz_target!(|input: (&str, &str, u8, bool, &[u8])| {
     let Some(charset) = charset(content_type) else { return };
     let encoding = if compressed { Encoding::Gzip } else { Encoding::Identity };
     let injection = Injection { nonce: "abc".into(), hide: vec![".ad".into()], ..Injection::default() };
-    let mut rewriter = PageRewriter::new(injection, encoding, charset, 16 << 10);
+    let mut rewriter = PageRewriter::new(injection, encoding, charset, LIMIT);
     let mut out = Vec::new();
     for chunk in page.chunks(usize::from(step) + 1) {
         match rewriter.write(chunk) {

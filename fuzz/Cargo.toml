@@ -45,6 +45,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "urls"
+path = "fuzz_targets/urls.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "page"
 path = "fuzz_targets/page.rs"
 test = false

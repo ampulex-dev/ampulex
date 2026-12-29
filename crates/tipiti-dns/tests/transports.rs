@@ -74,6 +74,12 @@ fn answer(query: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Makes an answer one that `check` refuses.
+fn change_address(answer: &mut [u8]) {
+    let last = answer.len() - 12;
+    answer[last] = 99;
+}
+
 fn transport(url: &str, resources: &Resources) -> Transport {
     let addresses = vec!["127.0.0.1".into()];
     Transport::new(&UpstreamDetail { url: url.into(), addresses, weight: 1 }, resources).unwrap()
@@ -126,9 +132,11 @@ async fn udp_falls_back_to_tcp_when_truncated() {
             // A forged answer with the wrong id must be ignored.
             let mut forged = answer(&buffer[..length]);
             forged[0] ^= 0xff;
+            change_address(&mut forged);
             udp.send_to(&forged, peer).await.unwrap();
             let mut truncated = answer(&buffer[..length]);
             truncated[2] |= 0x02;
+            change_address(&mut truncated);
             udp.send_to(&truncated, peer).await.unwrap();
         }
     });

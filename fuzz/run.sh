@@ -8,7 +8,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 seconds=${1:-60}
-for target in dns client_hello lists domain_set page; do
+for target in dns client_hello lists domain_set urls page; do
     mkdir -p "fuzz/corpus/$target"
     set -- "fuzz/corpus/$target"
     [ ! -d "fuzz/seeds/$target" ] || set -- "$@" "fuzz/seeds/$target"
