@@ -5,9 +5,14 @@ use crate::store::{Limits, Stored, store};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
-use hyper::{Request, Response, StatusCode, Uri, body::Incoming, client::conn::http1};
+use hyper::{
+    Request, Response, StatusCode, Uri,
+    body::{Body, Incoming},
+    client::conn::http1,
+};
 use hyper_util::rt::TokioIo;
 use std::{
+    fmt::Display,
     io::{self, Read},
     net::{IpAddr, SocketAddr},
     path::Path,
@@ -19,13 +24,16 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     sync::mpsc,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_rustls::TlsConnector;
 
 const MAX_REDIRECTS: usize = 5;
 /// Longest silence during a transfer.
 const STALL: Duration = Duration::from_secs(30);
+/// Longest transfer. Lists are downloaded one after the other, so a server that
+/// sends a byte now and then would hold up all others.
+const LONGEST: Duration = Duration::from_secs(3600);
 /// Bytes read at once, and the longest head of a response. By default this
 /// grows to 400 KiB on a fast connection, for each part that waits to be stored.
 const READ_BUFFER: usize = 64 << 10;
@@ -253,6 +261,27 @@ async fn send(
     sender.send_request(request).await.map_err(|e| format!("HTTP: {e}"))
 }
 
+/// The next part of a body, or why there is none; `None` at its end. An
+/// interrupted transfer is an error, never a short list.
+async fn next_part<B>(body: &mut B, end: Instant) -> Option<Result<Bytes, String>>
+where
+    B: Body<Data = Bytes, Error: Display> + Unpin,
+{
+    loop {
+        let until = end.min(Instant::now() + STALL);
+        return Some(match timeout_at(until, body.frame()).await {
+            Err(_) if until == end => Err(format!("the download took longer than {} s", LONGEST.as_secs())),
+            Err(_) => Err("the download stalled".to_owned()),
+            Ok(None) => return None,
+            Ok(Some(Err(error))) => Err(format!("the download was interrupted: {error}")),
+            Ok(Some(Ok(frame))) => match frame.into_data() {
+                Ok(data) => Ok(data),
+                Err(_trailers) => continue,
+            },
+        });
+    }
+}
+
 async fn save(response: Response<Incoming>, limits: Limits, path: &Path) -> Result<Fetched, String> {
     let validators =
         Validators { etag: header(&response, "etag"), modified: header(&response, "last-modified") };
@@ -266,17 +295,8 @@ async fn save(response: Response<Incoming>, limits: Limits, path: &Path) -> Resu
     let storing =
         tokio::task::spawn_blocking(move || store(Parts { queue, part: Bytes::new() }, gzip, limits, &path));
     let mut body = response.into_body();
-    loop {
-        // An interrupted transfer is an error here, never a short list.
-        let part = match timeout(STALL, body.frame()).await {
-            Err(_) => Err("the download stalled".to_owned()),
-            Ok(Some(Err(error))) => Err(format!("the download was interrupted: {error}")),
-            Ok(Some(Ok(frame))) => match frame.into_data() {
-                Ok(data) => Ok(data),
-                Err(_trailers) => continue,
-            },
-            Ok(None) => break,
-        };
+    let end = Instant::now() + LONGEST;
+    while let Some(part) = next_part(&mut body, end).await {
         let is_last = part.is_err();
         // Without a receiver, storing has failed already.
         if parts.send(part).await.is_err() || is_last {
@@ -296,6 +316,11 @@ pub fn tls_connector() -> TlsConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper::body::Frame;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, ready},
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -374,6 +399,45 @@ mod tests {
         limit_backlog(&stream);
         let size = socket2::SockRef::from(&stream).recv_buffer_size().unwrap();
         assert!((READ_BUFFER..=2 * READ_BUFFER).contains(&size), "a receive buffer of {size} bytes");
+    }
+
+    /// A server that sends one byte after each pause.
+    struct TricklingBody {
+        pause: Duration,
+        next: Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl Body for TricklingBody {
+        type Data = Bytes;
+        type Error = String;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, String>>> {
+            ready!(self.next.as_mut().poll(context));
+            let next = Instant::now() + self.pause;
+            self.next.as_mut().reset(next);
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"!")))))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_that_goes_on_forever_is_given_up() {
+        for (pause, expected, seconds) in
+            [(29, "the download took longer than 3600 s", 3600), (31, "the download stalled", 30)]
+        {
+            let pause = Duration::from_secs(pause);
+            let mut body = TricklingBody { pause, next: Box::pin(tokio::time::sleep(pause)) };
+            let started = Instant::now();
+            let error = loop {
+                match next_part(&mut body, started + LONGEST).await.expect("no end") {
+                    Ok(part) => assert_eq!(part, "!"),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!((error.as_str(), started.elapsed().as_secs()), (expected, seconds), "pause {pause:?}");
+        }
     }
 
     #[tokio::test]
