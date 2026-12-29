@@ -38,8 +38,8 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1 target\re
 
 To only try it, run `tipitid.exe` in a terminal. Configuration and data are in `C:\ProgramData\Tipiti`.
 
-**OpenWrt**: the package in [`packaging/openwrt`](packaging/openwrt/tipiti) contains DNS, lists, API and command line. By
-default dnsmasq keeps port 53. For policies per device, [give Tipiti that port](docs/configuration.md#openwrt).
+**OpenWrt**: the package in [`packaging/openwrt`](packaging/openwrt/tipiti) contains DNS, lists, API and command line, and
+`tipiti-panel` adds the panel. By default dnsmasq keeps port 53. For policies per device, [give Tipiti that port](docs/configuration.md#openwrt).
 
 The daemon prints an address with a one-time token. Open it, choose a password, and point your router's DHCP settings or a
 device at the server's address. The panel's certificate is self-signed, so browsers warn once.

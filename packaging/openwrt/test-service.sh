@@ -3,7 +3,7 @@
 # settings, crash, stop, what a firmware upgrade keeps and the dnsmasq commands
 # of the guide. Needs Docker.
 #
-#   packaging/openwrt/test-service.sh <static tipitid for this processor>
+#   packaging/openwrt/test-service.sh <static tipitid for this processor> <panel archive>
 set -eu
 case $(uname -m) in
     x86_64) system=openwrt/rootfs:x86-64 ;;
@@ -11,6 +11,7 @@ case $(uname -m) in
     *) echo "invalid processor: $(uname -m) | expected: x86_64 or aarch64"; exit 1 ;;
 esac
 tipitid=$(realpath "$1")
+panel=$(realpath "$2")
 files=$(realpath "$(dirname "$0")")/tipiti/files
 guide=$(realpath "$(dirname "$0")/../../docs/configuration.md")
 container=
@@ -57,6 +58,13 @@ check "it serves after boot" yes "$(wait_for_service)"
 check "it has its own user" tipiti "$(inside 'ps w | awk "/[t]ipitid --data/ {print \$2}"')"
 check "set-password finds the directory of the service" yes \
     "$(inside 'echo password-of-the-test | tipitid set-password >/dev/null; [ -s /etc/tipiti/data/auth.json ] && echo yes || echo no')"
+start_page() { inside 'wget -qO- http://127.0.0.1:8053/' | grep -o -e 'has no panel' -e 'assets/index-[^"]*[.]js'; }
+check "without the panel package, a page says so" "has no panel" "$(start_page)"
+# What the package "tipiti-panel" installs.
+docker exec -i "$container" sh -c 'mkdir -p /usr/share/tipiti/panel; tar -C /usr/share/tipiti/panel -xzf -' < "$panel"
+script=$(start_page)
+check "with it, the running service has the panel" yes \
+    "$(inside "wget -qO- http://127.0.0.1:8053/$script | grep -q /api/v1 && echo yes || echo no")"
 first=$(pid)
 inside '/etc/init.d/tipitid start'; sleep 2
 check "starting it again changes nothing" same "$(changed "$first" "$(pid)")"
