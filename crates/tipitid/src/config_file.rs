@@ -18,8 +18,8 @@ pub enum ConfigError {
     Parse(String),
     Invalid(Vec<ConfigIssue>),
     Io(io::Error),
-    /// The file changed since the caller read it.
-    Conflict,
+    /// The file changed since the caller read it. Says who changed it.
+    Conflict(&'static str),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -33,12 +33,15 @@ impl std::fmt::Display for ConfigError {
                 Ok(())
             }
             Self::Io(error) => write!(f, "cannot access the configuration file: {error}"),
-            Self::Conflict => {
-                f.write_str("the configuration changed in the meantime; reload it and try again")
-            }
+            Self::Conflict(what) => f.write_str(what),
         }
     }
 }
+
+/// Another change came through the daemon.
+pub const STALE: &str = "the configuration changed in the meantime; reload it and try again";
+/// Someone changed the file on disk, for example in an editor.
+const EDITED: &str = "the file was edited; reload it first";
 
 /// Parses and validates a configuration text.
 pub fn parse(text: &str) -> Result<Config, ConfigError> {
@@ -161,12 +164,14 @@ fn merge_tables(old: &mut ArrayOfTables, new: &ArrayOfTables, current: Option<&A
     old.clear();
     for table in new {
         let wanted = identity(table);
-        let found = previous.iter_mut().find(|slot| slot.as_ref().is_some_and(|t| identity(t) == wanted));
+        let found = previous.iter().position(|slot| slot.as_ref().is_some_and(|t| identity(t) == wanted));
         let mut entry = Table::new();
         let mut meaning = None;
-        if let Some(found) = found.and_then(Option::take) {
-            entry = found;
-            meaning = current.and_then(|c| c.iter().find(|t| identity(t) == wanted));
+        if let Some(index) = found {
+            entry = previous[index].take().unwrap_or_default();
+            // Two entries can have the same name, so only the place tells what
+            // this one means.
+            meaning = current.and_then(|c| c.get(index));
         }
         merge(&mut entry, table, meaning);
         old.push(entry);
@@ -256,14 +261,24 @@ impl ConfigFile {
                 if let Some(directory) = self.path.parent() {
                     std::fs::create_dir_all(directory).map_err(ConfigError::Io)?;
                 }
-                self.save(&document)?;
+                self.write(&document)?;
                 Ok(document)
             }
             Err(error) => Err(ConfigError::Io(error)),
         }
     }
 
-    pub fn save(&self, document: &Document) -> Result<(), ConfigError> {
+    /// Saves a changed document, unless the file no longer has the text `old` of
+    /// the one it was made from. A file that is gone is written again.
+    pub fn save(&self, document: &Document, old: &str) -> Result<(), ConfigError> {
+        match std::fs::read(&self.path) {
+            Ok(text) if text != old.as_bytes() => Err(ConfigError::Conflict(EDITED)),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(ConfigError::Io(error)),
+            _ => self.write(document),
+        }
+    }
+
+    fn write(&self, document: &Document) -> Result<(), ConfigError> {
         tipiti_platform::files::write_atomic(&self.path, document.text.as_bytes()).map_err(ConfigError::Io)
     }
 }
@@ -327,6 +342,44 @@ dns_cache = "2MiB"
             !text.contains("quad9") && text.contains("# the router knows local names\n[[dns.pool]]"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn entries_with_the_same_name_keep_their_own_settings() {
+        let text = concat!(
+            "[[dns.record]]\nname = \"nas.lan\"\nvalue = \"192.168.1.2\"\nttl = 600\n\n",
+            "# the second address\n[[dns.record]]\nname = \"nas.lan\"\nvalue = \"192.168.1.3\"\n",
+        );
+        // The second record gets the time of the first.
+        let edited = edit(text, |c| c.dns.record[1].ttl = 600);
+        assert_eq!(edited, format!("{text}ttl = 600\n"));
+        // A change of the first writes no default into the second.
+        let edited = edit(text, |c| c.dns.record[0].ttl = 900);
+        assert_eq!(edited, text.replace("ttl = 600", "ttl = 900"));
+    }
+
+    #[test]
+    fn saving_refuses_to_overwrite_an_edited_file() {
+        let path = std::env::temp_dir().join(format!("tipitid-edited-{}.toml", std::process::id()));
+        let file = ConfigFile::new(&path);
+        let old = Document::parse(COMMENTED.into()).unwrap();
+        let mut config = Config::clone(&old.config);
+        config.dns.port = 53;
+        let new = old.with_config(config).unwrap();
+        let edited = format!("{COMMENTED}# added by hand\n");
+        std::fs::write(&path, &edited).unwrap();
+        let error = file.save(&new, &old.text).unwrap_err();
+        assert_eq!(error.to_string(), "the file was edited; reload it first");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        for existing in [Some(&old.text), None] {
+            match existing {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            file.save(&new, &old.text).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), new.text, "from {existing:?}");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

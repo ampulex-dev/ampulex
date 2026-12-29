@@ -3,7 +3,10 @@
 One TOML file holds every setting: `/etc/tipiti/tipiti.toml`, or `C:\ProgramData\Tipiti\tipiti.toml` on Windows. The panel,
 the API and `tipiti set` edit it and keep comments and order. A change is checked as a whole: if anything is invalid or
 cannot start, the running configuration stays. After editing by hand, use `tipiti reload` or `systemctl reload tipitid`.
-`tipitid check` only validates the file.
+Until then the panel and the API save nothing, so that the edit is not lost. `tipitid check` only validates the file. A
+symbolic link to the file stays a link, and the user `tipiti` must be able to write to the file that it leads to. The
+file keeps its mode, so `chmod 600` stays. A file that cannot be replaced, such as one mounted into a container on its
+own, is written in place.
 
 You only need to write what differs from the defaults.
 

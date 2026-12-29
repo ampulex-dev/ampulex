@@ -1,7 +1,7 @@
 //! The running daemon: owns every module and applies configuration changes.
 
 use crate::{
-    config_file::{ConfigError, ConfigFile, Document},
+    config_file::{self, ConfigError, ConfigFile, Document},
     fetch::{self, Lookup},
     journal::Journal,
     lists::Lists,
@@ -125,7 +125,7 @@ impl From<ConfigError> for ApiFailure {
         match error {
             ConfigError::Parse(error) => Self::new(422, error),
             ConfigError::Invalid(issues) => Self::invalid_config(issues),
-            ConfigError::Conflict => Self::new(409, error.to_string()),
+            ConfigError::Conflict(_) => Self::new(409, error.to_string()),
             ConfigError::Io(_) => Self::new(500, error.to_string()),
         }
     }
@@ -290,8 +290,8 @@ impl App {
             Ok(issues) if issues.is_empty() => {
                 if save {
                     // The disk can take long, and DNS uses this thread.
-                    let (app, new) = (self.clone(), new.clone());
-                    let saved = tokio::task::spawn_blocking(move || app.file.save(&new)).await;
+                    let (app, old, new) = (self.clone(), old.clone(), new.clone());
+                    let saved = tokio::task::spawn_blocking(move || app.file.save(&new, &old.text)).await;
                     saved.unwrap_or_else(|e| Err(ConfigError::Io(e.into()))).map_err(ApiFailure::from)
                 } else {
                     Ok(())
@@ -594,7 +594,7 @@ impl Backend for App {
     async fn put_config(&self, new: ConfigDocument) -> ApiResult<Applied> {
         let change = move |old: &Document| {
             if new.revision != old.revision() {
-                return Err(ConfigError::Conflict);
+                return Err(ConfigError::Conflict(config_file::STALE));
             }
             old.with_config(new.config)
         };
@@ -604,7 +604,7 @@ impl Backend for App {
     async fn put_raw_config(&self, raw: RawConfig) -> ApiResult<Applied> {
         let change = move |old: &Document| {
             if raw.revision != old.revision() {
-                return Err(ConfigError::Conflict);
+                return Err(ConfigError::Conflict(config_file::STALE));
             }
             Document::parse(raw.toml)
         };

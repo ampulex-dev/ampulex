@@ -458,6 +458,16 @@ fn configuration_changes_are_atomic() {
     assert_eq!(error.status, 422);
     assert!(error.body.contains("bogus"), "{}", error.body);
     assert_eq!(daemon.config_text().lines().next(), Some("# keep this comment"));
+
+    // A file that was edited by hand is not overwritten before a reload.
+    let edited = format!("{}# added by hand\n", daemon.config_text());
+    fs::write(daemon.directory.join("tipiti.toml"), &edited).unwrap();
+    let refused = edit(&|c| c["filter"]["rules"] = json!([]));
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body.contains("the file was edited; reload it first"), "{}", refused.body);
+    assert_eq!(daemon.config_text(), edited);
+    assert_eq!(daemon.api("POST", "/config/reload", None).status, 200);
+    assert_eq!(edit(&|c| c["filter"]["rules"] = json!([])).status, 200);
 }
 
 #[test]
