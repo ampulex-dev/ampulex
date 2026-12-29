@@ -471,6 +471,34 @@ fn configuration_changes_are_atomic() {
 }
 
 #[test]
+fn only_changes_of_dns_settings_empty_the_cache() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    let edit = |change: &dyn Fn(&mut Value)| {
+        let mut document = daemon.api("GET", "/config", None).json();
+        change(&mut document["config"]);
+        let reply = daemon.api("PUT", "/config", Some(&document));
+        assert_eq!(reply.status, 200, "{}", reply.body);
+    };
+    let warnings = || daemon.api("GET", "/status", None).json()["warnings"].to_string();
+    assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
+    let asked = upstream.received.load(Ordering::Relaxed);
+
+    edit(&|c| c["filter"]["rules"] = json!(["||a.example^$third-party"]));
+    assert!(warnings().contains("has no effect"), "{}", warnings());
+    assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
+    assert_eq!(upstream.received.load(Ordering::Relaxed), asked, "questions after a change of rules");
+
+    edit(&|c| c["dns"]["cache"]["max_ttl"] = json!(3600));
+    assert!(warnings().contains("has no effect"), "{}", warnings());
+    assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
+    assert!(upstream.received.load(Ordering::Relaxed) > asked, "an answer from before the TTL limit");
+
+    edit(&|c| c["filter"]["rules"] = json!([]));
+    assert!(!warnings().contains("has no effect"), "{}", warnings());
+}
+
+#[test]
 fn panel_can_require_https() {
     let upstream = FakeUpstream::start();
     let daemon = Daemon::start(&upstream, "");
@@ -505,6 +533,35 @@ fn a_missing_panel_certificate_does_not_stop_dns() {
     assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
     let warnings = daemon.api("GET", "/status", None).json()["warnings"].to_string();
     assert!(warnings.contains("gone.pem"), "{warnings}");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_signal_ends_the_daemon_while_blocking_work_goes_on() {
+    let upstream = FakeUpstream::start();
+    let mut daemon = Daemon::start(&upstream, "");
+    // A list that is read for as long as this test holds the other end open.
+    let list = daemon.directory.join("list.txt");
+    fs::remove_file(&list).unwrap();
+    assert!(Command::new("mkfifo").arg(&list).status().unwrap().success(), "cannot make a pipe");
+    assert_eq!(daemon.api("POST", "/lists/update", Some(&json!({}))).status, 200);
+    let (opened, is_read) = std::sync::mpsc::channel();
+    // Opening to write returns once the daemon has opened the pipe to read.
+    std::thread::spawn(move || opened.send(fs::OpenOptions::new().write(true).open(list)));
+    let writer = is_read.recv_timeout(Duration::from_secs(20)).expect("the daemon to read the list");
+    let pid = daemon.child.id().to_string();
+    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success(), "cannot signal");
+    let signalled = Instant::now();
+    let status = loop {
+        if let Some(status) = daemon.child.try_wait().unwrap() {
+            break status;
+        }
+        let waited = signalled.elapsed();
+        assert!(waited < Duration::from_secs(10), "still runs {waited:?} after SIGTERM | expected: an exit");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status} | expected: success");
+    drop(writer);
 }
 
 #[test]
