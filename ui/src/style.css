@@ -767,6 +767,13 @@ i.blocked {
   .savebar {
     left: 1rem;
   }
+  /* The column with the result is out of sight here. */
+  tr.blocked td.domain .link {
+    color: var(--bad);
+  }
+  tr.blocked td.domain .link::before {
+    content: "✕ " / "";
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .toggle input::after {

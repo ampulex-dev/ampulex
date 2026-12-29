@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { Count, ListenerStatus, Stats, Status } from '../api.gen.ts';
 import { get, listen, post, whileVisible } from '../api.ts';
 import { QueryChart } from '../chart.tsx';
-import { bytes, compact, duration, milliseconds, number, percent } from '../format.ts';
+import { bytes, compact, duration, milliseconds, number, percent, queries } from '../format.ts';
 import { usePolling } from '../store.ts';
 import { Action, Badge, Card, Empty, Meter } from '../ui.tsx';
 
@@ -118,12 +118,12 @@ export function Overview() {
         <Tile
           label="Blocked"
           value={percent(counters.blocked, counters.queries)}
-          detail={`${compact(counters.blocked)} queries`}
+          detail={queries(counters.blocked)}
         />
         <Tile
           label="From cache"
           value={percent(counters.cached, counters.queries)}
-          detail={`${compact(counters.cached)} queries`}
+          detail={queries(counters.cached)}
         />
         <Tile
           label="Upstream time"

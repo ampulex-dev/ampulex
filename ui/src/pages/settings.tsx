@@ -185,7 +185,8 @@ function Password() {
   const [done, setDone] = useState(false);
   return (
     <Card title="Password" help="Changing it ends all other sessions.">
-      <div class="filters">
+      {/* A form, so that password managers notice the change. */}
+      <form class="filters" onSubmit={(e) => e.preventDefault()}>
         <input
           type="password"
           placeholder="Current password"
@@ -203,6 +204,7 @@ function Password() {
           onInput={(e) => setNext(e.currentTarget.value)}
         />
         <Action
+          submit
           disabled={!current || next.length < 8}
           run={async () => {
             await startSession('/password', { current, new: next });
@@ -213,7 +215,7 @@ function Password() {
         >
           Change password
         </Action>
-      </div>
+      </form>
       {done && <p role="status">Password changed.</p>}
     </Card>
   );

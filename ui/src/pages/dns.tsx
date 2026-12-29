@@ -12,7 +12,7 @@ import type {
 import { post } from '../api.ts';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, NumberInput, Select, Text, Toggle } from '../fields.tsx';
-import { milliseconds, number } from '../format.ts';
+import { milliseconds, number, queries } from '../format.ts';
 import { store, usePolling, useStore } from '../store.ts';
 import { Action, Badge, Card, Empty } from '../ui.tsx';
 import { uniqueId } from './filters.tsx';
@@ -329,7 +329,7 @@ function Upstream(props: {
           <span class="help">
             <Badge kind={kind}>{label}</Badge>
             {status.queries > 0 &&
-              ` ${number(status.queries)} queries, ${milliseconds(status.latency_us)} on average, ${number(status.failures)} failed`}
+              ` ${queries(status.queries)}, ${milliseconds(status.latency_us)} on average, ${number(status.failures)} failed`}
           </span>
         )}
         {result && (

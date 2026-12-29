@@ -201,6 +201,19 @@ test('the configuration file asks before it drops unsaved settings', async () =>
   expect(page.daemon.requests.filter((r) => r.startsWith('PUT') || r.startsWith('POST'))).toEqual([]);
 });
 
+test('password managers see the change of the password as a form', async () => {
+  page.daemon.on('GET /status', () => new Promise(() => {}));
+  page.daemon.on('GET /tokens', () => []);
+  page.daemon.on('GET /interfaces', () => []);
+  await show(page, <Settings />);
+  const fields = [...page.root.querySelectorAll('form input[type=password]')];
+  expect(fields.map((field) => field.getAttribute('autocomplete'))).toEqual([
+    'current-password',
+    'new-password',
+  ]);
+  expect(button(page.root, 'Change password').getAttribute('type')).toBe('submit');
+});
+
 test('controls point at their help and errors', async () => {
   store.issues = [{ path: 'dns.port', message: 'in use' }];
   await show(page, <Num path="dns.port" label="Port" help="Where DNS listens." />);
