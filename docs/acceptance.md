@@ -55,8 +55,9 @@ The ARM64 runners are of two kinds, one twice as fast as the other; the latency 
 - [ ] OpenWrt minimal installs, upgrades and uninstalls on reference hardware. *Open: needs the router.* Without it: the
   OpenWrt 25.12.7 SDK builds the package for `aarch64_cortex-a53` (2.4 MB). In an emulated ARM64 OpenWrt 25.12 it installs,
   serves, upgrades with settings and data kept, and uninstalls. `packaging/openwrt/test-service.sh` checks boot, upgrade,
-  new settings, crash and stop in an OpenWrt container in CI. These trials found that the service did not start at boot and
-  that an upgrade left the old program running; both are fixed.
+  new settings, crash, stop, what `sysupgrade` keeps and the dnsmasq commands of the guide in an OpenWrt container in CI.
+  These trials found that the service did not start at boot and that an upgrade left the old program running; both are
+  fixed.
 - [x] All three budget scenarios pass in CI.
 
 ## Phase 3: explicit proxy and CA
