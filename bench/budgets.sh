@@ -16,7 +16,11 @@ daemon=
 daemons=
 
 stop() { for pid in $daemons; do kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; done; daemons=; }
-trap stop EXIT
+trap 'stop; rm -rf "$work" || true' EXIT
+# A process that is gone uses no memory and would pass every budget.
+check_running() { # <name>
+    kill -0 "$daemon" 2>/dev/null || { echo "$1 ended by itself"; cat "$work/$1/log"; exit 1; }
+}
 
 budget() { # <description> <used> <limit> <unit>
     if [ "$2" -le "$3" ]; then verdict=ok; else verdict=EXCEEDED; failures=$((failures + 1)); fi
@@ -75,6 +79,7 @@ TOML
     api "$directory" /status | grep -q '"blocked_domains":500000' || { echo "$1 did not start"; cat "$directory/log"; exit 1; }
     [ -z "$load" ] || echo "         $1: $("$load" 127.0.0.1:$dns_port "$work/names.txt" 5 32)"
     sleep 5
+    check_running "$1"
 }
 
 megabytes() { echo $((($(stat -c %s "$1") + 999999) / 1000000)); }
@@ -107,8 +112,10 @@ budget "standard: resident memory, 500k domains" "$(resident)" 60 MiB
 daemon=$minimal_daemon; minimal_written=$(written)
 daemon=$standard_daemon; standard_written=$(written)
 sleep 30
+check_running standard
 budget "standard: disk writes in 30 idle seconds" "$(($(written) - standard_written))" 0 bytes
 daemon=$minimal_daemon
+check_running minimal
 budget "minimal: disk writes in 30 idle seconds" "$(($(written) - minimal_written))" 0 bytes
 stop
 

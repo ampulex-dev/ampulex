@@ -32,7 +32,7 @@ level = "inspect"
 TOML
 "$tipitid" --config tipiti.toml --data data 2>log &
 daemon=$!
-trap 'kill $daemon' EXIT
+trap 'kill $daemon 2>/dev/null || true; wait; rm -rf "$work" || true' EXIT
 for _ in $(seq 1 100); do
     curl -fsS -o ca.pem http://127.0.0.1:8081/tipiti-ca.pem 2>/dev/null && break
     sleep 0.2
@@ -51,19 +51,19 @@ total=0
 printf '%-28s %-34s %-34s %s\n' site direct inspected verdict
 while read -r site; do
     [ -n "$site" ] || continue
-    total=$((total + 1))
     direct=$(load -o direct.html "https://$site/")
     through=$(load -o through.html -x http://127.0.0.1:8080 --cacert ca.pem "https://$site/")
-    verdict=DIFFERENT
-    if [ "${direct%% *}" = "${through%% *}" ]; then
-        verdict=same
-        same=$((same + 1))
-    fi
+    case ${direct%% *} in
+        000 | '') verdict=unreachable ;; # It says nothing about Tipiti.
+        "${through%% *}") verdict=same same=$((same + 1)) total=$((total + 1)) ;;
+        *) verdict=DIFFERENT total=$((total + 1)) ;;
+    esac
     grep -q '<style nonce=\|<script nonce=' through.html 2>/dev/null && verdict="$verdict, rewritten"
     printf '%-28s %-34s %-34s %s\n' "$site" "$direct" "$through" "$verdict"
     : > direct.html; : > through.html
 done < "$sites"
-echo "$same of $total sites answered with the same status"
+echo "$same of $total sites that answer directly have the same status through Tipiti"
+[ "$total" -gt 0 ] || { echo "no site can be reached"; exit 1; }
 token=$(sed 's/.*"token":"\([^"]*\)".*/\1/' data/local.json)
 curl -s -H "Authorization: Bearer $token" http://127.0.0.1:8053/api/v1/proxy
 echo

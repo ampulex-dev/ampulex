@@ -33,4 +33,15 @@ install -m644 "$here/tipitid.service" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable tipitid.service
 systemctl restart tipitid.service
+# systemd counts a program that ends at once, or cannot get its port, as started.
+tries=0
+until systemctl is-active --quiet tipitid.service && /usr/bin/tipitid health 2>/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 15 ]; then
+        echo "install.sh: Tipiti is installed, but does not answer DNS. Its last messages:" >&2
+        journalctl -u tipitid --no-pager -n 20 >&2
+        exit 1
+    fi
+    sleep 1
+done
 echo "Tipiti is running. Open the setup address from: journalctl -u tipitid | grep setup"

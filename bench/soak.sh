@@ -1,6 +1,6 @@
 #!/bin/sh
 # Keeps a daemon under load with ever new names and prints its memory. Fails
-# when it grows after the first tenth of the run.
+# when it grows after the first tenth of the run, or when a query fails.
 #
 #   bench/soak.sh <tipitid> <load generator> <minutes>
 set -eu
@@ -20,17 +20,20 @@ printf '%s\n[dns]\nbind = ["127.0.0.1"]\nport = 5453\nrate_limit = 0\n[[dns.pool
 upstream=$!
 "$tipitid" --config main.toml --data main 2>/dev/null &
 daemon=$!
-trap 'kill $upstream $daemon 2>/dev/null' EXIT
+trap 'kill $upstream $daemon 2>/dev/null || true; wait; rm -rf "$work" || true' EXIT
 sleep 2
 rss() { for pid in $daemon $(cat /proc/$daemon/task/*/children); do awk '/^VmRSS/ {print $2}' "/proc/$pid/status"; done | awk '{s += $1} END {print s}'; }
 descriptors() { for pid in $daemon $(cat /proc/$daemon/task/*/children); do ls "/proc/$pid/fd"; done | wc -l; }
 early=0
+bad=0
 for minute in $(seq 1 "$minutes"); do
     awk -v m="$minute" 'BEGIN { for (n = 0; n < 200000; n++) print "n" n ".m" m ".example" }' > names.txt
     result=$("$load" 127.0.0.1:5453 names.txt 58 16)
     now=$(rss)
     echo "minute $minute: $now KiB, $(descriptors) descriptors | $result"
+    case $result in *'lost 0 | failed 0') ;; *) bad=$((bad + 1)) ;; esac
     if [ "$minute" -le $((minutes / 10 + 1)) ]; then early=$now; fi
 done
+[ "$bad" -eq 0 ] || { echo "queries were lost or failed in $bad of $minutes minutes"; exit 1; }
 [ "$(rss)" -le $((early * 11 / 10)) ] || { echo "memory grew from $early to $(rss) KiB"; exit 1; }
 echo "memory is bounded: $early KiB early, $(rss) KiB at the end, log on disk $(du -sk main/log | cut -f1) KiB"

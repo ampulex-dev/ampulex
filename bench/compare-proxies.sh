@@ -18,7 +18,7 @@ trap 'docker rm -fv tipiti-compared tipiti-origin >/dev/null 2>&1; docker networ
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj "/CN=bench root" -keyout root.key -out root.pem 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=origin.example.org" -keyout origin.key -out origin.csr 2>/dev/null
-printf 'subjectAltName=DNS:origin.example.org\nextendedKeyUsage=serverAuth\n' > ext
+printf 'subjectAltName=DNS:origin.example.org,DNS:x.ads7.blocked.example\nextendedKeyUsage=serverAuth\n' > ext
 openssl x509 -req -in origin.csr -CA root.pem -CAkey root.key -CAcreateserial -days 30 -extfile ext -out origin.pem 2>/dev/null
 # Its own authority for the proxies that need a file.
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=proxy CA" -keyout ca.key -out ca.crt 2>/dev/null
@@ -54,7 +54,7 @@ cat > tipiti.toml <<TOML
 [dns]
 bind = ["loopback"]
 allow = ["any"]
-record = [{ name = "origin.example.org", value = "$origin" }]
+record = [{ name = "origin.example.org", value = "$origin" }, { name = "x.ads7.blocked.example", value = "$origin" }]
 [panel]
 bind = ["loopback"]
 [filter]
@@ -118,7 +118,7 @@ docker build -q -f "$variant/packaging/Dockerfile" -t tipiti-bench-variant "$var
 
 start() { # <program> <tunnel|inspect>
     common=(-d --name tipiti-compared --network "$net" --ip "$server" --cpuset-cpus 0-3 --ulimit nofile=65536:65536 --no-healthcheck
-        --add-host "origin.example.org:$origin" -v "$work:/c:ro")
+        --add-host "origin.example.org:$origin" --add-host "x.ads7.blocked.example:$origin" -v "$work:/c:ro")
     case $1 in
         tipiti) [ "$2" = inspect ] && file=inspect.toml || file=tipiti.toml
             docker run "${common[@]}" -v "$work/$file:/etc/tipiti/tipiti.toml" tipiti-bench-variant ;;
@@ -175,7 +175,8 @@ for round in $(seq "$rounds"); do for mode in ${MODES:-tunnel inspect}; do for p
         for _ in $(seq 100); do curl -sko /dev/null -x http://$server:8080 -m 2 $url/small.txt && break; sleep 0.2; done
         sleep 8
         check_mode
-        [ "$(curl -sko /dev/null -w '%{http_connect}%{http_code}' -x http://$server:8080 -m 5 https://x.ads7.blocked.example/ || true)" != 200200 ] || { echo "$program does not block"; exit 1; }
+        # The origin has this name too, so only a proxy that blocks it gives no file.
+        [ "$(curl -sk -x http://$server:8080 -m 5 https://x.ads7.blocked.example/small.txt | sha256sum)" != "$(sha256sum < site/small.txt)" ] || { echo "$program does not block"; exit 1; }
         [ $test != small ] || record "memory idle, MiB" "$(memory)"
         case $test in
             small) measure "1 KB, kept connections" -z 8s -c 32 $url/small.txt ;;
