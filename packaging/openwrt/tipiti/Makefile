@@ -88,7 +88,8 @@ endef
 
 define Package/tipiti-panel/install
 	$(INSTALL_DIR) $(1)/usr/share/tipiti/panel
-	$(TAR) -C $(1)/usr/share/tipiti/panel -xzf $(DL_DIR)/$(PANEL_FILE)
+	# The text of the GPL would be a third of the package. OpenWrt has it.
+	$(TAR) -C $(1)/usr/share/tipiti/panel --exclude=./LICENSE -xzf $(DL_DIR)/$(PANEL_FILE)
 endef
 
 $(eval $(call BuildPackage,tipiti))
