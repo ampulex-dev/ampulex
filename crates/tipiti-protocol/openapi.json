@@ -337,8 +337,22 @@
                   "name": "reserve",
                   "strategy": "strict",
                   "upstreams": [
-                    "tls://9.9.9.9",
-                    "tls://1.1.1.1"
+                    {
+                      "addresses": [
+                        "9.9.9.9",
+                        "2620:fe::fe"
+                      ],
+                      "url": "tls://dns.quad9.net",
+                      "weight": 1
+                    },
+                    {
+                      "addresses": [
+                        "1.1.1.1",
+                        "2606:4700:4700::1111"
+                      ],
+                      "url": "tls://one.one.one.one",
+                      "weight": 1
+                    }
                   ]
                 }
               ],
@@ -732,8 +746,22 @@
                 "name": "reserve",
                 "strategy": "strict",
                 "upstreams": [
-                  "tls://9.9.9.9",
-                  "tls://1.1.1.1"
+                  {
+                    "addresses": [
+                      "9.9.9.9",
+                      "2620:fe::fe"
+                    ],
+                    "url": "tls://dns.quad9.net",
+                    "weight": 1
+                  },
+                  {
+                    "addresses": [
+                      "1.1.1.1",
+                      "2606:4700:4700::1111"
+                    ],
+                    "url": "tls://one.one.one.one",
+                    "weight": 1
+                  }
                 ]
               }
             ],

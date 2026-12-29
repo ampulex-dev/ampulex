@@ -247,20 +247,33 @@ impl Connector {
 
 /// Tries addresses in order, starting the next one early when one is slow.
 pub async fn connect_any(addresses: &[SocketAddr]) -> Result<TcpStream, TransportError> {
-    let mut attempts = tokio::task::JoinSet::new();
+    staggered(addresses, |address| async move {
+        TcpStream::connect(address).await.map_err(|e| TransportError::new(&address.to_string(), e))
+    })
+    .await
+}
+
+/// The first `attempt` that succeeds. The next address does not wait for a slow
+/// one to fail, because a path without a route may never report that. The
+/// attempts still running end with the winner, or when the caller gives up.
+pub(super) async fn staggered<T: Send + 'static, F>(
+    addresses: &[SocketAddr],
+    mut attempt: impl FnMut(SocketAddr) -> F,
+) -> Result<T, TransportError>
+where
+    F: Future<Output = Result<T, TransportError>> + Send + 'static,
+{
+    let mut attempts = JoinSet::new();
     let mut remaining = addresses.iter().copied();
     let mut last_error = TransportError("no address to connect to".into());
     loop {
-        let next = remaining.next();
-        if let Some(address) = next {
-            attempts.spawn(async move {
-                TcpStream::connect(address).await.map_err(|e| TransportError::new(&address.to_string(), e))
-            });
+        if let Some(address) = remaining.next() {
+            attempts.spawn(attempt(address));
         }
         let waiting = remaining.len() > 0;
         tokio::select! {
             joined = attempts.join_next() => match joined {
-                Some(Ok(Ok(stream))) => return Ok(stream),
+                Some(Ok(Ok(connection))) => return Ok(connection),
                 Some(Ok(Err(error))) => last_error = error,
                 Some(Err(error)) => last_error = TransportError::new("connect", error),
                 None => return Err(last_error),
@@ -341,6 +354,53 @@ mod tests {
             }
         });
         server
+    }
+
+    /// An attempt at one address, which tells when it has ended or was dropped.
+    struct FakeAttempt(tokio::sync::mpsc::UnboundedSender<u16>, u16);
+
+    impl Drop for FakeAttempt {
+        fn drop(&mut self) {
+            let _ = self.0.send(self.1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attempts_overlap_and_end_with_the_winner() {
+        let addresses = [1, 2, 3].map(|port| SocketAddr::from(([192, 0, 2, 1], port)));
+        let (ended, mut ends) = tokio::sync::mpsc::unbounded_channel();
+        let started = Instant::now();
+        // The first two addresses take every packet and never answer.
+        let winner = staggered(&addresses, |address| {
+            let attempt = FakeAttempt(ended.clone(), address.port());
+            async move {
+                if attempt.1 < 3 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(attempt.1)
+            }
+        });
+        assert_eq!(winner.await.unwrap(), 3);
+        assert_eq!(started.elapsed(), NEXT_ADDRESS_AFTER * 2);
+        drop(ended);
+        let mut over = Vec::new();
+        while let Some(port) = ends.recv().await {
+            over.push(port);
+        }
+        over.sort_unstable();
+        assert_eq!(over, [1, 2, 3], "an attempt outlived the winner");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_attempt_does_not_wait_and_the_last_error_is_reported() {
+        let addresses = [1, 2].map(|port| SocketAddr::from(([192, 0, 2, 1], port)));
+        let started = Instant::now();
+        let result: Result<(), _> = staggered(&addresses, |address| async move {
+            Err(TransportError(format!("refused by port {}", address.port())))
+        })
+        .await;
+        assert_eq!(result.unwrap_err().0, "refused by port 2");
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]

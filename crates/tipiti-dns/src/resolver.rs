@@ -20,7 +20,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tipiti_policy::{Client, DomainRules, PolicyEngine, Verdict};
 use tipiti_protocol::{
@@ -80,6 +80,11 @@ pub trait Observer: Send + Sync {
     /// A query dropped before it was parsed.
     fn refused(&self);
 }
+
+/// Local aliases that one lookup follows; a longer chain counts as a loop.
+const MAX_ALIASES: usize = 8;
+/// What a loop of aliases leads to: a name that exists and has no address.
+static ALIAS_LOOP: LocalRecord = LocalRecord { addresses: Vec::new(), alias: None, ttl: LOCAL_TTL };
 
 #[derive(Default)]
 struct LocalRecord {
@@ -200,12 +205,13 @@ impl Settings {
     }
 
     /// The record with the addresses of `record`: itself, or the one that its
-    /// alias names. The error is a name whose addresses an upstream knows.
-    fn follow<'a>(&'a self, record: &'a LocalRecord) -> Result<&'a LocalRecord, &'a Name> {
-        match &record.alias {
-            None => Ok(record),
-            Some(target) => self.record(target.as_str()).filter(|r| r.alias.is_none()).ok_or(target),
+    /// aliases lead to. The error is a name whose addresses an upstream knows.
+    fn follow<'a>(&'a self, mut record: &'a LocalRecord) -> Result<&'a LocalRecord, &'a Name> {
+        for _ in 0..=MAX_ALIASES {
+            let Some(target) = &record.alias else { return Ok(record) };
+            record = self.record(target.as_str()).ok_or(target)?;
         }
+        Ok(&ALIAS_LOOP)
     }
 
     fn route(&self, name: &str) -> Option<(usize, Fallback)> {
@@ -416,14 +422,13 @@ pub struct Resolver {
     /// Resolutions of the main pool that an upstream replied to.
     replies: AtomicU64,
     limiter: Limiter,
-    /// Unix seconds until which blocking is paused; 0 when it is not.
+    /// Milliseconds from `pause_clock` until which blocking is paused; 0 when
+    /// it is not.
     paused_until: AtomicU64,
+    /// Monotonic: setting the time of day must not change a pause.
+    pause_clock: tokio::time::Instant,
     started: Instant,
     observer: Arc<dyn Observer>,
-}
-
-fn unix_seconds() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 impl Resolver {
@@ -457,6 +462,7 @@ impl Resolver {
             replies: AtomicU64::new(0),
             limiter: Limiter::default(),
             paused_until: AtomicU64::new(0),
+            pause_clock: tokio::time::Instant::now(),
             started: Instant::now(),
             observer,
         })
@@ -503,15 +509,21 @@ impl Resolver {
 
     /// Pauses blocking for some seconds; 0 resumes it.
     pub fn pause(&self, seconds: u64) {
-        let until = if seconds == 0 { 0 } else { unix_seconds().saturating_add(seconds) };
+        let length = seconds.saturating_mul(1000);
+        let until = if seconds == 0 { 0 } else { self.pause_clock_millis().saturating_add(length) };
         self.paused_until.store(until, Ordering::Relaxed);
     }
 
     pub fn paused_seconds(&self) -> u64 {
         match self.paused_until.load(Ordering::Relaxed) {
             0 => 0,
-            until => until.saturating_sub(unix_seconds()),
+            // Rounded up, so that a pause is on for as long as this is not 0.
+            until => until.saturating_sub(self.pause_clock_millis()).div_ceil(1000),
         }
+    }
+
+    fn pause_clock_millis(&self) -> u64 {
+        self.pause_clock.elapsed().as_millis() as u64
     }
 
     pub fn cache_used(&self) -> usize {
@@ -1249,6 +1261,50 @@ mod tests {
         assert_eq!(bench.address("x.ads.com").await, "10.0.0.1");
         bench.resolver.pause(0);
         assert_eq!(bench.address("x.ads.com").await, "0.0.0.0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_runs_on_the_monotonic_clock() {
+        let bench = bench(|_| {});
+        bench.resolver.pause(60);
+        assert_eq!(bench.resolver.paused_seconds(), 60);
+        tokio::time::advance(Duration::from_millis(59_500)).await;
+        assert_eq!(bench.resolver.paused_seconds(), 1, "half a second is left");
+        // Only this clock moved, as when someone sets the wall clock back.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert_eq!(bench.resolver.paused_seconds(), 0, "after 60 s");
+        assert_eq!(bench.address("x.ads.com").await, "0.0.0.0");
+        bench.resolver.pause(u64::MAX);
+        assert!(bench.resolver.paused_seconds() > 1 << 40, "the longest pause does not wrap around");
+        bench.resolver.pause(0);
+        assert_eq!(bench.resolver.paused_seconds(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aliases_of_aliases_are_followed_and_loops_end() {
+        let bench = bench(|c| {
+            c.dns.record = vec![
+                record("nas.lan", "192.168.1.2"),
+                record("files.lan", "nas.lan"),
+                record("docs.lan", "files.lan"),
+                record("search.lan", "www.example.com"),
+                record("find.lan", "search.lan"),
+                record("a.lan", "b.lan"),
+                record("b.lan", "a.lan"),
+                record("self.example.org", "self.example.org"),
+            ];
+        });
+        let nas = "192.168.1.2".parse::<IpAddr>().unwrap();
+        assert_eq!(bench.address("docs.lan").await, "192.168.1.2");
+        assert_eq!(bench.resolver.addresses("docs.lan").await, [nas]);
+        assert_eq!(bench.address("find.lan").await, "10.0.0.1", "the chain ends at a public name");
+        assert_eq!(bench.main.received(), 1);
+        for name in ["a.lan", "b.lan", "self.example.org"] {
+            let answer = bench.ask(name, qtype::A).await;
+            assert_eq!((answer.code, answer.addresses().len()), (rcode::NOERROR, 0), "{name}");
+            assert_eq!(bench.resolver.addresses(name).await, [] as [IpAddr; 0], "{name}");
+        }
+        assert_eq!(bench.main.received(), 1, "a loop must not reach an upstream");
     }
 
     #[tokio::test(start_paused = true)]
