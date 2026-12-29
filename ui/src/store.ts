@@ -26,6 +26,9 @@ export function setPath<T>(value: T, path: string, next: unknown): T {
 
 export const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
+/** How the save bar words what a save could not do. */
+const saidAfterSave = (warnings: string[]) => warnings.map((warning) => `Saved, but: ${warning}`);
+
 /** The new address of the panel, when its port or encryption changed. */
 export function panelAddress(before?: Config['panel'], after?: Config['panel']): string | null {
   if (!before || !after?.enabled || (before.port === after.port && before.tls === after.tls)) return null;
@@ -84,7 +87,7 @@ class Store {
   /** Reads the file again, which may have been edited by hand, and drops the draft. */
   async reload() {
     try {
-      this.warnings = (await post<Applied>('/config/reload')).warnings;
+      this.warnings = saidAfterSave((await post<Applied>('/config/reload')).warnings);
       await this.load();
     } catch (error) {
       if (!(error instanceof ApiFailure)) throw error;
@@ -138,7 +141,7 @@ class Store {
     try {
       const sent = this.draft;
       const applied = await call<Applied>('PUT', '/config', { revision: this.revision, config: sent });
-      this.warnings = applied.warnings;
+      this.warnings = saidAfterSave(applied.warnings);
       const moved = panelAddress(this.saved?.panel, sent?.panel);
       try {
         await this.load(sent);

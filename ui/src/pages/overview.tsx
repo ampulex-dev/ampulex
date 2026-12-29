@@ -111,7 +111,10 @@ export function Overview() {
         </section>
       )}
 
-      {counters.queries === 0 && <FirstSteps listeners={status.listeners} />}
+      {/* The counters start anew with the daemon, the restored chart does not. */}
+      {counters.queries === 0 && stats?.buckets.every((bucket) => bucket.queries === 0) && (
+        <FirstSteps listeners={status.listeners} />
+      )}
 
       <dl class="tiles">
         <Tile label="Queries" value={compact(counters.queries)} detail="since the start" />

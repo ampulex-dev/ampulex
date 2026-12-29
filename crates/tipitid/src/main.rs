@@ -121,7 +121,7 @@ fn main() -> ExitCode {
         Ok(Some(arguments)) => match arguments.command.as_str() {
             "" | "run" => run(arguments),
             "check" => check(&arguments.paths.config),
-            "health" => health(&arguments.paths.config),
+            "health" => health(&arguments.paths.data),
             "set-password" => set_password(&arguments.paths.data),
             #[cfg(feature = "proxy")]
             "proxy" => proxy::run_process(),
@@ -163,14 +163,19 @@ fn load(path: &Path) -> Result<Config, String> {
     config_file::parse(&text).map_err(|e| format!("{}:\n{e}", path.display()))
 }
 
+/// In the data directory, where the running daemon answers DNS.
+const DNS_ADDRESS_FILE: &str = "dns.addr";
+
 /// For the health check of a container. The panel may be off and the image has
-/// no shell, so this asks the DNS port.
-fn health(config: &Path) -> Result<(), String> {
-    let dns = load(config)?.dns;
-    let addresses = tipiti_platform::interfaces::addresses()
-        .map_err(|e| format!("cannot list network interfaces: {e}"))?;
-    let server = local_target(&services::resolve(&dns.bind, dns.port, &addresses))
-        .ok_or_else(|| format!("invalid dns.bind: {:?} | expected: an address of this machine", dns.bind))?;
+/// no shell, so this asks the DNS port, where the running daemon says it is:
+/// the configuration file may have changed since it was loaded.
+fn health(data: &Path) -> Result<(), String> {
+    let path = data.join(DNS_ADDRESS_FILE);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}. Is tipitid running?", path.display()))?;
+    let server = text
+        .parse()
+        .map_err(|_| format!("invalid {}: {text:?} | expected: an address and port", path.display()))?;
     ask_dns(server, Duration::from_secs(3))
 }
 

@@ -295,7 +295,7 @@ fn a_health_check_is_not_a_query() {
     let upstream = FakeUpstream::start();
     let daemon = Daemon::start(&upstream, "");
     let health = Command::new(env!("CARGO_BIN_EXE_tipitid"))
-        .args(["--config".into(), daemon.directory.join("tipiti.toml")])
+        .args(["--data".into(), daemon.directory.join("data")])
         .arg("health")
         .output()
         .unwrap();
@@ -606,6 +606,28 @@ fn a_signal_ends_the_daemon_while_blocking_work_goes_on() {
     };
     assert!(status.success(), "{status} | expected: success");
     drop(writer);
+}
+
+#[test]
+fn the_health_check_asks_the_running_daemon() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    let health = || {
+        let data = daemon.directory.join("data");
+        let config = daemon.directory.join("tipiti.toml");
+        Command::new(env!("CARGO_BIN_EXE_tipitid"))
+            .args(["health".into(), "--config".into(), config, "--data".into(), data])
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(health(), "a running daemon | expected: healthy");
+    // An edit that was not loaded yet, then one that cannot be read at all.
+    let edited = daemon.config_text().replace(&format!("port = {}\n", daemon.dns), "port = 1\n");
+    for text in [edited.as_str(), "not a configuration"] {
+        fs::write(daemon.directory.join("tipiti.toml"), text).unwrap();
+        assert!(health(), "with {text:?} in the file | expected: healthy, as the daemon still answers");
+    }
 }
 
 #[test]

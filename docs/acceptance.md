@@ -80,7 +80,7 @@ both):
 ## Phase 4: cosmetics and compatibility
 
 - [x] Pinned apps recover without user action, after two failures: `refused_certificates_are_reported`,
-  `repeated_failures_stop_inspection_and_survive_a_restart`. *Not tried with a real pinned app.*
+  `repeated_failures_stop_inspection`, `pairs_survive_a_restart_without_waiting_for_the_disk`. *Not tried with a real pinned app.*
 - [x] Downloads and streaming do not grow memory: `slow_clients_do_not_make_the_proxy_buffer`,
   `a_page_above_the_memory_limit_passes_unchanged`.
 - [x] No regression against the recorded site suite. `bench/render-sites.mjs` renders 50 sites in Chromium, directly and with
