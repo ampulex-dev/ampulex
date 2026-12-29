@@ -21,7 +21,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -144,6 +144,8 @@ pub struct Journal {
     seen: Mutex<HashMap<IpAddr, Seen>>,
     live: broadcast::Sender<Arc<QueryEntry>>,
     disk: DiskLog,
+    /// Entries in files with a smaller id are from before the start.
+    restore_before: u64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -170,6 +172,7 @@ impl Journal {
             recent: Mutex::new(recent),
             seen: Mutex::default(),
             live: broadcast::channel(256).0,
+            restore_before: disk.last_id() + 1,
             disk,
         })
     }
@@ -286,32 +289,105 @@ impl Journal {
         }
     }
 
-    /// Reads the log, newest first. May read files, so call it off the async threads.
+    #[cfg(test)]
     pub fn queries(&self, filter: &QueryFilter) -> QueryPage {
-        self.queries_with(filter, || {})
+        self.queries_with(filter, Wanted::new(filter), || {})
     }
 
-    fn queries_with(&self, filter: &QueryFilter, pause: impl FnMut()) -> QueryPage {
+    /// Reads the log, newest first, until `cancelled` says that nobody waits for
+    /// the page. May read files, so call it off the async threads.
+    pub fn queries_unless(&self, filter: &QueryFilter, cancelled: &AtomicBool) -> QueryPage {
+        self.queries_with(filter, Wanted::new(filter).unless(cancelled), || {})
+    }
+
+    fn queries_with(&self, filter: &QueryFilter, wanted: Wanted<'_>, pause: impl FnMut()) -> QueryPage {
         let before = filter.before.unwrap_or(u64::MAX);
         let mut entries = Vec::new();
         // The disk continues where the memory ended.
         let mut oldest = before;
-        let wanted = Wanted::new(filter);
         self.visit_blocks(pause, |block| {
             if block.first_id < before {
                 oldest = block.first_id;
                 block.search(&wanted, before, &mut entries);
             }
-            entries.len() < filter.limit
+            !wanted.is_done(entries.len())
         });
-        if entries.len() < filter.limit {
-            self.disk.search(filter, &wanted, oldest, &mut entries);
+        if !wanted.is_done(entries.len()) {
+            self.disk.search(&wanted, oldest, &mut entries);
         }
         // Blocks and files leave as a whole, so some entries are still there.
         let cutoff = lock(&self.settings).age.cutoff(unix_micros());
         entries.truncate(entries.partition_point(|entry| entry.id >= cutoff));
         let next = if entries.len() == filter.limit { entries.last().map(|e| e.id) } else { None };
         QueryPage { entries, next }
+    }
+
+    /// Fills the log in memory, and the counts of the last day, from the disk log
+    /// as it was at the start. Reads files, so call it off the async threads.
+    pub fn restore(&self) {
+        self.restore_at(unix_micros());
+    }
+
+    fn restore_at(&self, now: u64) {
+        let (limit, age) = {
+            let recent = lock(&self.recent);
+            (recent.limit(), recent.age)
+        };
+        // A log of some queries only cannot tell how many there were.
+        let has_counts = lock(&self.settings).mode == LogMode::All;
+        let cutoff = age.cutoff(now);
+        // A clock that is behind at the start, as without a battery, would
+        // otherwise leave the entries after its time out of the charts for good.
+        let last_minute = now.max(self.restore_before - 1) / 60_000_000;
+        let first_minute = last_minute.saturating_sub(BUCKETS as u64 - 1);
+        let day = first_minute * 60_000_000;
+        let mut minutes = vec![Minute::default(); BUCKETS];
+        let (mut newest, mut bytes) = (Vec::new(), 0);
+        self.disk.blocks_backwards(self.restore_before, |block| {
+            if block.last_id < cutoff {
+                return false;
+            }
+            if has_counts && block.last_id >= day {
+                for entry in block.entries() {
+                    let minute = entry.id / 60_000_000;
+                    let shape = &block.shapes()[entry.shape];
+                    if (first_minute..=last_minute).contains(&minute) && shape.is_query() {
+                        let slot = &mut minutes[(minute % BUCKETS as u64) as usize];
+                        if slot.minute != minute {
+                            *slot = Minute { minute, ..Minute::default() };
+                        }
+                        slot.count(shape.outcome);
+                    }
+                }
+            }
+            let is_older_day_needed = has_counts && block.first_id > day;
+            if bytes < limit {
+                bytes += block.size();
+                newest.push(block);
+            }
+            bytes < limit || is_older_day_needed
+        });
+
+        // Files have a block for every write. Entries take less room together.
+        let mut older = Recent::new(limit, 0);
+        older.age = age;
+        for block in newest.into_iter().rev() {
+            for found in block.entries().filter(|entry| entry.id >= cutoff) {
+                block.with_entry(&found, |entry| older.push(found.id, &entry));
+            }
+        }
+
+        let mut recent = lock(&self.recent);
+        recent.prepend(older);
+        for (slot, earlier) in recent.minutes.iter_mut().zip(minutes) {
+            if earlier.minute > slot.minute {
+                *slot = earlier;
+            } else if earlier.minute == slot.minute {
+                slot.queries += earlier.queries;
+                slot.blocked += earlier.blocked;
+                slot.cached += earlier.cached;
+            }
+        }
     }
 
     /// Deletes what is too old. Call it off the async threads.
@@ -430,9 +506,7 @@ impl Observer for Journal {
             if slot.minute != minute {
                 *slot = Minute { minute, ..Minute::default() };
             }
-            slot.queries += 1;
-            slot.blocked += u32::from(blocked);
-            slot.cached += u32::from(matches!(event.outcome, Outcome::Cached | Outcome::Stale));
+            slot.count(event.outcome);
         }
         let matched = event.matched.as_str();
         let is_reason_excluded = {

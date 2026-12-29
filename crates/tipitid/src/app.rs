@@ -13,7 +13,10 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, PoisonError, RwLock},
+    sync::{
+        Arc, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tipiti_api::{Access, ApiFailure, ApiResult, Assets, Auth, Backend, Panel, QueryFilter};
@@ -27,7 +30,10 @@ use tipiti_protocol::{
     config::{ConfigIssue, Profile, TlsMode, UpstreamDetail, is_host_name},
     net::{InterfaceAddress, format_mac},
 };
-use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::{
+    sync::{Mutex, Notify, broadcast},
+    task::JoinError,
+};
 use tokio_rustls::TlsAcceptor;
 
 const INTERFACE_INTERVAL: Duration = Duration::from_secs(15);
@@ -80,6 +86,8 @@ pub struct App {
     panel_problem: RwLock<Option<String>>,
     /// The certificate in the panel's access rules.
     certificate: RwLock<Certificate>,
+    /// Held by the one search of the log that runs.
+    searches: Arc<Mutex<()>>,
     /// Own rules that do nothing, found when they were applied.
     ignored_rules: RwLock<Arc<[String]>>,
     pub resolver: Arc<Resolver>,
@@ -193,6 +201,7 @@ impl App {
             listeners: RwLock::default(),
             panel_problem: RwLock::default(),
             certificate: RwLock::default(),
+            searches: Arc::default(),
             ignored_rules,
             resolver,
             journal,
@@ -460,6 +469,9 @@ impl App {
         });
 
         tokio::spawn(self.journal.clone().write_disk_log(FLUSH_INTERVAL));
+        // DNS answers meanwhile.
+        let journal = self.journal.clone();
+        tokio::task::spawn_blocking(move || journal.restore());
 
         let app = self.clone();
         tokio::spawn(async move {
@@ -571,6 +583,30 @@ async fn repeat_while_needed<F: Future<Output = ()>>(
     }
 }
 
+/// Runs one search after another off the async threads, so that they leave the
+/// other blocking work its threads. The flag of a search is set when nobody
+/// waits for its result any more, for example after the panel was closed.
+async fn in_turn<T: Send + 'static>(
+    turns: Arc<Mutex<()>>,
+    search: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+) -> Result<T, JoinError> {
+    struct Abandoned(Arc<AtomicBool>);
+    impl Drop for Abandoned {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let abandoned = Abandoned(Arc::default());
+    let turn = turns.lock_owned().await;
+    let cancelled = abandoned.0.clone();
+    tokio::task::spawn_blocking(move || {
+        // Held until the thread is free, also without anyone who waits.
+        let _turn = turn;
+        search(&cancelled)
+    })
+    .await
+}
+
 /// Lets list downloads use the daemon's own upstreams.
 struct ResolverLookup(Arc<Resolver>);
 
@@ -636,7 +672,7 @@ impl Backend for App {
 
     async fn queries(&self, filter: QueryFilter) -> QueryPage {
         let journal = self.journal.clone();
-        tokio::task::spawn_blocking(move || journal.queries(&filter))
+        in_turn(self.searches.clone(), move |cancelled| journal.queries_unless(&filter, cancelled))
             .await
             .unwrap_or(QueryPage { entries: Vec::new(), next: None })
     }
@@ -851,7 +887,30 @@ mod tests {
         assert!(is_complete.load(Ordering::Relaxed), "the change stopped with its client");
     }
 
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
+
+    #[tokio::test]
+    async fn searches_run_in_turn_and_learn_that_nobody_waits() {
+        let turns = Arc::new(Mutex::new(()));
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (seen, is_cancelled) = tokio::sync::oneshot::channel();
+        let first = in_turn(turns.clone(), move |cancelled| {
+            let _ = started.send(());
+            let _ = blocked.recv();
+            let _ = seen.send(cancelled.load(Ordering::Relaxed));
+        });
+        // Ends by dropping `first`, as a server does when its client leaves.
+        tokio::select! {
+            _ = first => panic!("expected: a search that goes on | received: its end"),
+            _ = has_started => {}
+        }
+        assert!(turns.try_lock().is_err(), "another search may start beside an abandoned one");
+        release.send(()).unwrap();
+        assert!(is_cancelled.await.unwrap(), "expected: the flag set | received: not set");
+        let next = in_turn(turns, |cancelled| cancelled.load(Ordering::Relaxed)).await;
+        assert!(!next.unwrap(), "a search with a waiting client is cancelled");
+    }
 
     #[test]
     fn own_rules_without_effect_are_named() {

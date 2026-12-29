@@ -1,10 +1,12 @@
 use super::*;
 use disk::WRITE_BUFFER;
+use std::sync::atomic::AtomicBool;
 use std::{cmp::Reverse, collections::HashMap, fs};
 use tipiti_dns::wire;
 use tipiti_protocol::{
     ByteSize,
     api::{Count, Reason},
+    config::LogMode,
 };
 
 pub(super) struct TestJournal {
@@ -39,7 +41,6 @@ impl TestJournal {
         let filter = QueryFilter { limit: usize::MAX, ..Default::default() };
         let mut entries = Vec::new();
         DiskLog::open(self.directory.clone(), 0, Age::default()).search(
-            &filter,
             &Wanted::new(&filter),
             u64::MAX,
             &mut entries,
@@ -391,9 +392,10 @@ fn count_everything(entries: &[QueryEntry], now: u64, minutes: u64) -> [Vec<Coun
     let step = minutes.div_ceil(60);
     let since = ((now / step + 1) - minutes / step) * step * 60_000_000;
     let mut names = [HashMap::new(), HashMap::new(), HashMap::new()];
-    let mut clients = HashMap::<(&str, Option<&str>), u32>::new();
+    let mut clients = HashMap::<(bool, &str), u32>::new();
     for entry in entries.iter().filter(|e| e.id >= since) {
-        *clients.entry((&entry.client, entry.device.as_deref())).or_default() += 1;
+        let device = entry.device.as_deref();
+        *clients.entry((device.is_some(), device.unwrap_or(&entry.client))).or_default() += 1;
         let is_blocked = entry.outcome == Outcome::Blocked;
         *names[usize::from(!is_blocked)].entry(&*entry.domain).or_default() += 1;
         for list in entry.reason.iter().filter(|_| is_blocked).flat_map(|reason| &reason.lists) {
@@ -407,7 +409,7 @@ fn count_everything(entries: &[QueryEntry], now: u64, minutes: u64) -> [Vec<Coun
         counts
     };
     let [blocked, domains, lists] = names.map(|counts| top(&mut counts.into_iter()));
-    let clients = clients.into_iter().map(|((address, device), count)| (device.unwrap_or(address), count));
+    let clients = clients.into_iter().map(|((_, name), count)| (name, count));
     [blocked, domains, lists, top(&mut { clients })]
 }
 
@@ -440,7 +442,7 @@ fn stats_equal_a_simple_count() {
 }
 
 #[test]
-fn stats_keep_a_row_for_each_address_of_a_device() {
+fn stats_count_a_device_once_whatever_its_addresses() {
     let visit = |client: &str, device: Option<&str>| {
         let device = device.map(str::to_owned);
         (1, Sample { client: client.parse().unwrap(), device, ..Default::default() })
@@ -455,7 +457,7 @@ fn stats_keep_a_row_for_each_address_of_a_device() {
         ],
     );
     let stats = test.journal.stats_at(NOW, 60, || {});
-    assert_eq!(stats.top_clients, counts(&[("phone", 2), ("10.0.0.8", 1), ("phone", 1)]));
+    assert_eq!(stats.top_clients, counts(&[("phone", 3), ("10.0.0.8", 1)]));
 }
 
 #[test]
@@ -501,7 +503,7 @@ fn readers_lock_the_log_only_to_take_blocks() {
             );
         };
         if reader == "search" {
-            let page = test.journal.queries_with(&filter, pause);
+            let page = test.journal.queries_with(&filter, Wanted::new(&filter), pause);
             assert!(page.entries.is_empty() && page.next.is_none());
         } else {
             test.journal.stats_at(NOW, 60, pause);
@@ -556,7 +558,7 @@ fn entries_that_leave_the_memory_during_a_search_come_from_the_disk() {
         }
         let filter = QueryFilter { limit: 2 * count, ..Default::default() };
         let mut pauses = 0;
-        let page = test.journal.queries_with(&filter, || {
+        let page = test.journal.queries_with(&filter, Wanted::new(&filter), || {
             pauses += 1;
             if pauses == 2 {
                 for _ in 0..leaving {
@@ -595,16 +597,14 @@ fn stats_order_any_number_of_ties_by_name() {
 
 #[test]
 fn stats_cover_the_requested_time() {
-    let test = TestJournal::new("stats", |_| {});
-    for _ in 0..3 {
-        test.add("ads.example", Outcome::Blocked);
-    }
-    test.add("site.example", Outcome::Cached);
-    for minutes in [1, 60, 1440, 99_999] {
-        let stats = test.journal.stats(minutes);
-        assert!((1..=61).contains(&stats.buckets.len()), "{minutes}: {}", stats.buckets.len());
-        assert_eq!(stats.top_blocked, [Count { name: "ads.example".into(), count: 3 }]);
-        assert_eq!(stats.top_clients[0].count, 4);
+    let blocked = |age| (age, Sample { outcome: Outcome::Blocked, ..visit("ads.example").1 });
+    let minute = 60_000_000;
+    let (test, _) = log_of("stats", [blocked(90 * minute), blocked(2), blocked(1), visit("site.example")]);
+    for (minutes, buckets, in_range) in [(1, 1, 3), (60, 60, 3), (1440, 60, 4), (99_999, 60, 4)] {
+        let stats = test.journal.stats_at(NOW, minutes, || {});
+        assert_eq!(stats.buckets.len(), buckets, "buckets for {minutes} minutes");
+        assert_eq!(stats.top_blocked, counts(&[("ads.example", in_range - 1)]), "{minutes} minutes");
+        assert_eq!(stats.top_clients, counts(&[("10.0.0.1", in_range)]), "{minutes} minutes");
     }
 }
 
@@ -897,4 +897,166 @@ fn buckets_ignore_minutes_of_the_day_before() {
 fn anonymized_networks() {
     assert_eq!(network_of("192.168.1.77".parse().unwrap()).to_string(), "192.168.1.0");
     assert_eq!(network_of("2001:db8:1:2::9".parse().unwrap()).to_string(), "2001:db8:1::");
+}
+
+#[test]
+fn a_search_that_nobody_waits_for_ends() {
+    let (test, count) = log_of_many_blocks("abandoned");
+    let cancelled = AtomicBool::new(false);
+    let filter = QueryFilter { limit: 2 * count, ..Default::default() };
+    let mut pauses = 0;
+    let wanted = Wanted::new(&filter).unless(&cancelled);
+    let page = test.journal.queries_with(&filter, wanted, || {
+        pauses += 1;
+        cancelled.store(pauses == 2, Ordering::Relaxed);
+    });
+    assert_eq!(pauses, 2, "times that the log was locked");
+    let read = page.entries.len();
+    assert!((1..count / 2).contains(&read), "{read} entries read of {count} | expected: the first step");
+}
+
+#[test]
+fn an_abandoned_search_reads_no_file() {
+    let test = TestJournal::new("abandoned-disk", |c| c.limits.log_disk = ByteSize::mib(1));
+    test.add("1.example", Outcome::Cached);
+    test.journal.flush();
+    lock(&test.journal.recent).clear();
+    let filter = QueryFilter { limit: 10, ..Default::default() };
+    for (is_cancelled, expected) in [(false, 1), (true, 0)] {
+        let cancelled = AtomicBool::new(is_cancelled);
+        let found = test.journal.queries_unless(&filter, &cancelled).entries.len();
+        assert_eq!(found, expected, "entries from disk, cancelled: {is_cancelled}");
+    }
+}
+
+/// Writes entries at these ages, in microseconds before the end of the minute
+/// `NOW`, to the disk log, one file write for each, as a quiet network does.
+fn write_before_restart(test: &TestJournal, samples: impl IntoIterator<Item = (u64, Sample)>) {
+    for (age, sample) in samples {
+        test.journal.disk.write((NOW + 1) * 60_000_000 - age, &sample.entry());
+        test.journal.flush();
+    }
+}
+
+fn restarted(test: &TestJournal) -> Arc<Journal> {
+    Journal::new(test.directory.clone(), &test.config)
+}
+
+fn domains_in_memory(journal: &Journal) -> Vec<String> {
+    let mut domains = Vec::new();
+    let filter = QueryFilter { limit: usize::MAX, ..Default::default() };
+    let wanted = Wanted::new(&filter);
+    journal.visit_blocks(
+        || {},
+        |block| {
+            block.search(&wanted, u64::MAX, &mut domains);
+            true
+        },
+    );
+    domains.into_iter().map(|entry| entry.domain).collect()
+}
+
+const RESTORED_AT: u64 = NOW * 60_000_000 + 59_999_999;
+
+#[test]
+fn a_restart_keeps_the_log_in_memory_and_the_last_day() {
+    let test = TestJournal::new("restore", |c| c.limits.log_disk = ByteSize::mib(1));
+    let mut dice = Dice(0x7e57);
+    let minute = 60_000_000;
+    let samples: Vec<_> =
+        (0..300).rev().map(|n| (n * 7 * minute + 1, Sample::random(&mut dice, 20))).collect();
+    write_before_restart(&test, samples.clone());
+
+    let journal = restarted(&test);
+    assert_eq!(domains_in_memory(&journal), [""; 0], "entries before they are restored");
+    journal.restore_at(RESTORED_AT);
+    let expected: Vec<_> = samples.iter().rev().map(|(_, sample)| sample.domain.clone()).collect();
+    assert_same(&domains_in_memory(&journal), &expected, "entries in memory");
+    let filter = QueryFilter { limit: 1000, ..Default::default() };
+    assert_same(&journal.queries(&filter).entries, &test.journal.queries(&filter).entries, "all fields");
+    lock(&journal.recent).check("after a restart");
+
+    let stats = journal.stats_at(NOW, 1440, || {});
+    let counted = |f: fn(&Bucket) -> u32| stats.buckets.iter().map(f).sum::<u32>() as usize;
+    // The oldest entries are before the first bucket.
+    let since = ((NOW / 24 + 1) - 60) * 24 * minute;
+    let day = samples
+        .iter()
+        .filter(|(age, sample)| (NOW + 1) * minute - age >= since && matches!(sample.kind, Kind::Dns(_)));
+    let day: Vec<_> = day.map(|(_, sample)| sample.outcome).collect();
+    let blocked = day.iter().filter(|outcome| **outcome == Outcome::Blocked).count();
+    assert!(blocked > 0, "a test without blocked queries tells little");
+    assert_eq!((counted(|b| b.queries), counted(|b| b.blocked)), (day.len(), blocked), "the last day");
+}
+
+#[test]
+fn a_small_log_in_memory_gets_the_newest_entries_and_the_whole_day() {
+    let mut test = TestJournal::new("restore-small", |c| c.limits.log_disk = ByteSize::mib(8));
+    let name = |n: u64| format!("{n:05}.{}.example", "x".repeat(40));
+    for n in 0..4_000 {
+        let id = NOW * 60_000_000 + n;
+        test.journal.disk.write(id, &Sample { domain: name(n), ..Default::default() }.entry());
+        if n % 7 == 0 {
+            test.journal.flush();
+        }
+    }
+    test.journal.flush();
+    test.config.limits.log_memory = ByteSize::kib(64);
+    let journal = restarted(&test);
+    journal.restore_at(RESTORED_AT);
+    lock(&journal.recent).check("after a restart");
+    let found = domains_in_memory(&journal);
+    assert!((500..4_000).contains(&found.len()), "{} entries in memory", found.len());
+    let expected: Vec<_> = (0..4_000).rev().take(found.len()).map(name).collect();
+    assert_same(&found, &expected, "the newest entries, without a gap");
+    let stats = journal.stats_at(NOW, 60, || {});
+    assert_eq!(stats.buckets.iter().map(|b| b.queries).sum::<u32>(), 4_000, "queries of the last hour");
+}
+
+#[test]
+fn entries_from_before_a_restart_go_behind_new_ones() {
+    let test = TestJournal::new("restore-live", |c| c.limits.log_disk = ByteSize::mib(1));
+    write_before_restart(&test, [visit("old.example")]);
+    let journal = restarted(&test);
+    journal.store(visit("new.example").1.entry());
+    journal.restore_at(RESTORED_AT);
+    assert_eq!(domains_in_memory(&journal), ["new.example", "old.example"]);
+    lock(&journal.recent).check("after a restart");
+}
+
+#[test]
+fn what_left_the_log_does_not_come_back_with_a_restart() {
+    let test = TestJournal::new("restore-cleared", |c| c.limits.log_disk = ByteSize::mib(1));
+    write_before_restart(&test, [visit("old.example")]);
+    let journal = restarted(&test);
+    // As if the user cleared the log while the files were read.
+    lock(&journal.recent).clear();
+    journal.restore_at(RESTORED_AT);
+    assert_eq!(domains_in_memory(&journal), [""; 0]);
+}
+
+#[test]
+fn a_clock_behind_at_the_start_loses_no_counts() {
+    let test = TestJournal::new("restore-early", |c| c.limits.log_disk = ByteSize::mib(1));
+    write_before_restart(&test, [visit("old.example")]);
+    let journal = restarted(&test);
+    journal.restore_at(RESTORED_AT - 3 * 3600 * 1_000_000);
+    // The clock is right again.
+    let queries: u32 = journal.stats_at(NOW, 60, || {}).buckets.iter().map(|b| b.queries).sum();
+    assert_eq!(queries, 1, "queries of the last hour: {queries} | expected: 1");
+}
+
+/// Older entries are not all the log has then, so no count would be right.
+#[test]
+fn a_log_of_blocked_queries_restores_no_counts() {
+    let test = TestJournal::new("restore-blocked", |c| {
+        c.limits.log_disk = ByteSize::mib(1);
+        c.log.queries = LogMode::Blocked;
+    });
+    let sample = Sample { outcome: Outcome::Blocked, ..visit("ads.example").1 };
+    write_before_restart(&test, [(1, sample)]);
+    let journal = restarted(&test);
+    journal.restore_at(RESTORED_AT);
+    assert_eq!(domains_in_memory(&journal), ["ads.example"]);
+    assert!(journal.stats_at(NOW, 60, || {}).buckets.iter().all(|bucket| bucket.queries == 0));
 }

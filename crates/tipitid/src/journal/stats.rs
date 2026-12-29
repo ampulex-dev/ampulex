@@ -78,7 +78,8 @@ pub(super) fn tops(blocks: &[Arc<Block>], since: u64) -> Tops {
     let seed = RandomState::new();
     let (mut blocked, mut domains) = (NameCounts::default(), NameCounts::default());
     let mut lists = HashMap::<&[u8], u32>::new();
-    let mut clients = HashMap::<(&[u8], Option<&[u8]>), u32>::new();
+    // A device by its name, whatever its addresses; other clients by address.
+    let mut clients = HashMap::<(bool, &[u8]), u32>::new();
 
     // Most entries only add to counters of their block. Names, clients and lists
     // are looked up once for all entries of a block that share them.
@@ -117,8 +118,9 @@ pub(super) fn tops(blocks: &[Arc<Block>], since: u64) -> Tops {
         let used = || shapes.iter().zip(&shape_uses).filter(|(_, uses)| **uses > 0);
         let by_client = used().map(|(shape, uses)| ((shape.client, shape.device), *uses));
         for ((client, device), uses) in sums(by_client) {
-            if let Some(client) = block.shared(client) {
-                *clients.entry((client, block.shared(device))).or_default() += uses;
+            let device = block.shared(device);
+            if let Some(name) = device.or_else(|| block.shared(client)) {
+                *clients.entry((device.is_some(), name)).or_default() += uses;
             }
         }
         let denied = used().filter(|(shape, _)| shape.outcome == Outcome::Blocked);
@@ -139,9 +141,9 @@ pub(super) fn tops(blocks: &[Arc<Block>], since: u64) -> Tops {
         blocked: top_names(blocked, &starts),
         domains: top_names(domains, &starts),
         lists: top(by_list.into_iter().map(|(name, count)| (text(name), count))),
-        clients: top(clients.into_iter().map(|((client, device), count)| {
-            let address = || ip_from_octets(client).map_or_else(String::new, |ip| ip.to_string());
-            (device.map_or_else(address, text), count)
+        clients: top(clients.into_iter().map(|((is_device, name), count)| {
+            let address = || ip_from_octets(name).map_or_else(String::new, |ip| ip.to_string());
+            (if is_device { text(name) } else { address() }, count)
         })),
     }
 }

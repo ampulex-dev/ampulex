@@ -6,6 +6,11 @@ use super::{
     block::{ALLOCATION, Block, Entry, MAX_BLOCK, OpenBlock},
 };
 use std::{collections::VecDeque, sync::Arc};
+use tipiti_protocol::api::Outcome;
+
+/// The number of the first block, with room below for blocks from before a
+/// restart, which come later.
+const FIRST_NUMBER: u64 = 1 << 32;
 
 /// Blocks that a reader gets for each lock. It takes a few microseconds.
 pub(super) const STEP: u64 = 64;
@@ -19,6 +24,14 @@ pub(super) struct Minute {
     pub cached: u32,
 }
 
+impl Minute {
+    pub fn count(&mut self, outcome: Outcome) {
+        self.queries += 1;
+        self.blocked += u32::from(outcome == Outcome::Blocked);
+        self.cached += u32::from(matches!(outcome, Outcome::Cached | Outcome::Stale));
+    }
+}
+
 pub(super) struct Recent {
     /// Full blocks, oldest first. They never change again, so readers share them
     /// and need no lock while they read.
@@ -27,9 +40,11 @@ pub(super) struct Recent {
     closed_size: usize,
     /// The newest entries.
     open: Option<OpenBlock>,
-    /// How many blocks left, which is also the number of the oldest one here.
-    /// Numbers are never used again.
+    /// The number of the oldest block here: [`FIRST_NUMBER`], plus those that
+    /// left. Numbers are never used again.
     dropped: u64,
+    /// Entries left, or one did not fit, so older ones would leave a gap.
+    is_gapped: bool,
     limit: usize,
     pub age: Age,
     /// The id of the last entry that came, even if it did not fit.
@@ -48,7 +63,8 @@ impl Recent {
             closed: VecDeque::new(),
             closed_size: 0,
             open: None,
-            dropped: 0,
+            dropped: FIRST_NUMBER,
+            is_gapped: false,
             limit,
             age: Age::default(),
             last_id,
@@ -74,8 +90,9 @@ impl Recent {
         if !self.open.as_ref().is_some_and(is_usable) {
             self.open_block(entry.max_size());
         }
-        if let Some(open) = &mut self.open {
-            open.push(id, entry);
+        match &mut self.open {
+            Some(open) => open.push(id, entry),
+            None => self.is_gapped = true,
         }
         // The block can need more memory for another shape.
         self.enforce_limit(0);
@@ -122,6 +139,7 @@ impl Recent {
             return false;
         }
         self.dropped += 1;
+        self.is_gapped = true;
         true
     }
 
@@ -137,7 +155,36 @@ impl Recent {
     }
 
     pub fn clear(&mut self) {
+        // Also when it was empty, for [`Self::prepend`].
+        self.is_gapped = true;
         while self.drop_oldest() {}
+    }
+
+    /// Puts the blocks of `older`, which has the entries right before these, in
+    /// front of them, as many as fit. None if that would leave a gap.
+    pub fn prepend(&mut self, mut older: Recent) {
+        if self.is_gapped {
+            return;
+        }
+        let newest = older.open.take().map(|open| Arc::new(open.close()));
+        for block in newest.into_iter().chain(older.closed.into_iter().rev()) {
+            let is_full = self.closed.len() == self.closed.capacity();
+            let more = if is_full { 16 * size_of::<Arc<Block>>() } else { 0 };
+            let size = closed_size(&block);
+            if self.used() + size + more > self.limit {
+                return;
+            }
+            if is_full {
+                self.closed.reserve_exact(16);
+            }
+            self.closed_size += size;
+            self.closed.push_front(block);
+            self.dropped -= 1;
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     /// Adds the newest blocks before a number, newest first, as many as one step
@@ -243,10 +290,11 @@ mod tests {
         }
         let mut blocks = Vec::new();
         let next = recent.read(u64::MAX, &mut blocks);
-        assert_eq!((blocks.len() as u64, next), (STEP, Some(81 - STEP)), "blocks of the first step");
+        let next_number = FIRST_NUMBER + 81 - STEP;
+        assert_eq!((blocks.len() as u64, next), (STEP, Some(next_number)), "blocks of the first step");
         recent.drop_oldest();
         let before = blocks.len();
-        assert_eq!(recent.read(81 - STEP, &mut blocks), None, "the end, after one more left");
+        assert_eq!(recent.read(next_number, &mut blocks), None, "the end, after one more left");
         assert_eq!(blocks.len() - before, 80 - STEP as usize, "blocks of the second step");
         let newest_first = blocks.windows(2).all(|pair| pair[0].first_id == pair[1].last_id + 1);
         assert!(newest_first, "blocks have to follow each other without a gap");
@@ -254,7 +302,7 @@ mod tests {
         recent.clear();
         push(&mut recent, &Sample::default());
         blocks.clear();
-        assert_eq!(recent.read(81, &mut blocks), None);
+        assert_eq!(recent.read(FIRST_NUMBER + 81, &mut blocks), None);
         assert_eq!(blocks.len(), 0, "blocks for a reader from before the log was cleared");
         recent.read(u64::MAX, &mut blocks);
         assert_eq!(blocks.len(), 1, "blocks for a new reader");

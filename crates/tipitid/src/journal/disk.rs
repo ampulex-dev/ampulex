@@ -2,7 +2,7 @@
 
 use super::{
     Age,
-    block::{Entry, MAX_BLOCK, OpenBlock, Wanted},
+    block::{Block, Entry, MAX_BLOCK, OpenBlock, Wanted},
     lock, pieces,
 };
 use std::{
@@ -12,7 +12,6 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
-use tipiti_api::QueryFilter;
 use tipiti_protocol::api::QueryEntry;
 use tokio::sync::Notify;
 
@@ -166,13 +165,7 @@ impl DiskLog {
 
     /// Adds matching entries older than `before`, newest first, until there are
     /// as many as the filter wants.
-    pub(super) fn search(
-        &self,
-        filter: &QueryFilter,
-        wanted: &Wanted<'_>,
-        before: u64,
-        entries: &mut Vec<QueryEntry>,
-    ) {
+    pub(super) fn search(&self, wanted: &Wanted<'_>, before: u64, entries: &mut Vec<QueryEntry>) {
         self.flush();
         let (directory, segments) = {
             let files = lock(&self.files);
@@ -181,10 +174,32 @@ impl DiskLog {
         // Newest first. What was read of a file before an error still counts.
         let older = segments.iter().rev().filter(|segment| segment.first_id < before);
         for mut file in older.filter_map(|segment| File::open(segment.path(&directory)).ok()) {
-            if entries.len() >= filter.limit {
+            if wanted.is_done(entries.len()) {
                 break;
             }
             let _ = pieces::read(&mut file, wanted, before, entries);
+        }
+    }
+
+    /// Calls `visit` with the blocks of the files that begin before the id
+    /// `before`, newest first, until it returns `false`. Stops at a file that
+    /// cannot be read, so that none is left out in between.
+    pub(super) fn blocks_backwards(&self, before: u64, mut visit: impl FnMut(Block) -> bool) {
+        let (directory, segments) = {
+            let files = lock(&self.files);
+            (files.directory.clone(), files.segments.clone())
+        };
+        let mut goes_on = true;
+        for segment in segments.iter().rev().filter(|segment| segment.first_id < before) {
+            let read = File::open(segment.path(&directory)).and_then(|mut file| {
+                pieces::blocks_backwards(&mut file, before, |block| {
+                    goes_on = visit(block);
+                    goes_on
+                })
+            });
+            if read.is_err() || !goes_on {
+                break;
+            }
         }
     }
 
@@ -421,6 +436,7 @@ mod tests {
     };
     use crate::journal::Journal;
     use std::time::Duration;
+    use tipiti_api::QueryFilter;
     use tipiti_protocol::{ByteSize, api::Outcome};
 
     fn write(log: &DiskLog, id: u64, domain: &str) {
