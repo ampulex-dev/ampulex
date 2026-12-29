@@ -75,7 +75,7 @@ pub(crate) fn is_domain(text: &str) -> bool {
 
 /// Has to grow when [`parse_line`] reads any line in another way, because sets
 /// compiled earlier then no longer have the rules of their lists.
-pub const PARSER_REVISION: u32 = 9;
+pub const PARSER_REVISION: u32 = 10;
 
 /// Whether a hosts line with this address blocks its names. Any other address
 /// asks for an answer with it, which is what `dns.record` is for.
@@ -188,7 +188,9 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
 /// A word such as `localhost` counts as a name, although the core ignores it:
 /// as a pattern it would match in the middle of any URL.
 pub fn is_domain_rule(line: &str) -> bool {
-    let line = line.trim();
+    // `example.com # note`. Without a space before it, `##` hides elements.
+    let is_note = |&(at, _): &(usize, &str)| line[..at].ends_with(char::is_whitespace);
+    let line = line.match_indices('#').next().filter(is_note).map_or(line, |(at, _)| &line[..at]).trim();
     let is_address = |text: &str| text.parse::<IpAddr>().is_ok();
     if let Some((address, _)) = line.split_once(char::is_whitespace) {
         return is_address(address);
@@ -478,6 +480,9 @@ mod tests {
             ("/banner.js", false),
             ("site.example##.ad", false),
             ("! comment", false),
+            ("example.com # note", true),
+            ("example.com\t## note", true),
+            ("example.com /ad # note", false),
             ("two words", false),
             ("\n", false),
             ("localhost", true),

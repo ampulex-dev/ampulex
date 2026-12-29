@@ -283,6 +283,8 @@ impl Authority {
 
     /// A certificate for one host name or IP address.
     pub fn leaf(&self, host: &str) -> Result<Arc<CertifiedKey>, CaError> {
+        // Certificates hold names without the dot that ends an absolute one.
+        let host = host.strip_suffix('.').unwrap_or(host);
         let now = OffsetDateTime::now_utc();
         let mut leaves = self.leaves.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(leaf) = leaves.get(host).filter(|l| l.expires - now > DAY) {
@@ -381,6 +383,7 @@ mod tests {
             assert!(Arc::ptr_eq(&leaf, &authority.leaf(host).unwrap()), "{host} is cached");
             assert!(Arc::ptr_eq(&leaf.key, &authority.leaf_signer), "{host} has its own copy of the key");
         }
+        verify(authority.root_der(), &authority.leaf("example.com.").unwrap(), "example.com").unwrap();
         assert!(
             verify(authority.root_der(), &authority.leaf("example.com").unwrap(), "example.net").is_err()
         );
