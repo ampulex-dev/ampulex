@@ -87,18 +87,20 @@ jobs:
           machine=$(uname -m)
           sudo apt-get install -y -q musl-tools
           rustup target add "$machine-unknown-linux-musl"
-          cargo build --release --locked -p tipitid &
+          cargo build --release --locked -p tipitid -p tipiti-dns --bins --example load &
           env "CC_${machine}_unknown_linux_musl=musl-gcc" AWS_LC_SYS_NO_JITTER_ENTROPY=1 \
             cargo build --release --locked -p tipitid --no-default-features --target "$machine-unknown-linux-musl" --target-dir target/minimal
           wait $!
-          cargo build --release --locked -p tipiti-dns --example load
           mv "target/minimal/$machine-unknown-linux-musl/release/tipitid" minimal-tipitid
       - name: The relocations of the build for routers are packed
         run: packaging/test-relocations.sh minimal-tipitid
-      - name: Budgets
-        run: bench/budgets.sh target/release/tipitid minimal-tipitid target/release/examples/load
-      - name: The OpenWrt service boots, upgrades, reloads and recovers
-        run: packaging/openwrt/test-service.sh minimal-tipitid
+      # The test of the service mostly waits, so it runs beside the budgets.
+      - name: Budgets, and the OpenWrt service boots, upgrades, reloads and recovers
+        run: |
+          packaging/openwrt/test-service.sh minimal-tipitid > service.txt 2>&1 &
+          bench/budgets.sh target/release/tipitid minimal-tipitid target/release/examples/load
+          wait $! || { cat service.txt; exit 1; }
+          cat service.txt
 
   image:
     runs-on: ubuntu-latest
