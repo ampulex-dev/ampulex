@@ -3,7 +3,7 @@
 
 use crate::{
     ByteSize,
-    net::{BindTarget, Cidr, Network, is_interface_name, parse_mac},
+    net::{BindTarget, Cidr, Network, is_interface_name, is_web_address, parse_mac, without_login},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::IpAddr};
@@ -955,13 +955,12 @@ impl Config {
                     format!("invalid id: {:?} | expected: a unique id other than \"custom\"", list.id),
                 );
             }
-            let is_url = ["https://", "http://"].iter().any(|s| list.url.starts_with(s));
-            if !is_url && !std::path::Path::new(&list.url).is_absolute() {
+            if !is_web_address(&list.url) && !std::path::Path::new(&list.url).is_absolute() {
                 i.add(
                     format!("{path}.url"),
                     format!(
                         "invalid location: {:?} | expected: https://, http:// or an absolute path",
-                        list.url
+                        without_login(&list.url)
                     ),
                 );
             }
@@ -1103,6 +1102,19 @@ mod tests {
         .unwrap();
         assert_eq!(config.validate(), []);
         assert_eq!(config.dns.pool[0].upstreams[1].detail().weight, 3);
+    }
+
+    #[test]
+    fn list_locations_may_have_capitals_and_errors_leave_the_login_out() {
+        let mut config = Config::default();
+        config.filter.list[0].url = "HTTPS://ana:secret@lists.example/x".into();
+        assert_eq!(config.validate(), []);
+        config.filter.list[0].url = "htps://ana:secret@lists.example/x".into();
+        let message = config.validate().remove(0).message;
+        assert!(
+            message.contains("\"htps://lists.example/x\"") && !message.contains("secret"),
+            "{message} | expected: the address without its login"
+        );
     }
 
     #[test]

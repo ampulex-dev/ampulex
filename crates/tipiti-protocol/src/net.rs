@@ -246,6 +246,20 @@ pub fn is_interface_name(name: &str) -> bool {
     (1..=15).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
 }
 
+/// Whether a list location is downloaded; otherwise it is the path of a file.
+pub fn is_web_address(location: &str) -> bool {
+    let scheme = location.split_once("://").map(|(scheme, _)| scheme);
+    scheme.is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+}
+
+/// An address without its user and password, for errors and logs. Also for
+/// text that is no valid address, so it may leave out more than the login.
+pub fn without_login(url: &str) -> String {
+    let Some((before, rest)) = url.rsplit_once('@') else { return url.to_owned() };
+    let kept = before.find("//").map_or(0, |at| at + 2);
+    format!("{}{rest}", &before[..kept])
+}
+
 /// Parses `aa:bb:cc:dd:ee:ff` or `aa-bb-cc-dd-ee-ff`.
 pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
     let mut mac = [0u8; 6];
@@ -267,6 +281,19 @@ pub fn format_mac(mac: [u8; 6]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_lose_their_login() {
+        for (url, expected) in [
+            ("https://ana:secret@a.example/y", "https://a.example/y"),
+            ("//ana:sec ret@a.example/y", "//a.example/y"),
+            ("htps:ana:secret@a.example", "a.example"),
+            ("https://ana:p@ss@a.example", "https://a.example"),
+            ("https://a.example/list", "https://a.example/list"),
+        ] {
+            assert_eq!(without_login(url), expected, "{url}");
+        }
+    }
 
     fn interface(name: &str, address: &str, index: u32) -> InterfaceAddress {
         InterfaceAddress {

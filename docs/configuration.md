@@ -260,8 +260,11 @@ takes the port. For the same in Tipiti, set `rebind_protection = true` below `[d
 
 ## Lists, policies and devices
 
-List URLs are `https://`, `http://` or a file path. `kind = "allow"` makes a list of exceptions. A download that fails, is
-damaged or exceeds `limits.list_download` leaves the previous version active and shows a warning. A saved list that lost its
+List URLs are `https://`, `http://` or a file path. `kind = "allow"` makes a list of exceptions. A user and password in
+the URL, as in `https://user:password@example.com/list`, are sent as Basic authentication to that server only; write
+characters such as `@` as `%40`. A download that fails, is damaged or exceeds `limits.list_download` leaves the previous
+version active and shows a warning. It is tried again after a minute, then after twice the time, up to 6 hours; a list
+that never arrived is tried again after 5 seconds. A saved list that lost its
 end, for example in a power loss, is downloaded again at the next start or change. Removing a list deletes its file; a
 disabled list keeps it, except on a RAM disk.
 

@@ -17,6 +17,7 @@ quic = ["tipiti-dns/quic"]
 proxy = ["dep:tipiti-proxy"]
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 http-body-util.workspace = true
