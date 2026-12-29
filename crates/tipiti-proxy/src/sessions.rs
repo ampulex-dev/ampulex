@@ -48,6 +48,12 @@ impl OriginSessions {
         hosts.last_mut().and_then(get)
     }
 
+    /// Drops all that is known about a host.
+    pub fn forget(&self, name: &ServerName<'_>) {
+        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        hosts.retain(|host| host.name != *name);
+    }
+
     /// Changes a host, which takes the place of the least recently used one if
     /// it is new.
     fn change(&self, name: ServerName<'static>, change: impl FnOnce(&mut Host)) {
@@ -123,7 +129,6 @@ mod tests {
     use rustls::{
         ClientConfig, ClientConnection, HandshakeKind, RootCertStore, ServerConfig, ServerConnection,
         SupportedProtocolVersion,
-        client::Resumption,
         pki_types::PrivateKeyDer,
         version::{TLS12, TLS13},
     };
@@ -135,6 +140,7 @@ mod tests {
     struct FakeOrigin {
         server: ServerConfig,
         client: Arc<ClientConfig>,
+        sessions: Arc<OriginSessions>,
     }
 
     impl FakeOrigin {
@@ -155,9 +161,9 @@ mod tests {
                 )
                 .unwrap();
             server.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().unwrap();
-            let mut client = Arc::unwrap_or_clone(crate::state::origin_tls(roots));
-            client.resumption = Resumption::store(Arc::new(OriginSessions::new(HOSTS)));
-            Self { server, client: Arc::new(client) }
+            let sessions = Arc::new(OriginSessions::new(HOSTS));
+            let client = crate::state::origin_tls(roots, sessions.clone());
+            Self { server, client, sessions }
         }
 
         /// Connects in memory. The server sends `tickets` if it speaks TLS 1.3.
@@ -211,6 +217,21 @@ mod tests {
             ] {
                 let kind = origin.connect(&names[index], 2);
                 assert_eq!(kind, expected, "{version:?}, after one host too many, {}", names[index]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_forgotten_host_gets_a_full_handshake() {
+        let names = ["host0.site.example", "host1.site.example"];
+        for version in [&TLS12, &TLS13] {
+            let origin = FakeOrigin::new(version);
+            for name in names {
+                assert_eq!(origin.connect(name, 2), HandshakeKind::Full);
+            }
+            origin.sessions.forget(&ServerName::try_from(names[0]).unwrap());
+            for (name, expected) in names.into_iter().zip([HandshakeKind::Full, HandshakeKind::Resumed]) {
+                assert_eq!(origin.connect(name, 2), expected, "{version:?}, {name} after forgetting host0");
             }
         }
     }

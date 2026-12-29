@@ -51,6 +51,9 @@ const MAX_RETRY: Duration = Duration::from_secs(30);
 /// may be an accident, such as a page that was closed early.
 const FAILURES: u32 = 2;
 const FAILURE_WINDOW: u64 = 600;
+/// Seconds in which failures count as one. Browsers and apps open several
+/// connections at once, and all of them fail for the same reason.
+const SAME_ATTEMPT: u64 = 3;
 const MAX_PAIRS: usize = 1024;
 
 /// A list goes to the proxy in parts of about this many bytes.
@@ -325,6 +328,10 @@ impl Passthrough {
         let (count, since) = self.failures.entry((device.clone(), host.clone())).or_insert((0, now));
         if now.saturating_sub(*since) > FAILURE_WINDOW {
             (*count, *since) = (0, now);
+        }
+        // With two failures, `since` is when the one before happened.
+        if *count > 0 && now.saturating_sub(*since) < SAME_ATTEMPT {
+            return false;
         }
         *count += 1;
         if *count < FAILURES {
@@ -1504,16 +1511,26 @@ mod tests {
         assert!(!fail(&mut pairs, 0));
         assert!(!fail(&mut pairs, FAILURE_WINDOW + 1));
         assert!(!pairs.contains("tv", "pinned.example"), "old failures do not count");
-        assert!(fail(&mut pairs, FAILURE_WINDOW + 2), "a new pair has to be saved");
+        assert!(fail(&mut pairs, FAILURE_WINDOW + 1 + SAME_ATTEMPT), "a new pair has to be saved");
         assert!(pairs.contains("tv", "pinned.example"));
         assert!(!pairs.contains("phone", "pinned.example"));
-        assert!(!fail(&mut pairs, FAILURE_WINDOW + 3), "a known pair needs no other write");
+        assert!(!fail(&mut pairs, FAILURE_WINDOW * 2), "a known pair needs no other write");
         for n in 0..MAX_PAIRS + 5 {
-            for now in [0, 1] {
+            for now in [0, SAME_ATTEMPT] {
                 pairs.failed("tv".into(), format!("{n}.example"), now);
             }
         }
         assert_eq!(pairs.pairs.len(), MAX_PAIRS);
+    }
+
+    /// A browser opens several connections at once, and each fails.
+    #[test]
+    fn failures_at_the_same_time_count_as_one() {
+        let mut pairs = Passthrough::default();
+        let mut fail = |now| pairs.failed("tv".into(), "pinned.example".into(), now);
+        let added: Vec<bool> = [100, 100, 100 + SAME_ATTEMPT - 1].map(&mut fail).to_vec();
+        assert_eq!(added, [false; 3], "whether failures within {SAME_ATTEMPT} s added a pair");
+        assert!(fail(100 + SAME_ATTEMPT), "a failure of a later attempt has to add the pair");
     }
 
     /// One thread runs DNS and this, so waiting for the disk would stop both.
@@ -1523,7 +1540,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let file = PassthroughFile::open(path.clone());
         let fail = |host: &str| {
-            for now in [0, 1] {
+            for now in [0, SAME_ATTEMPT] {
                 lock(&file.current).failed("tv".into(), host.into(), now);
             }
             file.save();

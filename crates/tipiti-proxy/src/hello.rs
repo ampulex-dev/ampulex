@@ -19,6 +19,8 @@ use tokio::{
 const MAX_HELLO: usize = 32 << 10;
 /// Some protocols let the server speak first, so silence means "not TLS".
 const SILENCE: Duration = Duration::from_secs(2);
+/// How long the rest of a ClientHello may take once a part of it arrived.
+const SLOW_HELLO: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClientHello {
@@ -129,6 +131,11 @@ pub struct Rewind<S> {
 }
 
 impl<S> Rewind<S> {
+    /// The bytes that are yet to be read again.
+    pub fn head(&self) -> &[u8] {
+        &self.head
+    }
+
     pub fn new(stream: S) -> Self {
         Self::with_head(Bytes::new(), stream)
     }
@@ -197,12 +204,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
     }
 }
 
+/// Whether these first bytes can begin an HTTP request: a method in capitals,
+/// complete or not. Servers skip empty lines ahead of it.
+pub fn looks_like_request(bytes: &[u8]) -> bool {
+    let Some(start) = bytes.iter().position(|b| !matches!(b, b'\r' | b'\n')) else {
+        // Nothing but line breaks so far, or nothing at all.
+        return !bytes.is_empty();
+    };
+    let method = bytes[start..].split(|b| *b == b' ').next().unwrap_or_default();
+    (1..=20).contains(&method.len()) && method.iter().all(|b| b.is_ascii_uppercase() || *b == b'-')
+}
+
 /// Reads up to a complete ClientHello and puts the bytes back. `None` means
 /// that the client does not speak TLS.
 pub async fn peek<S: AsyncRead + Unpin>(stream: S) -> io::Result<(Rewind<S>, Option<ClientHello>)> {
     let mut stream = Rewind::new(stream);
     let mut bytes = Vec::new();
-    let deadline = Instant::now() + SILENCE;
+    let started = Instant::now();
+    let mut deadline = started + SILENCE;
     let hello = loop {
         // Not an array: that would be part of every tunnel until it ends.
         bytes.reserve(4096);
@@ -214,7 +233,8 @@ pub async fn peek<S: AsyncRead + Unpin>(stream: S) -> io::Result<(Rewind<S>, Opt
             Parsed::Hello(hello) => break Some(hello),
             Parsed::NotTls => break None,
             Parsed::Partial if count == 0 => break None,
-            Parsed::Partial => {}
+            // The client does speak TLS, over a slow or lossy link.
+            Parsed::Partial => deadline = started + SLOW_HELLO,
         }
     };
     stream.head = bytes.into();
@@ -365,6 +385,50 @@ pub(crate) mod tests {
             let mut all = Vec::new();
             stream.read_to_end(&mut all).await.unwrap();
             assert_eq!(all, [&sent[..], b"after"].concat());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hello_that_began_may_take_fifteen_seconds() {
+        use tokio::io::AsyncWriteExt;
+        let hello = client_hello("example.com", &[]);
+        for (pause, is_tls) in [(SLOW_HELLO - Duration::from_secs(1), true), (SLOW_HELLO, false)] {
+            let (mut client, server) = tokio::io::duplex(1 << 16);
+            let (start, rest) = hello.split_at(100);
+            let sending = async {
+                client.write_all(start).await.unwrap();
+                tokio::time::sleep(pause + Duration::from_millis(1)).await;
+                let _ = client.write_all(rest).await;
+            };
+            let (found, ()) = tokio::join!(peek(server), sending);
+            assert_eq!(found.unwrap().1.is_some(), is_tls, "the rest came after {pause:?}");
+        }
+    }
+
+    #[test]
+    fn requests_begin_with_a_method_in_capitals() {
+        for bytes in [
+            &b"GET / HTTP/1.1"[..],
+            b"M-SEARCH * HTTP/1.1",
+            b"PROPF",
+            b"G",
+            // Servers skip empty lines ahead of a request.
+            b"\r\nGET / HTTP/1.1",
+            b"\n\r\nPO",
+            b"\r\n\r\n",
+        ] {
+            assert!(looks_like_request(bytes), "{bytes:?} | expected: the start of a request");
+        }
+        for bytes in [
+            &b""[..],
+            b" GET",
+            b"SSH-2.0-OpenSSH",
+            b"get / HTTP/1.1",
+            b"\x13BitTorrent",
+            &[b'A'; 21],
+            b"\r\nSSH-2.0-OpenSSH",
+        ] {
+            assert!(!looks_like_request(bytes), "{bytes:?} | expected: no request");
         }
     }
 

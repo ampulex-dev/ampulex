@@ -3,6 +3,7 @@
 use crate::{
     ipc::{Report, Settings},
     link::Link,
+    origin::CertificateRequest,
     rules::Engines,
     saved::SavedRules,
     sessions::OriginSessions,
@@ -54,6 +55,8 @@ pub struct Shared {
     pub ca_directory: PathBuf,
     /// Trusts only public authorities, never our own.
     pub origin_tls: Arc<ClientConfig>,
+    /// The sessions that `origin_tls` resumes.
+    pub origin_sessions: Arc<OriginSessions>,
     /// Makes the paths of our own requests inside inspected pages.
     pub path_key: hmac::Key,
     pub totals: Totals,
@@ -62,14 +65,19 @@ pub struct Shared {
     pub failures: ArcSwap<Vec<String>>,
 }
 
-pub fn origin_tls(roots: RootCertStore) -> Arc<ClientConfig> {
+pub fn origin_sessions() -> Arc<OriginSessions> {
+    Arc::new(OriginSessions::new(ORIGIN_SESSIONS))
+}
+
+pub fn origin_tls(roots: RootCertStore, sessions: Arc<OriginSessions>) -> Arc<ClientConfig> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap_or_else(|_| unreachable!("aws-lc-rs supports the default TLS versions"))
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.resumption = Resumption::store(Arc::new(OriginSessions::new(ORIGIN_SESSIONS)));
+    config.resumption = Resumption::store(sessions);
+    config.client_auth_cert_resolver = Arc::new(CertificateRequest);
     Arc::new(config)
 }
 

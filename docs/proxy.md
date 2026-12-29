@@ -14,8 +14,9 @@ Inspection means that this server can read the HTTPS traffic of that device. Ban
 are left out by default; add your own under **Never inspect**.
 
 What will not work: apps with built-in certificates, and most Android apps other than browsers, reject the certificate.
-After two failed handshakes with a host, Tipiti stops inspecting it for that device and lists it in the panel. HTTP/3 is
-turned off for inspected devices, so browsers use HTTP/2.
+When a device rejects the certificate for a host twice, a few seconds or up to ten minutes apart, Tipiti stops inspecting
+that host for it and lists it in the panel. A server that asks for a client certificate is never inspected, because only the
+device has one. HTTP/3 is turned off for inspected devices, so browsers use HTTP/2.
 
 If one site breaks, open the entry in the query log and choose **Never inspect**.
 
@@ -72,7 +73,8 @@ interfaces = ["br-lan"]
 ```
 
 `tipitid` has to start as root. TCP ports 80 and 443 of devices above level `dns` go to the proxy, and QUIC is rejected for
-them. Devices without the certificate work at level `connection`: Tipiti reads only the server name. Traffic to private
+them. Devices without the certificate work at level `connection`: Tipiti reads only the server name. Other protocols than
+HTTP and TLS on these ports are forwarded, also those in which the server speaks first. Traffic to private
 networks is never redirected, so your firewall rules between networks keep working. An explicit proxy, too, connects to
 private addresses only in the client's own network.
 

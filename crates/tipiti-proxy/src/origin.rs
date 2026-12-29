@@ -1,23 +1,38 @@
 //! Connections to origin servers.
 
-use crate::state::Shared;
+use crate::{exchange::empty, state::Shared};
 use bytes::Bytes;
 use http_body_util::combinators::UnsyncBoxBody;
-use hyper::{Request, Response, body::Incoming, client::conn};
+use hyper::{
+    Method, Request, Response,
+    body::{Body as _, Incoming},
+    client::conn,
+};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rustls::pki_types::ServerName;
+use rustls::{SignatureScheme, client::ResolvesClientCert, pki_types::ServerName, sign::CertifiedKey};
 use std::{
+    cell::Cell,
+    error::Error as _,
     io,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
-use tokio::{net::TcpStream, sync::Mutex, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
+    sync::Mutex,
+    time::timeout,
+};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Browsers accept this much; some news sites send more than 16 KB.
 pub const MAX_HEADERS: u32 = 256 << 10;
+/// Fields of an HTTP/1 response. The default of 100 is too few for some sites.
+const MAX_HEADER_COUNT: usize = 512;
 const NEXT_ADDRESS_AFTER: Duration = Duration::from_millis(250);
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -69,19 +84,99 @@ where
     timeout(CONNECT_TIMEOUT, race).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
+tokio::task_local! {
+    /// Set while a handshake with an origin runs, for [`CertificateRequest`].
+    static CERTIFICATE_ASKED: Cell<bool>;
+}
+
+/// Notices that an origin asks for a certificate, which only the client has.
+///
+/// All connections share one, because `rustls` resumes a session only for the
+/// resolver that began it.
+#[derive(Debug)]
+pub struct CertificateRequest;
+
+impl ResolvesClientCert for CertificateRequest {
+    fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        // `rustls` calls this while the handshake future is polled.
+        let _ = CERTIFICATE_ASKED.try_with(|asked| asked.set(true));
+        None
+    }
+
+    fn has_certs(&self) -> bool {
+        false
+    }
+}
+
 /// TLS to the origin with full verification. `alpn` is what the client offered.
+/// The flag says whether the origin asked for a client certificate.
 pub async fn connect_tls(
     shared: &Shared,
     addresses: &[IpAddr],
     port: u16,
     name: &str,
     alpn: &[Vec<u8>],
-) -> io::Result<TlsStream<TcpStream>> {
+) -> io::Result<(TlsStream<TcpStream>, bool)> {
     let stream = connect(addresses, port).await?;
     let mut config = shared.origin_tls.as_ref().clone();
     config.alpn_protocols = alpn.to_vec();
     let name = ServerName::try_from(name.to_owned()).map_err(io::Error::other)?;
-    timeout(CONNECT_TIMEOUT, TlsConnector::from(Arc::new(config)).connect(name, stream)).await?
+    let connecting = TlsConnector::from(Arc::new(config)).connect(name.clone(), stream);
+    let handshake = CERTIFICATE_ASKED.scope(Cell::new(false), async {
+        let stream = connecting.await;
+        (stream, CERTIFICATE_ASKED.with(Cell::get))
+    });
+    let (stream, asked) = timeout(CONNECT_TIMEOUT, handshake).await?;
+    let stream = stream?;
+    if asked {
+        // A resumed session is not asked again, so the next connection would
+        // not notice.
+        shared.origin_sessions.forget(&name);
+    }
+    Ok((stream, asked))
+}
+
+/// Origins that close without saying so in TLS. `hyper` still notices a body
+/// that ends before its length or its last chunk.
+struct LenientEnd<S>(S);
+
+impl<S: AsyncRead + Unpin> AsyncRead for LenientEnd<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.0).poll_read(context, buffer) {
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => Poll::Ready(Ok(())),
+            other => other,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for LenientEnd<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(context, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(context)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(context)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(context, buffers)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
 }
 
 enum Sender {
@@ -101,7 +196,48 @@ pub struct Target {
 /// The origin side of one client connection.
 pub struct Origin {
     target: Target,
-    sender: Mutex<Option<Sender>>,
+    connection: Mutex<Connection>,
+}
+
+#[derive(Default)]
+struct Connection {
+    sender: Option<Sender>,
+    /// Tells apart the connections that followed each other.
+    number: u32,
+}
+
+/// The same request again. Only one without a body can be copied.
+fn copy_without_body(request: &Request<Body>) -> Request<Body> {
+    let mut copy = Request::new(empty());
+    *copy.method_mut() = request.method().clone();
+    *copy.uri_mut() = request.uri().clone();
+    *copy.version_mut() = request.version();
+    *copy.headers_mut() = request.headers().clone();
+    *copy.extensions_mut() = request.extensions().clone();
+    copy
+}
+
+/// Whether an HTTP/2 origin said that it did not process a request.
+fn was_refused(error: &hyper::Error) -> bool {
+    match error.source().and_then(|cause| cause.downcast_ref::<h2::Error>()) {
+        // A GOAWAY error reaches only the requests above the last one that the
+        // origin took.
+        Some(cause) => {
+            cause.is_remote() && (cause.is_go_away() || cause.reason() == Some(h2::Reason::REFUSED_STREAM))
+        }
+        // The connection shut down before the request had a stream.
+        None => error.is_canceled(),
+    }
+}
+
+/// Whether an HTTP/1 connection closed without any response.
+fn closed_without_response(error: &hyper::Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    let cause = error.source().and_then(|cause| cause.downcast_ref::<io::Error>());
+    error.is_incomplete_message()
+        || error.is_canceled()
+        || error.is_closed()
+        || cause.is_some_and(|c| matches!(c.kind(), BrokenPipe | ConnectionAborted | ConnectionReset))
 }
 
 fn is_http2(stream: &TlsStream<TcpStream>) -> bool {
@@ -109,23 +245,29 @@ fn is_http2(stream: &TlsStream<TcpStream>) -> bool {
 }
 
 async fn start(
-    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     http2: bool,
 ) -> hyper::Result<Sender> {
+    let stream = TokioIo::new(LenientEnd(stream));
     if http2 {
         let (sender, connection) = conn::http2::Builder::new(TokioExecutor::new())
             .initial_stream_window_size(256 << 10)
             .initial_connection_window_size(1 << 20)
             .max_header_list_size(MAX_HEADERS)
-            .handshake(TokioIo::new(stream))
+            .handshake(stream)
             .await?;
         tokio::spawn(connection);
         return Ok(Sender::Http2(sender));
     }
+    // Browsers put up with sloppy responses, so the proxy has to as well.
     let (sender, connection) = conn::http1::Builder::new()
         .preserve_header_case(true)
+        .allow_spaces_after_header_name_in_responses(true)
+        .allow_obsolete_multiline_headers_in_responses(true)
+        .ignore_invalid_headers_in_responses(true)
+        .max_headers(MAX_HEADER_COUNT)
         .max_buf_size(128 << 10)
-        .handshake(TokioIo::new(stream))
+        .handshake(stream)
         .await?;
     tokio::spawn(connection.with_upgrades());
     Ok(Sender::Http1(sender))
@@ -133,13 +275,14 @@ async fn start(
 
 impl Origin {
     pub fn new(target: Target) -> Self {
-        Self { target, sender: Mutex::new(None) }
+        Self { target, connection: Mutex::default() }
     }
 
     /// Uses a connection that is already verified.
     pub async fn with_stream(target: Target, stream: TlsStream<TcpStream>) -> hyper::Result<Self> {
         let http2 = is_http2(&stream);
-        Ok(Self { target, sender: Mutex::new(Some(start(stream, http2).await?)) })
+        let connection = Connection { sender: Some(start(stream, http2).await?), number: 0 };
+        Ok(Self { target, connection: Mutex::new(connection) })
     }
 
     async fn reconnect(&self, shared: &Shared) -> Result<Sender, BoxError> {
@@ -147,7 +290,9 @@ impl Origin {
         Ok(match alpn {
             None => start(connect(addresses, *port).await?, false).await?,
             Some(alpn) => {
-                let stream = connect_tls(shared, addresses, *port, name, alpn).await?;
+                // The client's connection is inspected already, so it goes on
+                // even if the origin asks for a certificate now.
+                let (stream, _) = connect_tls(shared, addresses, *port, name, alpn).await?;
                 let http2 = is_http2(&stream);
                 start(stream, http2).await?
             }
@@ -157,27 +302,55 @@ impl Origin {
     pub async fn send(
         &self,
         shared: &Shared,
-        request: Request<Body>,
+        mut request: Request<Body>,
     ) -> Result<Response<Incoming>, BoxError> {
-        let mut guard = self.sender.lock().await;
-        let usable = match guard.as_mut() {
-            Some(Sender::Http1(sender)) => sender.ready().await.is_ok(),
-            Some(Sender::Http2(sender)) => sender.ready().await.is_ok(),
-            None => false,
-        };
-        if !usable {
-            // Boxed, because every request would have room for a handshake otherwise.
-            *guard = Some(Box::pin(self.reconnect(shared)).await?);
-        }
-        match guard.as_mut() {
-            Some(Sender::Http2(sender)) => {
-                let mut sender = sender.clone();
-                // Streams are independent, so other requests need not wait.
-                drop(guard);
-                Ok(sender.send_request(request).await?)
+        // The connection that did not answer, after one attempt.
+        let mut failed = None;
+        loop {
+            let mut connection = self.connection.lock().await;
+            // Another request may have replaced the failed one already.
+            let usable = failed != Some(connection.number)
+                && match connection.sender.as_mut() {
+                    Some(Sender::Http1(sender)) => sender.ready().await.is_ok(),
+                    Some(Sender::Http2(sender)) => sender.ready().await.is_ok(),
+                    None => false,
+                };
+            if !usable {
+                // Boxed, because every request would have room for a handshake otherwise.
+                connection.sender = Some(Box::pin(self.reconnect(shared)).await?);
+                connection.number += 1;
             }
-            Some(Sender::Http1(sender)) => Ok(sender.send_request(request).await?),
-            None => Err("no connection to the origin".into()),
+            let number = connection.number;
+            let may_copy = failed.is_none() && request.body().is_end_stream();
+            // Whether the origin may get the copy depends on how it failed.
+            let (result, copy, is_repeatable): (_, _, fn(&hyper::Error) -> bool) =
+                match connection.sender.as_mut() {
+                    Some(Sender::Http2(sender)) => {
+                        let mut sender = sender.clone();
+                        // Streams are independent, so other requests need not wait.
+                        drop(connection);
+                        let copy = may_copy.then(|| copy_without_body(&request));
+                        (sender.try_send_request(request).await, copy, was_refused)
+                    }
+                    Some(Sender::Http1(sender)) => {
+                        // An origin may close an idle connection just as the
+                        // next request leaves. These methods change nothing.
+                        let is_safe = usable && matches!(*request.method(), Method::GET | Method::HEAD);
+                        let copy = (may_copy && is_safe).then(|| copy_without_body(&request));
+                        (sender.try_send_request(request).await, copy, closed_without_response)
+                    }
+                    None => return Err("no connection to the origin".into()),
+                };
+            let mut error = match result {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            // `hyper` returns a request that it did not send at all.
+            let again = error.take_message().or_else(|| copy.filter(|_| is_repeatable(error.error())));
+            match again {
+                Some(again) if failed.is_none() => (request, failed) = (again, Some(number)),
+                _ => return Err(error.into_error().into()),
+            }
         }
     }
 }
@@ -233,6 +406,24 @@ mod tests {
         // Fast enough, so nothing else is tried.
         let (result, started, _) = race_of(&[AnswersAfter(Duration::from_millis(200)), now]).await;
         assert_eq!((result, started), (Ok(0), vec![0]));
+    }
+
+    #[test]
+    fn a_copy_of_a_request_has_everything_but_the_body() {
+        let request = Request::builder()
+            .method("DELETE")
+            .uri("https://a.example/x?y")
+            .version(hyper::Version::HTTP_2)
+            .header("cookie", "1")
+            .extension(7u8)
+            .body(empty())
+            .unwrap();
+        let copy = copy_without_body(&request);
+        assert_eq!(
+            (copy.method(), copy.uri(), copy.version(), copy.headers()),
+            (request.method(), request.uri(), request.version(), request.headers())
+        );
+        assert_eq!(copy.extensions().get::<u8>(), Some(&7));
     }
 
     #[tokio::test(start_paused = true)]
