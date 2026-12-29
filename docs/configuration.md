@@ -447,3 +447,67 @@ A forgotten password: `echo 'new password' | sudo tipitid set-password`, then re
 
 Only the account that runs Tipiti can enter the data directories, on Windows also administrators and the system. Tipiti sets
 this at every start, so use directories that nothing else needs. FAT and exFAT cannot protect files from other users.
+
+## Back up and move
+
+A backup is a copy of the configuration and the data directories. It holds the password hash, and with the proxy also the
+keys of the CA, so keep it as private as those. Stop Tipiti first, so that no file changes while it is copied. To move an
+installation, install Tipiti on the new machine, and restore there.
+
+These can be left out: `lists` in the data directory (downloaded again, so nothing is blocked by them until then), `log`
+(the query log and its statistics, gone for good) and `url-rules` in the proxy's directory (compiled again). Copy list
+files and certificates that the configuration names in other places, too.
+
+**Linux with systemd.** Leave `var/lib/tipiti-proxy` out of the command if you never turned the proxy on:
+
+```sh
+sudo systemctl stop tipitid
+sudo sh -c 'umask 077 && tar -czf tipiti-backup.tar.gz -C / etc/tipiti var/lib/tipiti var/lib/tipiti-proxy'
+sudo systemctl start tipitid
+```
+
+To restore, on a machine where Tipiti is installed:
+
+```sh
+sudo systemctl stop tipitid
+sudo tar -xzpf tipiti-backup.tar.gz -C /
+sudo systemctl start tipitid
+```
+
+**Docker.** The image has no shell, so another container reads and writes the volumes:
+
+```sh
+docker stop tipiti
+docker run --rm -v tipiti-config:/all/etc/tipiti -v tipiti-data:/all/var/lib -v "$PWD":/backup alpine \
+  sh -c 'umask 077 && tar -czf /backup/tipiti-backup.tar.gz -C /all etc/tipiti var/lib'
+docker start tipiti
+```
+
+To restore, stop the container if there is one, and unpack into the volumes before you start it:
+
+```sh
+docker run --rm -v tipiti-config:/all/etc/tipiti -v tipiti-data:/all/var/lib -v "$PWD":/backup alpine \
+  tar -xzpf /backup/tipiti-backup.tar.gz -C /all
+```
+
+**OpenWrt.** Everything to keep is in `/etc/tipiti`; lists and logs are in memory. Copy the file to another machine:
+
+```sh
+/etc/init.d/tipitid stop
+(umask 077 && tar -czf /tmp/tipiti-backup.tar.gz -C / etc/tipiti)
+/etc/init.d/tipitid start
+```
+
+To restore, install the package, copy the file back to `/tmp`, and:
+
+```sh
+/etc/init.d/tipitid stop
+tar -xzpf /tmp/tipiti-backup.tar.gz -C /
+/etc/init.d/tipitid start
+```
+
+A firmware upgrade with `sysupgrade` keeps only `tipiti.toml` of these files. To keep the password too, add the line
+`/etc/tipiti/` to `/etc/sysupgrade.conf`.
+
+The commands above keep the owners of the files. Files that root copies into a data directory in another way belong to
+root. When Tipiti starts, it takes over those that are directly in such a directory, not those in folders below it.

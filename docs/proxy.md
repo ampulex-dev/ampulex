@@ -44,7 +44,14 @@ you decide whether to replace the CA.
   sudo tipitid remove-ca-key
   ```
 
-  Put it back as `/var/lib/tipiti-proxy/root-key.pem` when the panel shows that the intermediate is about to expire.
+  When the panel shows that the intermediate is about to expire, put it back, readable by the proxy's user only:
+
+  ```sh
+  sudo install -o tipiti-proxy -g tipiti-proxy -m 600 tipiti-root-key.pem /var/lib/tipiti-proxy/root-key.pem
+  ```
+
+  The running proxy renews the intermediate within a minute. Then you can delete the key again. In a container, use
+  `docker cp tipiti-root-key.pem tipiti:/var/lib/tipiti-proxy/root-key.pem`, then `docker restart tipiti`.
 - **Replace the CA** in the panel. Every device has to install the new certificate; until then its inspected sites fail.
 - **Remove it completely:** turn off the proxy, delete the certificate from each device as the enrollment page describes,
   and delete `/var/lib/tipiti-proxy`.

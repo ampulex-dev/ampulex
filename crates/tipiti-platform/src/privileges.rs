@@ -30,9 +30,10 @@ pub fn is_root() -> bool {
     false
 }
 
-/// Creates a directory that belongs to `user` alone. Existing content changes
+/// Creates a directory that belongs to `user` alone. All its content changes
 /// hands only when the directory still belongs to someone else, that is,
-/// before `user` could ever have planted links in it.
+/// before `user` could ever have planted links in it. Later only the files
+/// directly in it that still belong to root do.
 #[cfg(unix)]
 pub fn give_directory(path: &Path, user: User) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, lchown};
@@ -47,6 +48,8 @@ pub fn give_directory(path: &Path, user: User) -> io::Result<()> {
         return Err(io::Error::other(format!("{} is not a directory", path.display())));
     }
     if metadata.uid() == user.uid {
+        #[cfg(target_os = "linux")]
+        give_restored_files(path, user)?;
         return Ok(());
     }
     fn give_content(path: &Path, user: User) -> io::Result<()> {
@@ -61,6 +64,51 @@ pub fn give_directory(path: &Path, user: User) -> io::Result<()> {
     }
     give_content(path, user)?;
     lchown(path, Some(user.uid), Some(user.gid))
+}
+
+/// Hands the files directly in `user`'s directory that belong to root to
+/// `user`: root copied them there, from a backup for example.
+///
+/// `user` can change the directory while this runs, so everything goes through
+/// open files, and only a file whose one name is in this directory changes
+/// hands. Links, other names of a file and subdirectories stay as they are.
+#[cfg(target_os = "linux")]
+fn give_restored_files(directory: &Path, user: User) -> io::Result<()> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt, fchown},
+    };
+    let open = |path: &Path, flags| {
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | flags).open(path)
+    };
+    let held = open(directory, libc::O_DIRECTORY)?;
+    if held.metadata()?.uid() != user.uid {
+        return Ok(());
+    }
+    // Names below this stay in the directory that is open, whatever happens to
+    // the path that led to it.
+    let held_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+    for entry in std::fs::read_dir(&held_path)? {
+        let path = entry?.path();
+        // Fails for a link, a socket or a name that is gone by now.
+        let Ok(file) = open(&path, libc::O_NONBLOCK | libc::O_NOCTTY) else { continue };
+        let opened = file.metadata()?;
+        // Looked up again, after opening: a second name may have led to a file
+        // from elsewhere and be gone by now. One look that finds this file with
+        // one name, here, rules that out.
+        let Ok(named) = std::fs::symlink_metadata(&path) else { continue };
+        if named.is_file()
+            && named.nlink() == 1
+            && named.uid() == 0
+            && (named.dev(), named.ino()) == (opened.dev(), opened.ino())
+        {
+            fchown(&file, Some(user.uid), Some(user.gid)).map_err(|e| {
+                let name = directory.join(path.file_name().unwrap_or_default());
+                io::Error::new(e.kind(), format!("cannot hand over {}: {e}", name.display()))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Lets `user` replace a configuration file. The directory changes hands only
@@ -174,6 +222,14 @@ pub enum Signal {
     Reload,
 }
 
+/// Ignores requests to reload, also in programs started from here, until a
+/// handler is installed. Otherwise one that comes early ends the process.
+#[cfg(unix)]
+pub fn ignore_reload_signal() {
+    // SAFETY: ignoring is a valid disposition for this signal.
+    unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+}
+
 #[cfg(unix)]
 pub fn send_signal(pid: i32, signal: Signal) -> io::Result<()> {
     let signal = match signal {
@@ -215,6 +271,67 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_program_started_from_here_survives_an_early_reload() {
+        ignore_reload_signal();
+        let script = "kill -HUP $$; echo alive";
+        let output = std::process::Command::new("sh").args(["-c", script]).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "alive\n",
+            "a shell that got SIGHUP: {} | expected: it goes on",
+            output.status
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_that_root_copied_back_are_handed_over() {
+        use std::os::unix::fs::{MetadataExt, chown, symlink};
+        if !is_root() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("tipiti-restored-{}", std::process::id()));
+        let (data, outside) = (base.join("data"), base.join("outside"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let user = User { uid: 12345, gid: 12346 };
+        give_directory(&data, user).unwrap();
+        for name in ["auth.json", "other"] {
+            std::fs::write(data.join(name), "x").unwrap();
+        }
+        chown(data.join("other"), Some(777), Some(777)).unwrap();
+        for name in ["secret", "shared", "inside"] {
+            std::fs::write(outside.join(name), "x").unwrap();
+        }
+        symlink(outside.join("secret"), data.join("link")).unwrap();
+        symlink(&outside, data.join("directory-link")).unwrap();
+        std::fs::hard_link(outside.join("shared"), data.join("second-name")).unwrap();
+        std::fs::create_dir(data.join("below")).unwrap();
+        std::fs::write(data.join("below/file"), "x").unwrap();
+        // Opening it must neither wait for a writer nor hand it over.
+        let pipe = data.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+
+        give_directory(&data, user).unwrap();
+
+        let owner = |path: &Path| {
+            let metadata = std::fs::symlink_metadata(path).unwrap();
+            (metadata.uid(), metadata.gid())
+        };
+        assert_eq!(owner(&data.join("auth.json")), (12345, 12346), "a file of root in the directory");
+        assert_eq!(owner(&data.join("other")), (777, 777), "a file of another user");
+        for name in ["secret", "shared", "inside"] {
+            assert_eq!(owner(&outside.join(name)), (0, 0), "{name} outside the directory");
+        }
+        assert_eq!(owner(&outside), (0, 0), "the directory that a link leads to");
+        for name in ["link", "directory-link", "below", "below/file", "pipe"] {
+            assert_eq!(owner(&data.join(name)), (0, 0), "{name}");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn directories_change_hands_once() {
         use std::os::unix::fs::{MetadataExt, symlink};
         if !is_root() {
@@ -230,9 +347,6 @@ mod tests {
         let owner = |path: &Path| std::fs::metadata(path).unwrap().uid();
         assert_eq!((owner(&data), owner(&data.join("lists"))), (12345, 12345));
         assert_eq!(owner(&outside), 0, "links are not followed");
-        std::fs::write(data.join("late"), "x").unwrap();
-        give_directory(&data, user).unwrap();
-        assert_eq!(owner(&data.join("late")), 0, "content of the user's own directory is left alone");
 
         let config = base.join("shared/app.toml");
         std::fs::create_dir_all(base.join("shared")).unwrap();

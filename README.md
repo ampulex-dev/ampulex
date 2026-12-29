@@ -77,7 +77,7 @@ the CPU time, see "Randomness" in the [design decisions](docs/decisions.md).
 
 ## Documentation
 
-- [Configuration](docs/configuration.md)
+- [Configuration](docs/configuration.md), with how to [back up and move](docs/configuration.md#back-up-and-move)
 - [Proxy, certificate and transparent mode](docs/proxy.md)
 - [Design decisions and dependencies](docs/decisions.md)
 - [What is verified, and what is not yet](docs/acceptance.md)

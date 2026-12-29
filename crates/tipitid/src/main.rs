@@ -19,13 +19,17 @@ mod supervisor;
 use app::{App, Paths, default_paths};
 use proxy::Launcher;
 use std::{
+    io::Write,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     path::Path,
     process::ExitCode,
     sync::Arc,
     time::Duration,
 };
-use tipiti_protocol::{Config, config::Profile};
+use tipiti_protocol::{
+    Config,
+    config::{Profile, TlsMode},
+};
 
 const USAGE: &str = "\
 tipitid - network-wide DNS filter with a control panel
@@ -85,11 +89,11 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option
                 }
             }
             "--help" | "-h" => {
-                print!("{USAGE}");
+                print(USAGE)?;
                 return Ok(None);
             }
             "--version" | "-V" => {
-                println!("tipitid {}", env!("CARGO_PKG_VERSION"));
+                print(concat!("tipitid ", env!("CARGO_PKG_VERSION"), "\n"))?;
                 return Ok(None);
             }
             command if parsed.command.is_empty() && !command.starts_with('-') => {
@@ -100,6 +104,20 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option
     }
     make_absolute(&mut parsed.paths)?;
     Ok(Some(parsed))
+}
+
+fn print(text: &str) -> Result<(), String> {
+    write_output(&mut std::io::stdout().lock(), text)
+}
+
+/// A reader that stops early, as in `| head`, is no failure.
+fn write_output(out: &mut impl Write, text: &str) -> Result<(), String> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(format!("cannot write the output: {error}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The processes of the daemon work in different directories, so a relative
@@ -128,7 +146,7 @@ fn main() -> ExitCode {
             #[cfg(feature = "proxy")]
             "export-ca-key" => root_key(&arguments.paths).and_then(|path| {
                 let key = std::fs::read_to_string(&path);
-                key.map(|key| print!("{key}")).map_err(|e| format!("cannot read {}: {e}", path.display()))
+                key.map_err(|e| format!("cannot read {}: {e}", path.display())).and_then(|key| print(&key))
             }),
             #[cfg(feature = "proxy")]
             "remove-ca-key" => root_key(&arguments.paths).and_then(|path| {
@@ -278,6 +296,11 @@ fn runtime(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 fn run(arguments: Arguments) -> Result<(), String> {
+    // A reload that comes before anyone listens would end the process. The
+    // configuration is not read by then, so nothing is lost. Children inherit
+    // this, so that the supervisor can pass a reload on to a core that starts.
+    #[cfg(unix)]
+    tipiti_platform::privileges::ignore_reload_signal();
     tipiti_platform::activity::raise_descriptor_limit();
     tipiti_platform::memory::share_heaps();
     tipiti_platform::privileges::name_process(c"tipitid");
@@ -292,11 +315,14 @@ fn run(arguments: Arguments) -> Result<(), String> {
     let runtime =
         runtime(workers(&arguments.paths.config)).map_err(|e| format!("cannot start the runtime: {e}"))?;
     block_on_and_leave(runtime, SHUTDOWN_GRACE, async {
+        // From here on, a reload waits until the start is over. SIGTERM and
+        // SIGINT still end a slow start at once.
+        let reloads = listen_for_reloads();
         let launcher = launcher(&arguments).await?;
         let app = App::start(arguments.paths, Config::for_profile(arguments.profile), launcher).await?;
         app.spawn_background();
         announce(&app);
-        wait_for_shutdown(&app).await;
+        wait_for_shutdown(&app, reloads).await;
         app.shutdown();
         Ok(())
     })
@@ -364,6 +390,11 @@ fn setup_address<'a>(panels: impl Iterator<Item = &'a str> + Clone) -> String {
     reachable(address.unwrap_or("0.0.0.0:8053"))
 }
 
+fn setup_link(tls: TlsMode, address: &str, token: &str) -> String {
+    let scheme = if tls == TlsMode::Off { "http" } else { "https" };
+    format!("{scheme}://{address}/#setup={token}")
+}
+
 fn announce(app: &App) {
     use tipiti_api::Backend;
     let status = app.status();
@@ -378,16 +409,26 @@ fn announce(app: &App) {
     if let Some(token) = app.auth.setup_token() {
         let panels = status.listeners.iter().filter(|l| l.service == "Panel" && l.error.is_none());
         let address = setup_address(panels.map(|l| l.address.as_str()));
-        eprintln!("tipitid: finish the setup at https://{address}/#setup={token}");
+        let link = setup_link(app.settings().panel.tls, &address, &token);
+        eprintln!("tipitid: finish the setup at {link}");
         eprintln!("tipitid: setup token: {token}");
     }
 }
 
+/// The requests to reload, kept from the moment this is made.
 #[cfg(unix)]
-async fn wait_for_shutdown(app: &Arc<App>) {
+type Reloads = std::io::Result<tokio::signal::unix::Signal>;
+
+#[cfg(unix)]
+fn listen_for_reloads() -> Reloads {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown(app: &Arc<App>, reloads: Reloads) {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut interrupt), Ok(mut terminate), Ok(mut hangup)) =
-        (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), signal(SignalKind::hangup()))
+        (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), reloads)
     else {
         return std::future::pending().await;
     };
@@ -403,7 +444,15 @@ async fn wait_for_shutdown(app: &Arc<App>) {
 }
 
 #[cfg(not(unix))]
-async fn wait_for_shutdown(_: &Arc<App>) {
+struct Reloads;
+
+#[cfg(not(unix))]
+fn listen_for_reloads() -> Reloads {
+    Reloads
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown(_: &Arc<App>, _: Reloads) {
     if tokio::signal::ctrl_c().await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -540,6 +589,38 @@ mod tests {
             (&[], "<this server>:8053"),
         ] {
             assert_eq!(setup_address(panels.iter().copied()), expected, "{panels:?}");
+        }
+    }
+
+    /// An output that refuses every byte.
+    struct FakeFailingOutput(std::io::ErrorKind);
+
+    impl Write for FakeFailingOutput {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_closed_pipe_is_no_failure() {
+        use std::io::ErrorKind;
+        assert_eq!(write_output(&mut FakeFailingOutput(ErrorKind::BrokenPipe), "text"), Ok(()));
+        let error = write_output(&mut FakeFailingOutput(ErrorKind::StorageFull), "text").unwrap_err();
+        assert!(error.contains("cannot write the output"), "{error}");
+    }
+
+    #[test]
+    fn the_setup_link_speaks_what_the_panel_speaks() {
+        for (tls, expected) in [
+            (TlsMode::Auto, "https://10.0.0.1:8053/#setup=abc"),
+            (TlsMode::Required, "https://10.0.0.1:8053/#setup=abc"),
+            (TlsMode::Off, "http://10.0.0.1:8053/#setup=abc"),
+        ] {
+            assert_eq!(setup_link(tls, "10.0.0.1:8053", "abc"), expected, "{tls:?}");
         }
     }
 

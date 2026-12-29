@@ -887,6 +887,96 @@ fn dns_answers_while_settings_are_saved() {
 }
 
 #[test]
+fn help_into_a_closed_pipe_ends_quietly() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_tipitid")).arg("--help").stdout(writer).output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && error.is_empty(), "{}: {error} | expected: success", output.status);
+}
+
+/// A daemon that is still starting: it waits for its certificate, which comes
+/// from a pipe, after it has read the configuration.
+#[cfg(unix)]
+struct SlowStart {
+    daemon: Daemon,
+    certificate: fs::File,
+}
+
+#[cfg(unix)]
+impl SlowStart {
+    fn new(upstream: &FakeUpstream) -> Self {
+        let mut daemon = Daemon::start(upstream, "");
+        let _ = daemon.child.kill();
+        let _ = daemon.child.wait();
+        let data = daemon.directory.join("data");
+        fs::remove_file(data.join("local.json")).unwrap();
+        let (cert, key) = (daemon.directory.join("cert.pem"), daemon.directory.join("key.pem"));
+        assert!(Command::new("mkfifo").arg(&cert).status().unwrap().success(), "cannot make a pipe");
+        fs::write(&key, "").unwrap();
+        let paths = format!("[panel]\ncert = '{}'\nkey = '{}'\n", cert.display(), key.display());
+        let config = daemon.config_text().replace("[panel]\n", &paths);
+        fs::write(daemon.directory.join("tipiti.toml"), config).unwrap();
+        let output = fs::File::create(daemon.directory.join("output.txt")).unwrap();
+        daemon.child = Command::new(env!("CARGO_BIN_EXE_tipitid"))
+            .args(["--config".into(), daemon.directory.join("tipiti.toml"), "--data".into(), data])
+            .stderr(output)
+            .spawn()
+            .unwrap();
+        let (opened, is_read) = std::sync::mpsc::channel();
+        // Opening to write returns once the daemon has opened the pipe to read.
+        std::thread::spawn(move || opened.send(fs::OpenOptions::new().write(true).open(cert)));
+        let certificate =
+            is_read.recv_timeout(Duration::from_secs(20)).expect("the daemon to read the certificate");
+        Self { daemon, certificate: certificate.unwrap() }
+    }
+
+    fn signal(&self, name: &str) {
+        let pid = self.daemon.child.id().to_string();
+        assert!(Command::new("kill").args([name, &pid]).status().unwrap().success(), "cannot signal");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_reload_during_the_start_is_done_after_it() {
+    let upstream = FakeUpstream::start();
+    let start = SlowStart::new(&upstream);
+    let daemon = &start.daemon;
+    // Only a reload can bring this rule: the start has read the file already.
+    let config: String = daemon
+        .config_text()
+        .lines()
+        .filter(|line| !line.starts_with("cert = ") && !line.starts_with("key = "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(daemon.directory.join("tipiti.toml"), config + "[filter]\nrules = [\"later.example\"]\n")
+        .unwrap();
+    start.signal("-HUP");
+    let SlowStart { mut daemon, certificate } = start;
+    // Empty, so the start goes on with a certificate of its own.
+    drop(certificate);
+    daemon.wait("the reload", |d| {
+        fs::read_to_string(d.directory.join("output.txt")).unwrap().contains("configuration reloaded")
+    });
+    daemon.wait("the new rule", |d| d.resolve("later.example") == "0.0.0.0");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_slow_start_ends_on_sigterm() {
+    let upstream = FakeUpstream::start();
+    let mut start = SlowStart::new(&upstream);
+    start.signal("-TERM");
+    let signalled = Instant::now();
+    while start.daemon.child.try_wait().unwrap().is_none() {
+        let waited = signalled.elapsed();
+        assert!(waited < Duration::from_secs(10), "still runs {waited:?} after SIGTERM | expected: an exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn starting_without_a_usable_dns_address_fails() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let address: SocketAddr = taken.local_addr().unwrap();

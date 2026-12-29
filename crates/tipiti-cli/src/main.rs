@@ -4,7 +4,7 @@ mod client;
 
 use client::Client;
 use serde_json::{Value, json};
-use std::process::ExitCode;
+use std::{io::Write, process::ExitCode};
 
 const USAGE: &str = "\
 tipiti - control the Tipiti daemon on this machine
@@ -24,19 +24,28 @@ Commands:
   flush                     Empty the DNS cache
   get [setting]             Show the configuration or one setting, such as dns.port
   set <setting> <value>     Change a setting; lists use JSON, such as '[\"lan\"]'
+  unset <setting>           Clear an optional setting, such as device.0.level
   reload                    Read the configuration file again
 ";
 
 fn main() -> ExitCode {
-    match run(std::env::args().skip(1).collect()) {
-        Ok(text) => {
-            print!("{text}");
-            ExitCode::SUCCESS
-        }
+    let result = run(std::env::args().skip(1).collect());
+    match result.and_then(|text| write_output(&mut std::io::stdout().lock(), &text)) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("tipiti: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// A reader that stops early, as in `| head`, is no failure.
+fn write_output(out: &mut impl Write, text: &str) -> Result<(), String> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(format!("cannot write the output: {error}"))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -87,9 +96,13 @@ fn run(mut arguments: Vec<String>) -> Result<String, String> {
         }
         ["set", path, text] => {
             let mut document = client.call("GET", "/config", None)?;
-            let target = setting(&mut document["config"], path)?;
-            *target = parse_value(target, text);
+            assign(&mut document["config"], path, text)?;
             client.call("PUT", "/config", Some(&document)).map_err(|e| explain_set(path, text, &e))?
+        }
+        ["unset", path] => {
+            let mut document = client.call("GET", "/config", None)?;
+            unset(&mut document["config"], path)?;
+            client.call("PUT", "/config", Some(&document))?
         }
         _ => return Err(format!("unknown command: {:?}; see tipiti --help", words.join(" "))),
     };
@@ -130,6 +143,49 @@ fn setting<'a>(config: &'a mut Value, path: &str) -> Result<&'a mut Value, Strin
         .ok_or_else(|| format!("no such setting: {path:?}"))?;
     }
     Ok(value)
+}
+
+/// Changes one setting to what the argument says.
+fn assign(config: &mut Value, path: &str, text: &str) -> Result<(), String> {
+    add_unset(config, path);
+    let target = setting(config, path)?;
+    *target = parse_value(target, text);
+    Ok(())
+}
+
+/// An empty value of the type of an optional setting, or nothing when `path`
+/// is not one.
+fn empty_optional(path: &str) -> Option<Value> {
+    match path.split('.').collect::<Vec<_>>()[..] {
+        ["dns", "pool" | "route", _, "fallback"] | ["device", _, "level"] | ["filter", "list", _, "name"] => {
+            Some(json!(""))
+        }
+        ["dns", "pool", _, "upstreams", _, "addresses"] => Some(json!([])),
+        _ => None,
+    }
+}
+
+/// Clears an optional setting. One that is unset already stays so.
+fn unset(config: &mut Value, path: &str) -> Result<(), String> {
+    if empty_optional(path).is_none() {
+        setting(config, path)?;
+        return Err(format!("cannot unset {path}: it always has a value"));
+    }
+    let (table, name) = path.rsplit_once('.').unwrap_or_default();
+    if let Value::Object(table) = setting(config, table).map_err(|_| format!("no such setting: {path:?}"))? {
+        table.remove(name);
+    }
+    Ok(())
+}
+
+/// The daemon leaves out an optional setting while it is unset. This puts it
+/// there, empty, so that it can be set.
+fn add_unset(config: &mut Value, path: &str) {
+    let Some(empty) = empty_optional(path) else { return };
+    let Some((table, name)) = path.rsplit_once('.') else { return };
+    if let Ok(Value::Object(table)) = setting(config, table) {
+        table.entry(name).or_insert(empty);
+    }
 }
 
 /// Text settings take the argument as it is; everything else is JSON.
@@ -265,6 +321,68 @@ mod tests {
         assert_eq!(parse_value(&json!(53), "5353"), json!(5353));
         assert_eq!(parse_value(&json!("8MiB"), "4"), json!("4"));
         assert_eq!(parse_value(&json!(["lan"]), "[\"all\"]"), json!(["all"]));
+    }
+
+    #[test]
+    fn unset_optional_settings_can_be_set() {
+        use tipiti_protocol::Config;
+        let unset_config: Config = serde_json::from_value(json!({
+            "dns": {
+                "pool": [{ "name": "main", "upstreams": [{ "url": "tls://dns.example" }] }],
+                "route": [{ "domains": ["lan"], "pool": "main" }],
+            },
+            "filter": { "list": [{ "id": "ads", "url": "https://lists.example/ads" }] },
+            "device": [{ "id": "tv", "name": "TV", "match": ["10.0.0.9"], "policy": "default" }],
+        }))
+        .unwrap();
+        for (path, text, expected) in [
+            ("device.0.level", "inspect", json!("inspect")),
+            ("dns.pool.0.fallback", "other", json!("other")),
+            ("dns.route.0.fallback", "none", json!("none")),
+            ("filter.list.0.name", "2024", json!("2024")),
+            ("dns.pool.0.upstreams.0.addresses", "[\"10.0.0.1\"]", json!(["10.0.0.1"])),
+        ] {
+            let mut config = serde_json::to_value(&unset_config).unwrap();
+            assert!(setting(&mut config, path).is_err(), "{path} is left out while unset");
+            assign(&mut config, path, text).unwrap();
+            assert_eq!(*setting(&mut config, path).unwrap(), expected, "{path}");
+            // The name is one that the daemon knows.
+            serde_json::from_value::<Config>(config.clone()).unwrap_or_else(|e| panic!("{path}: {e}"));
+            unset(&mut config, path).unwrap();
+            assert_eq!(config, serde_json::to_value(&unset_config).unwrap(), "{path} is unset again");
+        }
+        let mut config = serde_json::to_value(&unset_config).unwrap();
+        for typo in ["device.0.levle", "device.1.level", "dns.pool.0.fallbak", "devices.0.level"] {
+            let error = assign(&mut config, typo, "inspect").unwrap_err();
+            assert_eq!(error, format!("no such setting: {typo:?}"));
+            assert_eq!(unset(&mut config, typo).unwrap_err(), format!("no such setting: {typo:?}"));
+        }
+        assert_eq!(
+            unset(&mut config, "dns.port").unwrap_err(),
+            "cannot unset dns.port: it always has a value"
+        );
+        assert_eq!(config, serde_json::to_value(&unset_config).unwrap(), "a typo changes nothing");
+    }
+
+    /// An output that refuses every byte.
+    struct FakeFailingOutput(std::io::ErrorKind);
+
+    impl Write for FakeFailingOutput {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_closed_pipe_is_no_failure() {
+        use std::io::ErrorKind;
+        assert_eq!(write_output(&mut FakeFailingOutput(ErrorKind::BrokenPipe), "text"), Ok(()));
+        let error = write_output(&mut FakeFailingOutput(ErrorKind::StorageFull), "text").unwrap_err();
+        assert!(error.contains("cannot write the output"), "{error}");
     }
 
     #[test]
