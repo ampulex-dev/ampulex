@@ -2,7 +2,11 @@
 //!
 //!     cargo run --release -p tipiti-dns --example load -- 127.0.0.1:53 names.txt 10 64
 //!
-//! Arguments: server, file with one name per line, seconds, queries in flight.
+//! Arguments: server, file with one name per line, seconds, clients, and
+//! optionally queries per second for all of them together. Without a rate, each
+//! client asks again as soon as it has an answer, which shows the throughput.
+//! With one, a query that has to wait for an earlier answer counts from the time
+//! at which it was due, so the latency includes what a slow server holds up.
 
 use std::{
     net::{SocketAddr, UdpSocket},
@@ -20,8 +24,16 @@ struct Outcome {
     failed: u32,
 }
 
-/// One client: sends a query, waits for the answer, repeats.
-fn client(server: SocketAddr, names: &[Name], mut next: usize, step: usize, until: Instant) -> Outcome {
+/// One client: sends a query, waits for the answer, repeats. With `pace`, the
+/// first query is due at the first instant and the others after each duration.
+fn client(
+    server: SocketAddr,
+    names: &[Name],
+    mut next: usize,
+    step: usize,
+    mut pace: Option<(Instant, Duration)>,
+    until: Instant,
+) -> Outcome {
     let local = if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
     let socket = UdpSocket::bind(local).expect("a free UDP port");
     socket.connect(server).expect("a reachable server");
@@ -33,7 +45,17 @@ fn client(server: SocketAddr, names: &[Name], mut next: usize, step: usize, unti
         id = id.wrapping_add(1);
         let request = Query::new(names[next % names.len()], qtype::A).encode(id, true);
         next += step;
-        let started = Instant::now();
+        let mut started = Instant::now();
+        if let Some((due, interval)) = &mut pace {
+            match due.checked_duration_since(started) {
+                Some(wait) => {
+                    std::thread::sleep(wait);
+                    started = Instant::now();
+                }
+                None => started = *due,
+            }
+            *due += *interval;
+        }
         let answered = socket.send(&request).is_ok()
             && loop {
                 match socket.recv(&mut buffer) {
@@ -56,8 +78,11 @@ fn client(server: SocketAddr, names: &[Name], mut next: usize, step: usize, unti
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let [server, file, seconds, clients] = arguments.as_slice() else {
-        eprintln!("usage: load <server:port> <names file> <seconds> <queries in flight>");
+    let ([server, file, seconds, clients], rate) = (match arguments.as_slice() {
+        [required @ .., rate] if required.len() == 4 => (required, Some(rate)),
+        required => (required, None),
+    }) else {
+        eprintln!("usage: load <server:port> <names file> <seconds> <clients> [queries per second]");
         std::process::exit(2);
     };
     let server = server.parse().expect("a server such as 127.0.0.1:53");
@@ -66,11 +91,18 @@ fn main() {
     assert!(!names.is_empty(), "the names file has no valid name");
     let seconds: u64 = seconds.parse().expect("a number of seconds");
     let clients: usize = clients.parse().expect("a number of clients");
-    let until = Instant::now() + Duration::from_secs(seconds);
+    let interval = rate.map(|rate| {
+        let rate: f64 = rate.parse().expect("a number of queries per second");
+        Duration::from_secs_f64(clients as f64 / rate)
+    });
+    let start = Instant::now();
+    let until = start + Duration::from_secs(seconds);
     let threads: Vec<_> = (0..clients)
         .map(|n| {
             let names = names.clone();
-            std::thread::spawn(move || client(server, &names, n, clients, until))
+            let pace =
+                interval.map(|interval| (start + interval.mul_f64(n as f64 / clients as f64), interval));
+            std::thread::spawn(move || client(server, &names, n, clients, pace, until))
         })
         .collect();
     let mut total = Outcome::default();
@@ -86,9 +118,10 @@ fn main() {
         total.latencies.get(index.min(total.latencies.len().saturating_sub(1))).copied().unwrap_or(0)
     };
     println!(
-        "queries/s {} | p50 {} us | p99 {} us | p99.9 {} us | lost {} | failed {}",
+        "queries/s {} | p50 {} us | p95 {} us | p99 {} us | p99.9 {} us | lost {} | failed {}",
         total.latencies.len() as u64 / seconds.max(1),
         at(0.5),
+        at(0.95),
         at(0.99),
         at(0.999),
         total.lost,
