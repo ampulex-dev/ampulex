@@ -16,7 +16,9 @@ are left out by default; add your own under **Never inspect**.
 What will not work: apps with built-in certificates, and most Android apps other than browsers, reject the certificate.
 When a device rejects the certificate for a host twice, a few seconds or up to ten minutes apart, Tipiti stops inspecting
 that host for it and lists it in the panel. A server that asks for a client certificate is never inspected, because only the
-device has one. HTTP/3 is turned off for inspected devices, so browsers use HTTP/2.
+device has one. Any site can avoid URL and page rules this way, so the query log records each such connection as passed,
+after the entry of the decision, and the panel lists the host. HTTP/3 is turned off for inspected devices, so browsers use
+HTTP/2.
 
 If one site breaks, open the entry in the query log and choose **Never inspect**.
 

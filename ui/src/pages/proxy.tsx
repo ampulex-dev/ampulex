@@ -1,4 +1,4 @@
-import type { ProxyStatus } from '../api.gen.ts';
+import type { PassthroughPair, PassthroughReason, ProxyStatus } from '../api.gen.ts';
 import { call, post } from '../api.ts';
 import type { PageProps } from '../app.tsx';
 import { Bind } from '../bind.tsx';
@@ -8,6 +8,18 @@ import { usePolling, useStore } from '../store.ts';
 import { Action, Ago, Badge, Card } from '../ui.tsx';
 import { LEVELS } from './devices.tsx';
 
+function Pairs({ pairs }: { pairs: PassthroughPair[] }) {
+  return (
+    <ul class="plain">
+      {pairs.map((pair) => (
+        <li key={pair.device + pair.host}>
+          <code>{pair.host}</code> on {pair.device}, <Ago at={pair.since} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function ProxyPage({ capabilities }: PageProps) {
   const saved = useStore((s) => s.saved?.proxy.enabled ?? false);
   const enrollPort = useStore((s) => s.value<number>('enroll.port'));
@@ -15,6 +27,10 @@ export function ProxyPage({ capabilities }: PageProps) {
   const { data, reload } = usePolling<ProxyStatus>('/proxy', 3);
   const then = (request: Promise<unknown>) => request.then(reload);
   const date = (unix: number) => new Date(unix * 1000).toLocaleDateString();
+  const passedFor = (reason: PassthroughReason) =>
+    data?.passthrough.filter((pair) => pair.reason === reason) ?? [];
+  const refused = passedFor('certificate-refused');
+  const asking = passedFor('client-certificate');
   return (
     <>
       <Card
@@ -76,21 +92,25 @@ export function ProxyPage({ capabilities }: PageProps) {
           minimum="64KiB"
           help="A page that needs more is delivered without changes."
         />
-        {data && data.passthrough.length > 0 && (
+        {refused.length > 0 && (
           <>
             <h3>Stopped inspecting</h3>
             <p class="help">
               These apps refused the certificate, usually because they only accept their own. They connect
               directly now.
             </p>
-            <ul class="plain">
-              {data.passthrough.map((pair) => (
-                <li key={pair.device + pair.host}>
-                  <code>{pair.host}</code> on {pair.device}, <Ago at={pair.since} />
-                </li>
-              ))}
-            </ul>
+            <Pairs pairs={refused} />
             <Action run={() => then(call('DELETE', '/proxy/passthrough'))}>Try inspecting them again</Action>
+          </>
+        )}
+        {asking.length > 0 && (
+          <>
+            <h3>Asking for a client certificate</h3>
+            <p class="help">
+              Only the device has the certificate, so these connections pass without inspection. Each new
+              connection asks again.
+            </p>
+            <Pairs pairs={asking} />
           </>
         )}
       </Card>

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, jest, test } from 'bun:test';
 import { options, type VNode } from 'preact';
 import { act } from 'preact/test-utils';
-import type { Config, ListenerStatus, QueryEntry } from '../src/api.gen.ts';
+import type { Capabilities, Config, ListenerStatus, PassthroughReason, QueryEntry } from '../src/api.gen.ts';
 import { listen, Reachability } from '../src/api.ts';
 import { App, SaveBar } from '../src/app.tsx';
 import { Bind } from '../src/bind.tsx';
@@ -11,6 +11,7 @@ import { Devices } from '../src/pages/devices.tsx';
 import { Dns } from '../src/pages/dns.tsx';
 import { Filters } from '../src/pages/filters.tsx';
 import { dnsServer, Overview } from '../src/pages/overview.tsx';
+import { ProxyPage } from '../src/pages/proxy.tsx';
 import { Queries } from '../src/pages/queries.tsx';
 import { Settings } from '../src/pages/settings.tsx';
 import { panelAddress, store, usePolling } from '../src/store.ts';
@@ -506,6 +507,35 @@ test('only limits that refuse something turn red', async () => {
   expect(find(page.root, 'progress').className).toBe('');
   await show(page, meter(true));
   expect(find(page.root, 'progress').className).toBe('full');
+});
+
+test('hosts that are not inspected are listed by reason', async () => {
+  const pair = (host: string, reason: PassthroughReason) => ({ device: 'tv', host, since: 0, reason });
+  let passthrough = [pair('bank.example', 'client-certificate')];
+  page.daemon.on('GET /proxy', () => ({ running: false, passthrough }));
+  const listening = {
+    proxy: { exclude: [], bind: [] },
+    enroll: { bind: [] },
+    transparent: { interfaces: [] },
+  };
+  store.draft = store.saved = { ...config(), ...listening } as unknown as Config;
+  const capabilities = { transparent: true, isolated_ca: true } as Capabilities;
+  await show(page, <ProxyPage capabilities={capabilities} />);
+  const listed = () => [...page.root.querySelectorAll('ul.plain')].map((list) => list.textContent);
+  expect(page.root.textContent).toContain('Asking for a client certificate');
+  expect(page.root.textContent).not.toContain('refused the certificate');
+  // Each connection asks again, so there is nothing to try again.
+  expect(page.root.textContent).not.toContain('Try inspecting them again');
+  expect(listed()).toEqual([expect.stringContaining('bank.example on tv')]);
+
+  passthrough = [pair('pinned.example', 'certificate-refused'), ...passthrough];
+  await settle(3000);
+  expect(button(page.root, 'Try inspecting them again')).toBeDefined();
+  expect(listed()).toEqual([
+    expect.stringContaining('pinned.example on tv'),
+    expect.stringContaining('bank.example on tv'),
+  ]);
+  expect(listed()[0]).not.toContain('bank.example');
 });
 
 test('the address for devices is one that they can reach', () => {

@@ -1466,7 +1466,7 @@ async fn origins_that_ask_for_a_client_certificate_are_not_inspected() {
             .with_cert_resolver(plain.cert_resolver.clone());
         config.alpn_protocols = plain.alpn_protocols.clone();
         let port = origin(Some(Arc::new(config))).await;
-        let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+        let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
         for connection in 1..=3 {
             // The device has the certificate that the origin asks for.
             let key = KeyPair::generate().unwrap();
@@ -1489,6 +1489,11 @@ async fn origins_that_ask_for_a_client_certificate_are_not_inspected() {
             assert!(!is_ours(&stream), "{case} was inspected");
             let response = http1(stream).await.send_request(get("/hello", "empty")).await.unwrap();
             assert_eq!(text(response).await, "/hello for site.example", "{case}");
+            // The log and the panel must say why.
+            match core.next_event().await {
+                ToCore::CertificateAsked { host, .. } => assert_eq!(host, "site.example", "{case}"),
+                other => panic!("{case}: expected: CertificateAsked | received: {other:?}"),
+            }
         }
     }
 }

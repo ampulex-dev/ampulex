@@ -129,6 +129,12 @@ pub enum ToCore {
         client: IpAddr,
         host: String,
     },
+    /// The origin of a connection that should be inspected asks for a client
+    /// certificate, so the connection is passed through.
+    CertificateAsked {
+        client: IpAddr,
+        host: String,
+    },
     /// A URL rule blocked a request.
     Blocked {
         client: IpAddr,

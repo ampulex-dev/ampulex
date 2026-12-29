@@ -339,11 +339,14 @@ async fn prepare<S: AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>(
     // The origin comes first. If its certificate is not valid, the client
     // connects to it directly and sees the problem with its own eyes.
     let origin = match origin::connect_tls(shared, &addresses, port, &name, &alpn).await {
-        Ok((origin, false)) => origin,
+        Ok((Ok(origin), false)) => origin,
         // Only the client has the certificate that the origin asks for.
-        Ok((_, true)) => return Ok(Prepared::Pass(stream, addresses)),
+        Ok((_, true)) => {
+            shared.link.tell(ToCore::CertificateAsked { client: context.client, host: name });
+            return Ok(Prepared::Pass(stream, addresses));
+        }
         Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
-        Err(_) => return Ok(Prepared::Pass(stream, addresses)),
+        Ok((Err(_), false)) | Err(_) => return Ok(Prepared::Pass(stream, addresses)),
     };
     let negotiated = origin.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     let http2 = negotiated.as_deref() == Some(b"h2");

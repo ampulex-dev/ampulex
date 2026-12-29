@@ -109,14 +109,15 @@ impl ResolvesClientCert for CertificateRequest {
 }
 
 /// TLS to the origin with full verification. `alpn` is what the client offered.
-/// The flag says whether the origin asked for a client certificate.
+/// Returns how the handshake went and whether the origin asked for a client
+/// certificate. One that requires it may fail the handshake without it.
 pub async fn connect_tls(
     shared: &Shared,
     addresses: &[IpAddr],
     port: u16,
     name: &str,
     alpn: &[Vec<u8>],
-) -> io::Result<(TlsStream<TcpStream>, bool)> {
+) -> io::Result<(io::Result<TlsStream<TcpStream>>, bool)> {
     let stream = connect(addresses, port).await?;
     let mut config = shared.origin_tls.as_ref().clone();
     config.alpn_protocols = alpn.to_vec();
@@ -127,7 +128,6 @@ pub async fn connect_tls(
         (stream, CERTIFICATE_ASKED.with(Cell::get))
     });
     let (stream, asked) = timeout(CONNECT_TIMEOUT, handshake).await?;
-    let stream = stream?;
     if asked {
         // A resumed session is not asked again, so the next connection would
         // not notice.
@@ -295,7 +295,7 @@ impl Origin {
             Some(alpn) => {
                 // The client's connection is inspected already, so it goes on
                 // even if the origin asks for a certificate now.
-                let (stream, _) = connect_tls(shared, addresses, *port, name, alpn).await?;
+                let stream = connect_tls(shared, addresses, *port, name, alpn).await?.0?;
                 let http2 = is_http2(&stream);
                 start(stream, http2).await?
             }
