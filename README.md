@@ -10,36 +10,47 @@ almost every measurement.
 
 ## Start
 
-**Linux with systemd**, from a build (see below):
+The [releases](https://github.com/tipiti-dev/tipiti/releases) have programs for Linux on x86-64 and ARM64 and for Windows.
+Until the first one is published, [build Tipiti yourself](#build).
+
+**Linux with systemd**: extract the archive, then in its directory:
 
 ```sh
-sudo packaging/systemd/install.sh target/release
+sudo ./install.sh
 sudo journalctl -u tipitid | grep setup
+```
+
+If the machine has a firewall, let the network reach DNS and the panel. With firewalld, as on Fedora:
+
+```sh
+sudo firewall-cmd --permanent --add-service=dns --add-port=8053/tcp
+sudo firewall-cmd --reload
 ```
 
 **Docker**
 
 ```sh
-docker build -f packaging/Dockerfile -t tipiti .
 docker run -d --name tipiti --restart unless-stopped \
   -p 53:53/udp -p 53:53/tcp -p 8053:8053 -p 8080-8082:8080-8082 \
-  -v tipiti-config:/etc/tipiti -v tipiti-data:/var/lib tipiti
+  -v tipiti-config:/etc/tipiti -v tipiti-data:/var/lib ghcr.io/tipiti-dev/tipiti
 docker logs tipiti
 ```
 
 If port 53 is already in use, as on Ubuntu and Fedora, where systemd-resolved listens on 127.0.0.53, publish it on the
 address of the server only: `-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp`.
 
-**Windows**, as a service, from a build. In a terminal of an administrator:
+**Windows**, as a service: extract the archive, then in its directory, in a terminal of an administrator:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1 target\release
+powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
 To only try it, run `tipitid.exe` in a terminal. Configuration and data are in `C:\ProgramData\Tipiti`.
 
 **OpenWrt**: the package in [`packaging/openwrt`](packaging/openwrt/tipiti) contains DNS, lists, API and command line, and
 `tipiti-panel` adds the panel. By default dnsmasq keeps port 53. For policies per device, [give Tipiti that port](docs/configuration.md#openwrt).
+
+To check a download, `gh attestation verify <file> --repo tipiti-dev/tipiti` shows that this repository built it.
 
 The daemon prints an address with a one-time token. Open it, choose a password, and point your router's DHCP settings or a
 device at the server's address. The panel's certificate is self-signed, so browsers warn once.
@@ -76,6 +87,9 @@ Needs Rust and, for the panel, [Bun](https://bun.sh).
 cd ui && bun install && bun run build && cd ..
 cargo build --release -p tipitid -p tipiti-cli
 ```
+
+The installers take the directory with the programs: `sudo packaging/systemd/install.sh target/release`, or
+`packaging\windows\install.ps1 target\release`. The image is `docker build -f packaging/Dockerfile -t tipiti .`
 
 `cargo build --release -p tipitid --no-default-features` leaves out the proxy, the panel and QUIC.
 With `AWS_LC_SYS_NO_JITTER_ENTROPY=1` in the environment, as in the OpenWrt package, that build also starts with a tenth of

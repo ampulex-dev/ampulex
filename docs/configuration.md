@@ -505,9 +505,9 @@ this at every start, so use directories that nothing else needs. On Windows it r
 
 ### Windows
 
-The files are in `C:\ProgramData\Tipiti`, and `packaging\windows\install.ps1` installs the service `tipitid`. It copies the
-programs to `C:\Program Files\Tipiti`, so run it again with a new build to upgrade. The service starts with Windows, comes
-back after a crash and runs as `NT SERVICE\tipitid`, an account of its own without rights elsewhere. What it prints, such as
+The files are in `C:\ProgramData\Tipiti`, and `install.ps1` from the release or `packaging\windows` installs the service
+`tipitid`. It copies the programs to `C:\Program Files\Tipiti`, so run the one of a new release to upgrade. The service
+starts with Windows, comes back after a crash and runs as `NT SERVICE\tipitid`, an account of its own without rights elsewhere. What it prints, such as
 the setup address, is in `data\messages.log`. The script also opens the firewall for Tipiti in private and domain networks,
 not in public ones. `-Uninstall` removes all of that and keeps `C:\ProgramData\Tipiti`.
 
@@ -518,10 +518,10 @@ such as the one of `tipitid.exe` in a terminal. To move your settings from there
 
 ```powershell
 Rename-Item C:\ProgramData\Tipiti Tipiti.old
-powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1 target\release
+powershell -ExecutionPolicy Bypass -File install.ps1
 Stop-Service tipitid
 Copy-Item C:\ProgramData\Tipiti.old\* C:\ProgramData\Tipiti -Recurse -Force
-powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1 target\release -Repair
+powershell -ExecutionPolicy Bypass -File install.ps1 -Repair
 ```
 
 `-Repair` gives the service all files in its directory. The last three commands also restore a

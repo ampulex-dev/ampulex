@@ -1,0 +1,213 @@
+name: Release
+
+# A version tag builds everything that people download and drafts a release from
+# it. Nothing is public until a maintainer publishes the draft, and then the
+# images of that release go to the registry. Pull requests that change how this
+# works build the same without a draft.
+on:
+  push:
+    tags: ["v*"]
+  release:
+    types: [published]
+  pull_request:
+    paths: [.github/workflows/release.yml, "packaging/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  panel:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The version, which the tag has to match
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tipitid") | .version')
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "invalid tag: $GITHUB_REF_NAME | expected: v$version, as in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - run: bun install --frozen-lockfile && bun run build
+        working-directory: ui
+      - name: The panel and the licenses of dependencies
+        env:
+          ABOUT: cargo-about-0.9.3-x86_64-unknown-linux-musl
+          ABOUT_SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p tool out/archives
+          sudo apt-get install -y -q musl
+          curl -fsSL -o tool/about.tar.gz "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$ABOUT.tar.gz"
+          echo "$ABOUT_SHA256  tool/about.tar.gz" | sha256sum -c
+          tar -C tool -xzf tool/about.tar.gz
+          PATH="$PWD/tool/$ABOUT:$PATH" packaging/release/licenses.sh out/licenses
+          packaging/pack-panel.sh ui/dist "out/archives/tipiti-panel-$VERSION.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: panel
+          path: out
+          if-no-files-found: error
+
+  linux:
+    needs: panel
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, machine: x86_64 }
+          - { os: ubuntu-24.04-arm, machine: aarch64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.panel.outputs.version }}
+      ARCHIVE: tipiti-${{ needs.panel.outputs.version }}-linux-${{ matrix.machine }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: panel, path: panel }
+      # The static programs of the image are also those of the archive.
+      - name: Build and test the image
+        run: |
+          docker build -f packaging/Dockerfile -t tipiti-programs .
+          printf 'FROM tipiti-programs\nCOPY LICENSE /usr/share/doc/tipiti/\nCOPY panel/licenses /usr/share/doc/tipiti/third-party-licenses/\nLABEL org.opencontainers.image.source=https://github.com/%s org.opencontainers.image.version=%s org.opencontainers.image.licenses=GPL-3.0-only\n' \
+            "$GITHUB_REPOSITORY" "$VERSION" | docker build -t tipiti -f - .
+          packaging/test-image.sh tipiti
+      - name: Pack the programs
+        run: |
+          mkdir programs out
+          container=$(docker create tipiti)
+          docker cp "$container:/usr/bin/tipitid" programs/
+          docker cp "$container:/usr/bin/tipiti" programs/
+          docker rm "$container"
+          packaging/release/pack.sh linux programs panel/licenses "out/$ARCHIVE.tar.gz"
+          docker tag tipiti "ghcr.io/$GITHUB_REPOSITORY:$VERSION"
+          docker save "ghcr.io/$GITHUB_REPOSITORY:$VERSION" | gzip -9n > "out/tipiti-$VERSION-image-${{ matrix.machine }}.tar.gz"
+      - name: Install the archive, as in the guide
+        run: |
+          tar -xzf "out/$ARCHIVE.tar.gz"
+          sudo "$ARCHIVE/install.sh"
+          sudo tipiti status
+          sudo "$ARCHIVE/install.sh" --uninstall
+          ! command -v tipitid
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.machine }}
+          path: out
+          if-no-files-found: error
+
+  windows:
+    needs: panel
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      ARCHIVE: tipiti-${{ needs.panel.outputs.version }}-windows-x86_64
+      # Works on a Windows without the Visual C++ runtime.
+      RUSTFLAGS: -D warnings -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: panel, path: panel }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - run: bun install --frozen-lockfile && bun run build
+        working-directory: ui
+        shell: bash
+      - run: cargo build --release --locked -p tipitid -p tipiti-cli
+      - name: Pack the programs
+        shell: bash
+        run: mkdir out && packaging/release/pack.sh windows target/release panel/licenses "out/$ARCHIVE.zip"
+      - name: The programs of the archive work as a service
+        shell: powershell
+        run: |
+          Expand-Archive "out\$env:ARCHIVE.zip" .
+          packaging\windows\test-service.ps1 $env:ARCHIVE
+          # And as in the guide, with the installer of the archive.
+          & "$env:ARCHIVE\install.ps1"
+          if ((Get-Service tipitid).Status -ne 'Running') { throw 'the service does not run | expected: Running' }
+          & "$env:ARCHIVE\install.ps1" -Uninstall
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x86_64
+          path: out
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push'
+    needs: [panel, linux, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.panel.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { path: artifacts, merge-multiple: true }
+      - name: Checksums of everything that people download
+        run: |
+          mkdir out
+          find artifacts -type f -name 'tipiti-*' -exec mv {} out/ \;
+          cd out
+          sha256sum -- * | tee ../SHA256SUMS
+          mv ../SHA256SUMS .
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: out/SHA256SUMS
+      - name: Draft the release
+        run: |
+          # A version with a hyphen, such as 0.2.0-rc.1, is not for everybody.
+          case $VERSION in *-*) kind=(--prerelease) ;; *) kind=() ;; esac
+          gh release create "v$VERSION" out/* --verify-tag --draft "${kind[@]}" --title "Tipiti $VERSION" --generate-notes
+
+  # Not "image": a skipped job with the name of a required check counts as passed.
+  registry:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: The images of this release, as this workflow built them
+        run: |
+          gh release download "$TAG" --pattern '*-image-*'
+          for file in *-image-*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref "refs/tags/$TAG"
+          done
+      - name: Push one image for both processors
+        run: |
+          image=ghcr.io/$GITHUB_REPOSITORY version=${TAG#v}
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for machine in x86_64 aarch64; do
+            docker load -i "tipiti-$version-image-$machine.tar.gz"
+            docker tag "$image:$version" "$image:$version-$machine"
+            docker push "$image:$version-$machine"
+          done
+          tags=(-t "$image:$version")
+          # Not for a prerelease, nor for a fix of an older version.
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" -q .tag_name)" = "$TAG" ]; then tags+=(-t "$image:latest"); fi
+          docker buildx imagetools create "${tags[@]}" "$image:$version-x86_64" "$image:$version-aarch64"
+      - name: Everybody can pull it
+        run: |
+          docker logout ghcr.io
+          docker buildx imagetools inspect "ghcr.io/$GITHUB_REPOSITORY:${TAG#v}" ||
+            { echo "the image is private, as every first one | expected: public, see the settings of the package"; exit 1; }

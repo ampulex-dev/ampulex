@@ -1,13 +1,15 @@
 # Installs or upgrades Tipiti as a service of Windows. In a terminal of an
 # administrator, with Windows PowerShell 5.1 or PowerShell 7:
 #
-#   powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1 target\release
-#   powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1 -Uninstall
+#   powershell -ExecutionPolicy Bypass -File install.ps1                                      from a release
+#   powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1 target\release    from a build
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 #
 # Uninstalling keeps the configuration and data in C:\ProgramData\Tipiti.
 param(
-    # The directory with tipitid.exe and tipiti.exe.
-    [string] $Programs,
+    # The directory with tipitid.exe and tipiti.exe. In a release, they are
+    # beside this script.
+    [string] $Programs = $PSScriptRoot,
     [switch] $Uninstall,
     # Also gives the service all files in its directory, such as copied ones.
     [switch] $Repair
@@ -93,10 +95,11 @@ if ($Uninstall) {
     return
 }
 
-if (-not $Programs) { throw 'usage: install.ps1 <directory with tipitid.exe and tipiti.exe> | -Uninstall' }
 $files = foreach ($file in 'tipitid.exe', 'tipiti.exe') {
     $path = Join-Path $Programs $file
-    if (-not (Test-Path -LiteralPath $path)) { throw "install.ps1: $path is missing" }
+    if (-not (Test-Path -LiteralPath $path)) {
+        throw "install.ps1: $path is missing | usage: install.ps1 [directory with tipitid.exe and tipiti.exe | -Uninstall]"
+    }
     $path
 }
 

@@ -1,8 +1,9 @@
 #!/bin/sh
 # Installs or upgrades Tipiti on a Linux system with systemd:
 #
-#   sudo packaging/systemd/install.sh target/release
-#   sudo packaging/systemd/install.sh --uninstall
+#   sudo ./install.sh                                  from a release
+#   sudo packaging/systemd/install.sh target/release   from a build
+#   sudo ./install.sh --uninstall
 #
 # Uninstalling keeps /etc/tipiti, /var/lib/tipiti and /var/lib/tipiti-proxy.
 set -eu
@@ -20,9 +21,9 @@ if [ "${1:-}" = --uninstall ]; then
     exit 0
 fi
 
-programs=${1:?usage: install.sh <directory with tipitid and tipiti> | --uninstall}
+programs=${1:-$here}
 for program in tipitid tipiti; do
-    [ -x "$programs/$program" ] || { echo "install.sh: $programs/$program is missing" >&2; exit 1; }
+    [ -x "$programs/$program" ] || { echo "install.sh: $programs/$program is missing | usage: install.sh [directory with tipitid and tipiti | --uninstall]" >&2; exit 1; }
 done
 install -Dm644 "$here/tipiti.sysusers" /etc/sysusers.d/tipiti.conf
 systemd-sysusers tipiti.conf
