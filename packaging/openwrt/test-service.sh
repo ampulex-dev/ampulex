@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs the OpenWrt service in an OpenWrt container: boot, upgrade, new
-# settings, crash and stop. Needs Docker.
+# settings, crash, stop, what a firmware upgrade keeps and the dnsmasq commands
+# of the guide. Needs Docker.
 #
 #   packaging/openwrt/test-service.sh <static tipitid for this processor>
 set -eu
@@ -11,6 +12,7 @@ case $(uname -m) in
 esac
 tipitid=$(realpath "$1")
 files=$(realpath "$(dirname "$0")")/tipiti/files
+guide=$(realpath "$(dirname "$0")/../../docs/configuration.md")
 container=
 image=
 cleanup() {
@@ -22,6 +24,7 @@ container=$(docker run -d --privileged "$system" sleep infinity)
 docker cp -q "$tipitid" "$container:/usr/bin/tipitid"
 docker cp -q "$files/tipitid.init" "$container:/etc/init.d/tipitid"
 docker cp -q "$files" "$container:/etc/tipiti"
+docker cp -q "$files/tipiti.keep" "$container:/lib/upgrade/keep.d/tipiti"
 inside() { docker exec "$container" sh -c "$1"; }
 # What the package manager does at installation.
 inside 'chmod 755 /etc/init.d/tipitid /usr/bin/tipitid; chown -R root:root /etc/tipiti
@@ -40,7 +43,7 @@ check() { # <description> <expected> <received>
     fi
 }
 pid() { inside 'pidof tipitid' || echo none; }
-is_serving() { inside 'netstat -lnu | grep -q "127.0.0.1:5353 "'; }
+is_serving() { inside 'netstat -lnu | grep -q "127.0.0.1:5354 "'; }
 wait_for_service() {
     for _ in $(seq 1 60); do
         if is_serving; then echo yes; return; fi
@@ -66,6 +69,34 @@ inside "kill -9 $second"; sleep 7
 check "it comes back after a crash" "new yes" "$(changed "$second" "$(pid)") $(wait_for_service)"
 inside '/etc/init.d/tipitid stop'; sleep 2
 check "it stops" none "$(pid)"
+check "a firmware upgrade keeps the password, and no lists or logs" "/etc/tipiti/data/auth.json" \
+    "$(inside 'sysupgrade -l | grep -e /etc/tipiti/data/auth.json -e /var/lib/tipiti')"
+
+# The n-th block of shell commands below "OpenWrt" in the guide.
+commands() {
+    awk -v wanted="$1" '/^## /{openwrt = $0 == "## OpenWrt"} /^```$/{run = 0} run
+        openwrt && /^```sh$/{run = ++block == wanted}' "$guide"
+}
+# What OpenWrt's dnsmasq was told, without the lines of this test. The service
+# writes to a file that ends in its process id first, which does not count.
+dnsmasq_was_told() {
+    inside 'cat $(ls /var/etc/dnsmasq.conf.* | grep -v "[.][0-9]*$") | grep -E "^(port|server|no-resolv|cache-size|dhcp-option)=" | sort | tr "\n" " "'
+}
+# dnsmasq leaves out DHCP on a LAN without a link, which this container may not
+# have yet. "force" keeps the LAN in its configuration.
+inside 'uci set dhcp.lan.force=1; uci commit dhcp'
+settings=$(inside 'uci show dhcp')
+told=$(dnsmasq_was_told)
+inside "$(commands 1)"
+check "dnsmasq sends its queries to Tipiti" "server=127.0.0.1#5354" \
+    "$(dnsmasq_was_told | tr ' ' '\n' | grep '^server=')"
+inside "$(commands 3)"
+check "going back restores dnsmasq" "$settings | $told" "$(inside 'uci show dhcp') | $(dnsmasq_was_told)"
+inside "$(commands 2)"
+check "on port 54, dnsmasq still names the router as DNS server" "dhcp-option=lan,6,0.0.0.0 port=54" \
+    "$(dnsmasq_was_told | tr ' ' '\n' | grep -e '^port=' -e ',6,' | tr '\n' ' ' | sed 's/ $//')"
+inside "$(commands 4)"
+check "going back from port 53 restores dnsmasq" "$settings | $told" "$(inside 'uci show dhcp') | $(dnsmasq_was_told)"
 if [ "$failures" -gt 0 ]; then
     inside 'logread | grep tipitid | tail -20; ls -la /etc/tipiti /var/lib/tipiti' || true
     echo "$failures checks failed"

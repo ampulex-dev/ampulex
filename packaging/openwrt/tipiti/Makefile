@@ -50,11 +50,12 @@ define Build/Compile
 endef
 
 define Package/tipiti/install
-	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/init.d $(1)/etc/tipiti
+	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/init.d $(1)/etc/tipiti $(1)/lib/upgrade/keep.d
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/tipitid $(1)/usr/bin/
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/tipiti $(1)/usr/bin/
 	$(INSTALL_BIN) ./files/tipitid.init $(1)/etc/init.d/tipitid
 	$(INSTALL_CONF) ./files/tipiti.toml $(1)/etc/tipiti/tipiti.toml
+	$(INSTALL_DATA) ./files/tipiti.keep $(1)/lib/upgrade/keep.d/tipiti
 endef
 
 $(eval $(call BuildPackage,tipiti))

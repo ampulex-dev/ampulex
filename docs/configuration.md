@@ -278,17 +278,30 @@ The OpenWrt and other minimal builds have DNS over TLS only.
 
 ## OpenWrt
 
-As installed, Tipiti listens on port 5353 of the router itself, and dnsmasq can send its queries there. The commands are in
-`/etc/tipiti/tipiti.toml`. Tipiti then sees only the router as client.
+As installed, Tipiti listens on port 5354 of the router itself, and dnsmasq can send its queries there. Tipiti then sees
+only the router as client:
 
-For policies per device, Tipiti takes port 53 and dnsmasq keeps DHCP and the names of the local network:
+```sh
+uci set dhcp.@dnsmasq[0].noresolv='1'
+uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5354'
+uci commit dhcp && /etc/init.d/dnsmasq restart
+```
+
+For policies per device, Tipiti takes port 53 instead, and dnsmasq keeps DHCP and the names of the local network. If you
+ran the commands above, [go back](#going-back) first.
 
 ```sh
 uci set dhcp.@dnsmasq[0].port='54'
 uci set dhcp.@dnsmasq[0].noresolv='1'
 uci set dhcp.@dnsmasq[0].cachesize='0'
+uci add_list dhcp.lan.dhcp_option='6,0.0.0.0'
 uci commit dhcp && /etc/init.d/dnsmasq restart
 ```
+
+On another port, dnsmasq no longer tells devices over DHCP which DNS server to use, so the line with `dhcp_option` does.
+`0.0.0.0` stands for the address of the router in that network. Every other network with DHCP needs the line too, with its
+own name, such as `dhcp.guest.dhcp_option` for a guest network. A network whose options already have a `6,` entry, as
+`uci get dhcp.lan.dhcp_option` shows them, names its own servers: leave it, or remove that entry with `uci del_list` first.
 
 In `/etc/tipiti/tipiti.toml`, set `bind = ["loopback", "lan"]` and `port = 53` below `[dns]`, and add a pool and a route.
 Without the route, names such as `printer.lan` and reverse lookups of private addresses do not exist:
@@ -308,9 +321,41 @@ pool = "dnsmasq"
 fallback = "none"
 ```
 
+If your network is in `172.16.0.0/12`, also add its reverse zone to `domains`, such as `20.172.in-addr.arpa` for
+`172.20.x.x`.
+
 Then `/etc/init.d/tipitid restart`. dnsmasq refuses public names that lead to private addresses, and this ends when Tipiti
 takes the port. For the same in Tipiti, set `rebind_protection = true` below `[dns]` and copy the domains of dnsmasq's
 `rebind_domain` to `rebind_exceptions`. Unlike dnsmasq there, Tipiti also refuses `127.0.0.0/8`.
+
+A firmware upgrade with `sysupgrade` that keeps settings also keeps `/etc/tipiti`, with the password, API tokens and
+certificate. Lists and logs are not kept.
+
+### Going back
+
+Do this before you remove the package or flash an image without Tipiti. Otherwise dnsmasq still relies on Tipiti, and
+neither your devices nor the router can look up names. The commands assume the defaults of OpenWrt: if you had set one of
+these options yourself, set your value again instead.
+
+If dnsmasq sends its queries to Tipiti:
+
+```sh
+uci del_list dhcp.@dnsmasq[0].server='127.0.0.1#5354'
+uci delete dhcp.@dnsmasq[0].noresolv
+uci commit dhcp && /etc/init.d/dnsmasq restart
+```
+
+If Tipiti has port 53, with the last `dhcp_option` line once for every network that you added it to:
+
+```sh
+/etc/init.d/tipitid disable
+/etc/init.d/tipitid stop
+uci delete dhcp.@dnsmasq[0].port
+uci delete dhcp.@dnsmasq[0].noresolv
+uci set dhcp.@dnsmasq[0].cachesize='1000'
+uci del_list dhcp.lan.dhcp_option='6,0.0.0.0'
+uci commit dhcp && /etc/init.d/dnsmasq restart
+```
 
 ## Lists, policies and devices
 
@@ -506,8 +551,7 @@ tar -xzpf /tmp/tipiti-backup.tar.gz -C /
 /etc/init.d/tipitid start
 ```
 
-A firmware upgrade with `sysupgrade` keeps only `tipiti.toml` of these files. To keep the password too, add the line
-`/etc/tipiti/` to `/etc/sysupgrade.conf`.
+A firmware upgrade with `sysupgrade` that keeps settings needs none of this, as it keeps `/etc/tipiti`.
 
 The commands above keep the owners of the files. Files that root copies into a data directory in another way belong to
 root. When Tipiti starts, it takes over those that are directly in such a directory, not those in folders below it.
