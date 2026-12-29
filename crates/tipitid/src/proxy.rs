@@ -650,13 +650,14 @@ impl ProxyModule {
         // Tells the transfer which lists the proxy wants.
         let mut offer: Option<mpsc::Sender<usize>> = None;
         self.rules_changed.notify_one();
-        let mut last_report = Instant::now();
+        // The clock of tokio, which tests can pause.
+        let mut last_report = tokio::time::Instant::now();
         loop {
             let limit = if lock(&self.state).redirecting { STALE } else { HUNG };
             tokio::select! {
                 message = incoming.recv() => match message {
                     Some(ToCore::Status(report)) => {
-                        last_report = Instant::now();
+                        last_report = tokio::time::Instant::now();
                         {
                             let mut state = lock(&self.state);
                             (state.report, state.connected, state.error) = (*report, true, None);
@@ -664,7 +665,7 @@ impl ProxyModule {
                         self.renew_redirect(current.redirect.as_ref());
                     }
                     Some(ToCore::Alive) => {
-                        last_report = Instant::now();
+                        last_report = tokio::time::Instant::now();
                         self.renew_redirect(current.redirect.as_ref());
                     }
                     Some(ToCore::Fatal(error)) => return Err(format!("the proxy cannot work: {error}")),
@@ -709,7 +710,7 @@ impl ProxyModule {
                         sent_rules = Some(new);
                     }
                 }
-                () = tokio::time::sleep_until((last_report + limit).into()) => {
+                () = tokio::time::sleep_until(last_report + limit) => {
                     if last_report.elapsed() >= HUNG {
                         return Err("the proxy process stopped responding".into());
                     }
@@ -1131,9 +1132,9 @@ mod tests {
 
     /// The next request to the supervisor, and when it came.
     #[cfg(target_os = "linux")]
-    async fn next_request(received: &mut mpsc::Receiver<Request>) -> (Request, Instant) {
+    async fn next_request(received: &mut mpsc::Receiver<Request>) -> (Request, tokio::time::Instant) {
         let request = timeout(Duration::from_secs(20), received.recv()).await;
-        (request.expect("a request within 20 s").unwrap(), Instant::now())
+        (request.expect("a request within 20 s").unwrap(), tokio::time::Instant::now())
     }
 
     #[tokio::test]
@@ -1180,7 +1181,9 @@ mod tests {
         let status = module.status();
         assert_eq!((status.running, status.rules, status.transparent), (true, 3, true), "the report stays");
 
-        // From here on the proxy hangs: nothing renews the rules any more.
+        // From here on the proxy hangs: nothing renews the rules any more. Nothing
+        // uses the sockets either, so the seconds need not really pass.
+        tokio::time::pause();
         sleep(STALE + Duration::from_millis(500)).await;
         assert!(!module.status().transparent, "the panel says that the redirection still works");
         let (request, ended) = next_request(&mut received).await;
