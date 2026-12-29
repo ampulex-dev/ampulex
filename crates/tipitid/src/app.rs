@@ -303,6 +303,7 @@ impl App {
         write(&self.listeners, statuses);
         self.proxy.configure(config, &addresses);
         self.write_local_access(services.local_panel());
+        self.write_dns_address(crate::local_target(&services.dns_addresses()));
         Ok(issues)
     }
 
@@ -319,6 +320,21 @@ impl App {
             return;
         }
         if let Err(error) = tipiti_platform::files::write_private(&path, content.to_string().as_bytes()) {
+            eprintln!("tipitid: cannot write {}: {error}", path.display());
+        }
+    }
+
+    /// Tells `tipitid health` where to ask.
+    fn write_dns_address(&self, address: Option<SocketAddr>) {
+        let path = self.paths.data.join(crate::DNS_ADDRESS_FILE);
+        let Some(address) = address.map(|address| address.to_string()) else {
+            let _ = std::fs::remove_file(path);
+            return;
+        };
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == address) {
+            return;
+        }
+        if let Err(error) = tipiti_platform::files::write_atomic(&path, address.as_bytes()) {
             eprintln!("tipitid: cannot write {}: {error}", path.display());
         }
     }
@@ -517,6 +533,7 @@ impl App {
     pub fn shutdown(&self) {
         self.journal.flush();
         let _ = std::fs::remove_file(self.paths.data.join("local.json"));
+        let _ = std::fs::remove_file(self.paths.data.join(crate::DNS_ADDRESS_FILE));
     }
 
     fn limit_uses(&self, config: &Config) -> Vec<LimitUse> {

@@ -4,7 +4,8 @@ One TOML file holds every setting: `/etc/tipiti/tipiti.toml`, or `C:\ProgramData
 the API and `tipiti set` edit it and keep comments and order. A change is checked as a whole: if anything is invalid or
 cannot start, the running configuration stays. After editing by hand, use `tipiti reload` or `systemctl reload tipitid`.
 Until then the panel and the API save nothing, so that the edit is not lost. `tipitid check` only validates the file. A
-symbolic link to the file stays a link, and the user `tipiti` must be able to write to the file that it leads to. The
+symbolic link to the file stays a link, and the user `tipiti` must be able to write to the file that it leads to. Under the systemd unit, the directory of that file
+also needs a `ReadWritePaths=` line (`systemctl edit tipitid`), and it cannot be below `/home`. The
 file keeps its mode, so `chmod 600` stays. A file that cannot be replaced, such as one mounted into a container on its
 own, is written in place.
 
@@ -364,6 +365,9 @@ are hidden at once. They leave memory and disk in groups, up to an eighth of tha
 before this was turned on or lowered when their newest entry is too old. Clearing the log deletes everything at once. An
 entry that came while the clock was ahead counts as new until then, and so do later ones.
 
+The log and the statistics are there again after a restart only with `limits.log_disk` set, and the chart only if
+`log.queries` is `all`.
+
 `log.anonymize` stores the network of a client instead of its address and device.
 
 ## Panel access
@@ -376,7 +380,8 @@ warning. With every setting, the `tipiti` command reaches the daemon over plain 
 same machine; it needs the panel to be enabled.
 
 `tipitid health` exits successfully if the running daemon answers DNS, with or without the panel. The container uses it as
-its health check.
+its health check. The command asks where the running daemon says in its data directory, not where the configuration file
+says, so it needs the same `--data` as the daemon.
 
 A forgotten password: `echo 'new password' | sudo tipitid set-password`, then restart.
 

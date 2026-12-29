@@ -1458,7 +1458,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("tipitid-rules-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let (missing, good) = (directory.join("missing.txt"), directory.join("good.txt"));
-        std::fs::write(&good, mixed_list(1)).unwrap();
+        std::fs::write(&good, crate::store::tests::gzip(&mixed_list(1))).unwrap();
         let files = vec![list_file("missing", 1, missing), list_file("good", 1, good)];
         let set = FileSet { files, used_by: vec![None] };
         let custom = "||own.example^\nown.example##.ad".into();

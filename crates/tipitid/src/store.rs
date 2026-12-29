@@ -127,14 +127,11 @@ fn check(text: impl Read, limit: u64) -> io::Result<(u64, Inspection)> {
     Ok((limit - text.get_ref().remaining, found))
 }
 
-/// Opens a stored list; a file without `.gz` is read as it is. A damaged
-/// compressed file fails while it is read, at its end at the latest.
+/// Opens a stored list, which is compressed. A damaged file fails while it is
+/// read, at its end at the latest.
 pub fn open(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
     let file = BufReader::new(File::open(path)?);
-    Ok(match path.extension().is_some_and(|end| end == "gz") {
-        true => Box::new(BufReader::new(MultiGzDecoder::new(file))),
-        false => Box::new(file),
-    })
+    Ok(Box::new(BufReader::new(MultiGzDecoder::new(file))))
 }
 
 /// A file on a RAM disk that is read once. What was read takes no memory.
@@ -169,14 +166,11 @@ pub fn take(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
         return open(path);
     }
     let file = BufReader::new(Consumed { file, read: 0, released: 0 });
-    Ok(match path.extension().is_some_and(|end| end == "gz") {
-        true => Box::new(BufReader::new(MultiGzDecoder::new(file))),
-        false => Box::new(file),
-    })
+    Ok(Box::new(BufReader::new(MultiGzDecoder::new(file))))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
@@ -202,7 +196,7 @@ mod tests {
         }
     }
 
-    fn gzip(text: &str) -> Vec<u8> {
+    pub(crate) fn gzip(text: &str) -> Vec<u8> {
         let mut out = GzEncoder::new(Vec::new(), Compression::default());
         out.write_all(text.as_bytes()).unwrap();
         out.finish().unwrap()
@@ -230,15 +224,13 @@ mod tests {
         let text: String = (0..60_000_u64)
             .map(|n| format!("||{:x}.example^\n", n.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
             .collect();
-        for (name, is_gzip) in [("taken.gz", true), ("taken.txt", false)] {
-            let file = TestFile::new(name);
-            fs::write(&file.0, if is_gzip { gzip(&text) } else { text.clone().into_bytes() }).unwrap();
-            assert!(fs::metadata(&file.0).unwrap().len() > 4 * Consumed::STEP);
-            let mut read = String::new();
-            take(&file.0).unwrap().read_to_string(&mut read).unwrap();
-            assert!(read == text, "{name}: {} bytes | expected: the {} written", read.len(), text.len());
-            assert!(!file.0.exists() || cfg!(windows), "{name} is still there");
-        }
+        let file = TestFile::new("taken.gz");
+        fs::write(&file.0, gzip(&text)).unwrap();
+        assert!(fs::metadata(&file.0).unwrap().len() > 4 * Consumed::STEP);
+        let mut read = String::new();
+        take(&file.0).unwrap().read_to_string(&mut read).unwrap();
+        assert!(read == text, "{} bytes | expected: the {} written", read.len(), text.len());
+        assert!(!file.0.exists() || cfg!(windows), "the file is still there");
     }
 
     #[test]
@@ -257,13 +249,6 @@ mod tests {
             assert!(fs::read(&file.0).unwrap() == sent, "expected the bytes that the server sent");
             assert!(file.read().unwrap() == text, "a list compressed by the server is another one now");
         }
-    }
-
-    #[test]
-    fn a_file_without_gz_is_read_as_it_is() {
-        let file = TestFile::new("plain.txt");
-        fs::write(&file.0, "||a.com^\n").unwrap();
-        assert_eq!(file.read().unwrap(), "||a.com^\n");
     }
 
     #[test]

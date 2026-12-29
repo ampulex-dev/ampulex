@@ -12,6 +12,8 @@ for _ in $(seq 1 60); do
     sleep 0.5
 done
 docker exec "$container" /usr/bin/tipiti status
+# The command of the image's health check.
+docker exec "$container" /usr/bin/tipitid health
 # Columns: process id, user id, command.
 processes=$(docker top "$container" -eo pid,uid,args)
 echo "$processes"

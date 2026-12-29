@@ -1545,6 +1545,7 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "bytes",
+ "h2",
  "http-body-util",
  "hyper",
  "hyper-util",

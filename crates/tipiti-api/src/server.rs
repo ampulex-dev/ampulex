@@ -112,6 +112,14 @@ impl<B: Backend> Panel<B> {
 }
 
 impl Access {
+    /// Whether `client` may connect to the panel on `local`, and if so whether
+    /// it is this machine, which connects from a loopback address or from the
+    /// very address that it connects to.
+    fn admits(&self, client: IpAddr, local: Option<IpAddr>) -> Option<bool> {
+        let here = client.is_loopback() || local.is_some_and(|local| canonical(local) == client);
+        (here || self.allows(client)).then_some(here)
+    }
+
     fn allows(&self, ip: IpAddr) -> bool {
         // This machine can always reach its own panel.
         ip.is_loopback()
@@ -178,14 +186,13 @@ pub fn serve<B: Backend>(panel: Arc<Panel<B>>, address: SocketAddr) -> io::Resul
             };
             let client = canonical(peer.ip());
             let access = panel.access();
-            if !access.allows(client) {
-                continue;
-            }
+            let local = stream.local_addr().ok().map(|local| local.ip());
+            let Some(here) = access.admits(client, local) else { continue };
             let Ok(slot) = panel.connections.clone().try_acquire_owned() else { continue };
             let Some(share) = ClientShare::take(&panel, client) else { continue };
             let panel = panel.clone();
             tokio::spawn(async move {
-                let _ = serve_connection(panel, access, stream, client).await;
+                let _ = serve_connection(panel, access, stream, client, here).await;
                 drop((slot, share));
             });
         }
@@ -197,8 +204,8 @@ async fn serve_connection<B: Backend>(
     access: Arc<Access>,
     stream: TcpStream,
     client: IpAddr,
+    here: bool,
 ) -> io::Result<()> {
-    let here = client.is_loopback() || stream.local_addr().is_ok_and(|local| canonical(local.ip()) == client);
     // One port serves both: a TLS connection always starts with byte 0x16.
     let mut first = [0];
     timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await??;
@@ -948,6 +955,24 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+
+    #[test]
+    fn this_machine_may_connect_from_an_address_that_is_not_allowed() {
+        let access = Access {
+            allow: Vec::new(),
+            on_link: Vec::new(),
+            tls: TlsMode::Off,
+            acceptor: None,
+            hosts: Vec::new(),
+            session: Duration::ZERO,
+        };
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        let own = ip("192.168.1.2");
+        assert_eq!(access.admits(own, Some(own)), Some(true), "the command on this machine");
+        assert_eq!(access.admits(own, Some(ip("::ffff:192.168.1.2"))), Some(true), "on a socket for both");
+        assert_eq!(access.admits(ip("127.0.0.1"), None), Some(true), "loopback");
+        assert_eq!(access.admits(ip("192.168.1.3"), Some(own)), None, "another machine");
     }
 
     #[tokio::test]

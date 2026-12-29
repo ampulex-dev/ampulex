@@ -41,6 +41,10 @@ export function withArrivals(page: QueryEntry[], shown: QueryEntry[], newestBefo
   return [...shown.filter((entry) => entry.id > newest), ...page];
 }
 
+/** Whether a rule can express the name: one with a space, say, cannot. */
+export const isRuleName = (name: string) =>
+  name.length <= 253 && /^([\w-]{1,63}\.)*[\w-]{1,63}$/.test(name) && /[a-z_-]/i.test(name);
+
 /** Adds a custom rule, replacing the opposite one for the same domain. */
 export function withRule(rules: string[], domain: string, allow: boolean): string[] {
   const [block, exception] = [`||${domain}^`, `@@||${domain}^`];
@@ -352,13 +356,15 @@ function Row({ entry, open, toggle }: RowProps) {
                 Allow private addresses for {entry.domain}
               </Action>
             ) : (
-              <Action
-                run={async () => {
-                  if (await setRule(entry.domain, blocked)) setSaved(blocked ? 'allow' : 'block');
-                }}
-              >
-                {blocked ? 'Always allow' : 'Always block'} {entry.domain}
-              </Action>
+              isRuleName(entry.domain) && (
+                <Action
+                  run={async () => {
+                    if (await setRule(entry.domain, blocked)) setSaved(blocked ? 'allow' : 'block');
+                  }}
+                >
+                  {blocked ? 'Always allow' : 'Always block'} {entry.domain}
+                </Action>
+              )
             )}{' '}
             {(entry.outcome === 'inspected' || entry.url) && (
               <Action run={() => stopInspecting(entry.domain)}>Never inspect {entry.domain}</Action>

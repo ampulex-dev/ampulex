@@ -169,7 +169,7 @@ export function SaveBar() {
             {!dirty &&
               warnings.map((warning) => (
                 <p key={warning} class="help">
-                  Saved, but: {warning}
+                  {warning}
                 </p>
               ))}
             {moved && (
@@ -229,7 +229,7 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
       if (setup) {
         const warning = await startSession('/setup', { token, password, ...(profile ? { profile } : {}) });
         // The save bar shows it.
-        if (warning) store.warnings = [warning];
+        if (warning) store.warnings = [`The password is set, but ${warning}`];
       } else await startSession('/login', { password });
       if (location.hash.startsWith('#setup')) location.hash = '#overview';
       await onDone();

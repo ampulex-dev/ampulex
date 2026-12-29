@@ -618,7 +618,7 @@ mod tests {
     fn a_file_with_another_extension_is_left_alone() {
         let mut test = TestJournal::new("leftover", |c| c.limits.log_disk = ByteSize::mib(1));
         fs::create_dir_all(&test.directory).unwrap();
-        // As a build from before the first release left it.
+        // Something that the user put next to the log.
         let leftover = test.directory.join("queries-9999999999999999.jsonl");
         fs::write(&leftover, "{\"id\":9999999999999999}\n").unwrap();
 

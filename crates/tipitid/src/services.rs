@@ -130,6 +130,11 @@ impl Services {
         (statuses, issues)
     }
 
+    /// The addresses that answer DNS over UDP.
+    pub fn dns_addresses(&self) -> Vec<SocketAddr> {
+        self.udp.addresses().collect()
+    }
+
     /// Where local tools should connect to the panel.
     pub fn local_panel(&self) -> Option<SocketAddr> {
         let mut addresses: Vec<_> = self.panel.addresses().collect();

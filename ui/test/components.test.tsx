@@ -155,6 +155,37 @@ test('a new device stays open while its address is typed', async () => {
   expect(find<HTMLDetailsElement>(page.root, 'details').open).toBe(true);
 });
 
+test('what a save could not do is said as such', async () => {
+  page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: ['the port is taken'] }));
+  page.daemon.on('GET /config', () => document_(config(), 'r2'));
+  await show(page, <SaveBar />);
+  await act(() => store.set('server.name', 'x'));
+  await click(button(page.root, 'Save'));
+  expect(page.root.textContent).toContain('Saved, but: the port is taken');
+  await act(() => {
+    store.warnings = ['The password is set, but the memory profile was not saved: disk full'];
+    store.dismiss();
+  });
+});
+
+test('the first setup says that the password is set, though the profile was not saved', async () => {
+  page.daemon.on('GET /info', () => ({ name: 'Tipiti', setup_required: true, authenticated: false }));
+  const warning = 'the memory profile was not saved: disk full';
+  page.daemon.on('POST /setup', () => ({ csrf: 'c', warning }));
+  await show(page, <App />);
+  await settle(1000);
+  await type(find(page.root, 'input[autocomplete="one-time-code"], form input'), 'abc');
+  for (const field of page.root.querySelectorAll('input[type="password"]')) {
+    await type(field as HTMLInputElement, 'a long password');
+  }
+  await act(async () => {
+    find(page.root, 'form').dispatchEvent(new page.window.Event('submit') as never);
+  });
+  await settle(1000);
+  expect(store.warnings).toEqual([`The password is set, but ${warning}`]);
+  store.dismiss();
+});
+
 test('a conflict offers to load the file again', async () => {
   let asked = '';
   page.daemon.on('PUT /config', () => new Refusal(409, 'the file was edited; reload it first'));
@@ -502,6 +533,17 @@ describe('the query log', () => {
     expect(page.root.textContent).toContain('Saved. Devices may remember the old answer for up to 10 s.');
   });
 
+  test('offers no rule for a name that none can express', async () => {
+    const entries = [entry(1, { domain: 'my printer.lan' }), entry(2, { domain: 'ads.example' })];
+    page.daemon.on('GET /queries', () => ({ entries }));
+    await show(page, <Queries />);
+    await settle(200);
+    await click(button(page.root, 'my printer.lan'));
+    expect(page.root.textContent).not.toContain('Always block');
+    await click(button(page.root, 'ads.example'));
+    expect(page.root.textContent).toContain('Always block ads.example');
+  });
+
   test('gives the date of entries that are not from today', () => {
     const now = new Date(2027, 0, 15, 12).getTime();
     expect(moment(new Date(2027, 0, 15, 1, 2, 3).getTime(), now)).toBe('01:02:03');
@@ -737,6 +779,27 @@ describe('work that is not needed', () => {
     page.daemon.on('GET /config', () => new Promise(() => {}));
     await show(page, <App />);
     expect(page.daemon.requests).toEqual(['GET /info', 'GET /session', 'GET /config']);
+  });
+
+  test('the overview shows the first steps only above an empty chart', async () => {
+    const idle = { ...status, counters: { ...status.counters, queries: 0 } };
+    for (const queries of [0, 3]) {
+      page.daemon.on('GET /stats', () => ({
+        bucket_seconds: 60,
+        buckets: [{ start: 0, queries, blocked: 0, cached: 0 }],
+        top_blocked: [],
+        top_domains: [],
+        top_clients: [],
+        top_lists: [],
+      }));
+      page.daemon.on('GET /status', () => idle);
+      await show(page, <Overview />);
+      await act(() => FakeEventSource.opened.at(-1)?.send('status', idle));
+      await settle(1000);
+      expect(page.root.textContent).toContain('Blocking is on');
+      expect(page.root.textContent?.includes('No queries yet')).toBe(queries === 0);
+      await show(page, <p />);
+    }
   });
 
   test('the overview takes its status from the stream alone', async () => {

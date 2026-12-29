@@ -44,15 +44,12 @@ struct Meta {
     /// Unix seconds of the last new text, even if only comments changed.
     updated: u64,
     /// Hash of the domain rules.
-    #[serde(default)]
     version: u64,
     /// Hash of the rules for the URL engine.
-    #[serde(default)]
     url_version: u64,
     /// Size of the text.
     bytes: u64,
     /// Size of the file.
-    #[serde(default)]
     file_bytes: u64,
     domains: u64,
     skipped: u64,
@@ -83,7 +80,6 @@ type Input = (String, bool, u64);
 struct Compiled {
     file: String,
     /// [`PARSER_REVISION`] of the program that compiled it.
-    #[serde(default)]
     parser: u32,
     inputs: Vec<Input>,
     /// The next set cannot take lists from this one, see
