@@ -45,6 +45,21 @@ impl Assets {
         Self { directory }
     }
 
+    /// A file from the directory, compressed with gzip if it ends in `.gz` there.
+    /// A packed panel takes a third of the space on a router and on the way.
+    fn read(&self, name: &str) -> Option<(Bytes, bool)> {
+        let relative = Path::new(name);
+        // Only plain names: no `..`, drive letters or absolute paths.
+        if !relative.components().all(|c| matches!(c, Component::Normal(_))) {
+            return None;
+        }
+        let path = self.directory.as_ref()?.join(relative);
+        let mut packed = path.clone().into_os_string();
+        packed.push(".gz");
+        let packed = std::fs::read(packed).map(|body| (body.into(), true));
+        packed.or_else(|_| std::fs::read(path).map(|body| (body.into(), false))).ok()
+    }
+
     /// `None` means the file does not exist.
     pub fn get(&self, path: &str, accepts_gzip: bool) -> Option<Asset> {
         let name = match path.trim_start_matches('/') {
@@ -57,28 +72,21 @@ impl Assets {
             gzip,
             immutable: name.starts_with("assets/"),
         };
-        if let Some((_, compressed)) = embedded::ASSETS.iter().find(|(n, _)| *n == name) {
-            if accepts_gzip {
-                return Some(asset(Bytes::from_static(compressed), true));
-            }
-            let mut plain = Vec::new();
-            flate2::read::GzDecoder::new(*compressed).read_to_end(&mut plain).ok()?;
-            return Some(asset(plain.into(), false));
+        let found = if embedded::ASSETS.is_empty() {
+            let placeholder =
+                || (name == "index.html").then(|| (Bytes::from_static(PLACEHOLDER.as_bytes()), false));
+            self.read(name).or_else(placeholder)
+        } else {
+            let mut assets = embedded::ASSETS.iter();
+            assets.find(|(n, _)| *n == name).map(|(_, packed)| (Bytes::from_static(packed), true))
+        };
+        let (body, is_packed) = found?;
+        if !is_packed || accepts_gzip {
+            return Some(asset(body, is_packed));
         }
-        if embedded::ASSETS.is_empty() {
-            let relative = Path::new(name);
-            // Only plain names: no `..`, drive letters or absolute paths.
-            if relative.components().all(|c| matches!(c, Component::Normal(_)))
-                && let Some(directory) = &self.directory
-                && let Ok(body) = std::fs::read(directory.join(relative))
-            {
-                return Some(asset(body.into(), false));
-            }
-            if name == "index.html" {
-                return Some(asset(Bytes::from_static(PLACEHOLDER.as_bytes()), false));
-            }
-        }
-        None
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&*body).read_to_end(&mut plain).ok()?;
+        Some(asset(plain.into(), false))
     }
 }
 
@@ -95,5 +103,31 @@ mod tests {
         {
             assert!(assets.get(path, true).is_none(), "{path}");
         }
+    }
+
+    #[test]
+    fn a_directory_can_have_packed_files() {
+        // Builds with an embedded panel use no directory.
+        if !embedded::ASSETS.is_empty() {
+            return;
+        }
+        let directory = std::env::temp_dir().join(format!("tipiti-packed-panel-{}", std::process::id()));
+        std::fs::create_dir_all(directory.join("assets")).unwrap();
+        let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut packed, b"packed").unwrap();
+        std::fs::write(directory.join("assets/a.js.gz"), packed.finish().unwrap()).unwrap();
+        std::fs::write(directory.join("icon.svg"), "plain").unwrap();
+        let assets = Assets::new(Some(directory.clone()));
+        let read = |path, accepts_gzip| {
+            let asset = assets.get(path, accepts_gzip).unwrap();
+            (asset.body, asset.gzip, asset.content_type, asset.immutable)
+        };
+        let (packed, plain) = (read("/assets/a.js", true), read("/assets/a.js", false));
+        let icon = read("/icon.svg", true);
+        std::fs::remove_dir_all(directory).unwrap();
+        let script = "text/javascript; charset=utf-8";
+        assert_eq!((&packed.0[..2], packed.1, packed.2, packed.3), (&[0x1f, 0x8b][..], true, script, true));
+        assert_eq!((&plain.0[..], plain.1, plain.2, plain.3), (&b"packed"[..], false, script, true));
+        assert_eq!((&icon.0[..], icon.1), (&b"plain"[..], false));
     }
 }

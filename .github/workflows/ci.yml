@@ -113,7 +113,8 @@ jobs:
       # The test of the service mostly waits, so it runs beside the budgets.
       - name: Budgets, and the OpenWrt service boots, upgrades, reloads and recovers
         run: |
-          packaging/openwrt/test-service.sh minimal-tipitid > service.txt 2>&1 &
+          packaging/pack-panel.sh ui/dist panel.tar.gz
+          packaging/openwrt/test-service.sh minimal-tipitid panel.tar.gz > service.txt 2>&1 &
           bench/budgets.sh target/release/tipitid minimal-tipitid target/release/examples/load
           wait $! || { cat service.txt; exit 1; }
           cat service.txt

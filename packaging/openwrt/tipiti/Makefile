@@ -1,4 +1,5 @@
-# OpenWrt package with the minimal build: DNS, lists, API and command line.
+# OpenWrt packages: "tipiti" with the minimal build (DNS, lists, API and command
+# line) and "tipiti-panel" with the control panel for it.
 # Copy this directory into package/ of an OpenWrt buildroot or SDK.
 
 include $(TOPDIR)/rules.mk
@@ -40,6 +41,33 @@ define Package/tipiti/description
   This build leaves out the proxy and the embedded control panel.
 endef
 
+define Package/tipiti-panel
+  SECTION:=net
+  CATEGORY:=Network
+  SUBMENU:=IP Addresses and Names
+  TITLE:=Control panel for Tipiti
+  URL:=https://github.com/tipiti-dev/tipiti
+  DEPENDS:=+tipiti
+  PKGARCH:=all
+endef
+
+define Package/tipiti-panel/description
+  The control panel in the browser, which the minimal build of Tipiti serves
+  once it is installed. Takes about 30 KB.
+endef
+
+# Building the panel needs Bun, which OpenWrt does not have, so it comes from the
+# release. It only has files for the browser.
+PANEL_FILE:=tipiti-panel-$(PKG_VERSION).tar.gz
+ifneq ($(CONFIG_PACKAGE_tipiti-panel),)
+  define Download/panel
+    URL:=https://github.com/tipiti-dev/tipiti/releases/download/v$(PKG_VERSION)
+    FILE:=$(PANEL_FILE)
+    HASH:=skip
+  endef
+  $(eval $(call Download,panel))
+endif
+
 define Package/tipiti/conffiles
 /etc/tipiti/tipiti.toml
 endef
@@ -58,4 +86,10 @@ define Package/tipiti/install
 	$(INSTALL_DATA) ./files/tipiti.keep $(1)/lib/upgrade/keep.d/tipiti
 endef
 
+define Package/tipiti-panel/install
+	$(INSTALL_DIR) $(1)/usr/share/tipiti/panel
+	$(TAR) -C $(1)/usr/share/tipiti/panel -xzf $(DL_DIR)/$(PANEL_FILE)
+endef
+
 $(eval $(call BuildPackage,tipiti))
+$(eval $(call BuildPackage,tipiti-panel))

@@ -287,6 +287,16 @@ uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5354'
 uci commit dhcp && /etc/init.d/dnsmasq restart
 ```
 
+The package `tipiti-panel` adds the control panel, which takes about 30 KB. It is then at `https://192.168.1.1:8053` with
+the address of your router, once `/etc/tipiti/tipiti.toml` lets the local network reach it:
+
+```toml
+[panel]
+bind = ["localhost", "lan"]
+```
+
+`/etc/init.d/tipitid reload` applies this, and `logread | grep setup` shows the address for the first login.
+
 For policies per device, Tipiti takes port 53 instead, and dnsmasq keeps DHCP and the names of the local network. If you
 ran the commands above, [go back](#going-back) first.
 
