@@ -22,7 +22,7 @@ use tipiti_dns::Resolver;
 use tipiti_platform::firewall::{DeviceRule, EXPIRY_SECONDS, Plan};
 use tipiti_policy::Action as PolicyAction;
 use tipiti_protocol::{
-    api::{Outcome, PassthroughPair, ProxyStatus, Reason},
+    api::{Outcome, PassthroughPair, PassthroughReason, ProxyStatus, Reason},
     config::{Config, Level},
     net::{Cidr, InterfaceAddress, canonical, is_private},
 };
@@ -269,9 +269,12 @@ struct Local {
     networks: Vec<Cidr>,
 }
 
-/// Devices and hosts that are not inspected because they refuse our certificate.
+/// Devices and hosts that are not inspected, and why.
 #[derive(Default)]
 struct Passthrough {
+    /// Those that refuse our certificate, which stops inspection and is saved,
+    /// and those whose origin asks for a client certificate, which is only for
+    /// the panel: each connection to such a host asks again.
     pairs: Vec<PassthroughPair>,
     failures: HashMap<(String, String), (u32, u64)>,
 }
@@ -304,7 +307,15 @@ impl PassthroughFile {
         tokio::task::spawn_blocking(move || {
             let _writing = lock(&this.writing);
             this.is_write_due.store(false, Ordering::Release);
-            let bytes = serde_json::to_vec(&lock(&this.current).pairs).unwrap_or_default();
+            let bytes = {
+                let current = lock(&this.current);
+                let saved: Vec<_> = current
+                    .pairs
+                    .iter()
+                    .filter(|p| p.reason == PassthroughReason::CertificateRefused)
+                    .collect();
+                serde_json::to_vec(&saved).unwrap_or_default()
+            };
             if let Err(error) = tipiti_platform::files::write_atomic(&this.path, &bytes) {
                 eprintln!("tipitid: cannot write {}: {error}", this.path.display());
             }
@@ -313,8 +324,37 @@ impl PassthroughFile {
 }
 
 impl Passthrough {
+    /// Whether connections of the pair are no longer inspected.
     fn contains(&self, device: &str, host: &str) -> bool {
-        self.pairs.iter().any(|p| p.host == host && p.device == device)
+        self.pairs.iter().any(|p| {
+            p.host == host && p.device == device && p.reason == PassthroughReason::CertificateRefused
+        })
+    }
+
+    /// Notes that the origin of a pair asks for a client certificate.
+    fn asked(&mut self, device: String, host: String, now: u64) {
+        if !self.pairs.iter().any(|p| p.host == host && p.device == device) {
+            self.add(PassthroughPair {
+                device,
+                host,
+                since: now,
+                reason: PassthroughReason::ClientCertificate,
+            });
+        }
+    }
+
+    /// Lists a pair, in place of what was known about it.
+    fn add(&mut self, pair: PassthroughPair) {
+        self.pairs.retain(|p| p.host != pair.host || p.device != pair.device);
+        // Each reason has its own limit: any site can ask for a certificate,
+        // and must not push out the pairs that have to stay uninspected.
+        let same_reason = |p: &PassthroughPair| p.reason == pair.reason;
+        if self.pairs.iter().filter(|p| same_reason(p)).count() >= MAX_PAIRS
+            && let Some(oldest) = self.pairs.iter().position(same_reason)
+        {
+            self.pairs.remove(oldest);
+        }
+        self.pairs.push(pair);
     }
 
     /// Counts a failed handshake. Returns whether this added a pair.
@@ -338,10 +378,7 @@ impl Passthrough {
             return false;
         }
         self.failures.remove(&(device.clone(), host.clone()));
-        if self.pairs.len() >= MAX_PAIRS {
-            self.pairs.remove(0);
-        }
-        self.pairs.push(PassthroughPair { device, host, since: now });
+        self.add(PassthroughPair { device, host, since: now, reason: PassthroughReason::CertificateRefused });
         true
     }
 }
@@ -706,6 +743,18 @@ impl ProxyModule {
                 if is_new {
                     self.pairs.save();
                 }
+            }
+            ToCore::CertificateAsked { client, host } => {
+                let device = self.device(client);
+                let host = tipiti_policy::normalize_host(&host);
+                lock(&self.pairs.current).asked(device, host.clone(), unix_seconds());
+                // The entry of the decision says `inspected`; this one says what
+                // happened instead.
+                let reason = Some(Reason {
+                    lists: vec!["proxy.client_certificate".into()],
+                    rule: "the site asks for a client certificate".into(),
+                });
+                self.log(client, host, ProxyKind::Tls, Outcome::Passed, 0, reason, None);
             }
             ToCore::Blocked { client, host, rule, url } => {
                 let reason = Some(Reason { lists: vec!["url".into()], rule });
@@ -1531,6 +1580,91 @@ mod tests {
         let added: Vec<bool> = [100, 100, 100 + SAME_ATTEMPT - 1].map(&mut fail).to_vec();
         assert_eq!(added, [false; 3], "whether failures within {SAME_ATTEMPT} s added a pair");
         assert!(fail(100 + SAME_ATTEMPT), "a failure of a later attempt has to add the pair");
+    }
+
+    #[test]
+    fn pairs_with_a_client_certificate_are_only_listed() {
+        let mut pairs = Passthrough::default();
+        let refuse = |pairs: &mut Passthrough, host: &str| {
+            for now in [0, SAME_ATTEMPT] {
+                pairs.failed("tv".into(), host.into(), now);
+            }
+        };
+        refuse(&mut pairs, "pinned.example");
+        pairs.asked("tv".into(), "bank.example".into(), 1);
+        pairs.asked("tv".into(), "bank.example".into(), 2);
+        assert!(!pairs.contains("tv", "bank.example"), "the next connection has to ask again");
+        // A refused pair says more than a question for a certificate.
+        pairs.asked("tv".into(), "pinned.example".into(), 3);
+        assert!(pairs.contains("tv", "pinned.example"));
+        let listed: Vec<_> = pairs.pairs.iter().map(|p| (p.host.as_str(), p.since, p.reason)).collect();
+        assert_eq!(
+            listed,
+            [
+                ("pinned.example", SAME_ATTEMPT, PassthroughReason::CertificateRefused),
+                ("bank.example", 1, PassthroughReason::ClientCertificate),
+            ]
+        );
+        // Sites that ask cannot push out the pairs that stop inspection.
+        for n in 0..MAX_PAIRS + 5 {
+            pairs.asked("tv".into(), format!("{n}.example"), 4);
+        }
+        assert!(pairs.contains("tv", "pinned.example"), "pushed out by sites that ask for a certificate");
+        assert_eq!(pairs.pairs.len(), MAX_PAIRS + 1, "one refused and the limit of those that ask");
+        // A host that stops asking and is refused then is listed once.
+        refuse(&mut pairs, "1000.example");
+        assert!(pairs.contains("tv", "1000.example"));
+        assert_eq!(pairs.pairs.iter().filter(|p| p.host == "1000.example").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_question_for_a_client_certificate_is_logged_and_listed_but_not_saved() {
+        let directory = std::env::temp_dir().join(format!("tipitid-asked-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let config = Config::default();
+        let journal = Journal::new(directory.join("log"), &config);
+        let policy = tipiti_policy::PolicyEngine::new(&config);
+        let rules = policy.domain_rules(Arc::default());
+        let filter = tipiti_dns::Filter { policy, rules, enabled: true };
+        let resources = tipiti_dns::Resources::new(Vec::new(), tipiti_dns::Resources::public_roots());
+        let resolver = Resolver::new(&config, &resources, filter, journal.clone()).unwrap();
+        let module = ProxyModule::new(Launcher::direct(directory.join("ca")), resolver, journal, &directory);
+        let client = IpAddr::from([192, 168, 1, 9]);
+        let (outgoing, _sent) = mpsc::channel(1);
+        module.handle(ToCore::CertificateAsked { client, host: "Bank.example.".into() }, &outgoing);
+
+        let listed = module.status().passthrough.remove(0);
+        assert_eq!(
+            (listed.device.as_str(), listed.host.as_str(), listed.reason),
+            ("192.168.1.9", "bank.example", PassthroughReason::ClientCertificate)
+        );
+        let entry = module
+            .journal
+            .queries(&tipiti_api::QueryFilter { limit: 1, ..Default::default() })
+            .entries
+            .remove(0);
+        let reason = entry.reason.map(|reason| (reason.lists.join(","), reason.rule));
+        let wanted = ("proxy.client_certificate".into(), "the site asks for a client certificate".into());
+        assert_eq!(
+            (entry.domain.as_str(), entry.outcome, reason),
+            ("bank.example", Outcome::Passed, Some(wanted))
+        );
+
+        // A refusal saves the file, which must not take this pair along.
+        for now in [0, SAME_ATTEMPT] {
+            lock(&module.pairs.current).failed("tv".into(), "pinned.example".into(), now);
+        }
+        module.pairs.save();
+        let saved = || lock(&PassthroughFile::open(directory.join("passthrough.json")).current).pairs.clone();
+        for _ in 0..500 {
+            if !saved().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let saved: Vec<_> = saved().into_iter().map(|p| p.host).collect();
+        assert_eq!(saved, ["pinned.example"], "hosts in the file");
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     /// One thread runs DNS and this, so waiting for the disk would stop both.

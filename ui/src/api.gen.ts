@@ -322,8 +322,12 @@ export interface PassthroughPair {
   /** Device id, or the address of an unknown client. */
   device: string;
   host: string;
+  reason: PassthroughReason;
   since: number;
 }
+
+/** Why a pair is not inspected. */
+export type PassthroughReason = "certificate-refused" | "client-certificate";
 
 export interface PasswordRequest {
   current: string;
@@ -382,7 +386,7 @@ export interface ProxyStatus {
   error?: string | null;
   inspected: number;
   passed: number;
-  /** Pairs that stopped being inspected after repeated handshake failures. */
+  /** Pairs that are not inspected, and why. */
   passthrough: PassthroughPair[];
   pid: number;
   resident: number;
@@ -425,9 +429,9 @@ export interface RawConfig {
   toml: string;
 }
 
-/** Why a domain was blocked or allowed. */
+/** Why a domain was blocked or allowed, or a connection not inspected. */
 export interface Reason {
-  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains and `dns.rebind_protection` for that setting, whose `rule` is the address. */
+  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, and `proxy.client_certificate` for a connection passed through because the site asks for one. */
   lists: string[];
   rule: string;
 }

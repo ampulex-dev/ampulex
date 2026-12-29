@@ -179,10 +179,11 @@ api_types! {
         pub url: Option<String>,
     }
 
-    /// Why a domain was blocked or allowed.
+    /// Why a domain was blocked or allowed, or a connection not inspected.
     pub struct Reason {
-        /// List ids; `custom` for the user's own rules, `policy:<name>` for policy domains and
-        /// `dns.rebind_protection` for that setting, whose `rule` is the address.
+        /// List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,
+        /// `dns.rebind_protection` for that setting, whose `rule` is the address, and
+        /// `proxy.client_certificate` for a connection passed through because the site asks for one.
         pub lists: Vec<String>,
         pub rule: String,
     }
@@ -308,7 +309,7 @@ api_types! {
         pub scriptlets: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ca: Option<CaStatus>,
-        /// Pairs that stopped being inspected after repeated handshake failures.
+        /// Pairs that are not inspected, and why.
         pub passthrough: Vec<PassthroughPair>,
         pub transparent: bool,
     }
@@ -328,6 +329,7 @@ api_types! {
         pub device: String,
         pub host: String,
         pub since: u64,
+        pub reason: PassthroughReason,
     }
 
     pub struct ApiToken {
@@ -356,6 +358,16 @@ api_types! {
 }
 
 api_enums! {
+    /// Why a pair is not inspected.
+    pub enum PassthroughReason {
+        /// The client refused our certificate. Kept until inspection is tried again.
+        #[default]
+        CertificateRefused,
+        /// The site asks for a certificate that only the client has. Each connection asks
+        /// again, so this is only remembered until the daemon restarts.
+        ClientCertificate,
+    }
+
     pub enum Outcome {
         #[default]
         Forwarded,

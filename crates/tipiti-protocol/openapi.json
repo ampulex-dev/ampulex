@@ -1313,6 +1313,9 @@
           "host": {
             "type": "string"
           },
+          "reason": {
+            "$ref": "#/components/schemas/PassthroughReason"
+          },
           "since": {
             "format": "int64",
             "minimum": 0,
@@ -1322,9 +1325,18 @@
         "required": [
           "device",
           "host",
-          "since"
+          "since",
+          "reason"
         ],
         "type": "object"
+      },
+      "PassthroughReason": {
+        "description": "Why a pair is not inspected.",
+        "enum": [
+          "certificate-refused",
+          "client-certificate"
+        ],
+        "type": "string"
       },
       "PasswordRequest": {
         "properties": {
@@ -1537,7 +1549,7 @@
             "type": "integer"
           },
           "passthrough": {
-            "description": "Pairs that stopped being inspected after repeated handshake failures.",
+            "description": "Pairs that are not inspected, and why.",
             "items": {
               "$ref": "#/components/schemas/PassthroughPair"
             },
@@ -1704,10 +1716,10 @@
         "type": "object"
       },
       "Reason": {
-        "description": "Why a domain was blocked or allowed.",
+        "description": "Why a domain was blocked or allowed, or a connection not inspected.",
         "properties": {
           "lists": {
-            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains and\n`dns.rebind_protection` for that setting, whose `rule` is the address.",
+            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address, and\n`proxy.client_certificate` for a connection passed through because the site asks for one.",
             "items": {
               "type": "string"
             },
