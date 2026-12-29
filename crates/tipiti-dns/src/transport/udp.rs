@@ -162,7 +162,9 @@ mod tests {
 
     async fn received(server: &UdpSocket) -> (Vec<u8>, SocketAddr) {
         let mut buffer = [0; 512];
-        let (length, client) = server.recv_from(&mut buffer).await.unwrap();
+        // Longer than an exchange lasts, so that a test fails instead of hanging.
+        let received = tokio::time::timeout(Duration::from_secs(60), server.recv_from(&mut buffer)).await;
+        let (length, client) = received.expect("no query within 60 s").unwrap();
         (buffer[..length].to_vec(), client)
     }
 

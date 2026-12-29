@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -178,20 +178,40 @@ impl Daemon {
             ),
         )
         .unwrap();
+        let child = Self::spawn(&directory);
+        let mut daemon = Self { child, directory, dns, panel, token: String::new() };
+        daemon.wait_for_access();
+        daemon.wait("the list to compile", |d| d.api("GET", "/status", None).json()["blocked_domains"] == 1);
+        daemon
+    }
+
+    fn spawn(directory: &Path) -> Child {
         // A file cannot fill up and block the daemon as an unread pipe would.
         let output = fs::File::create(directory.join("output.txt")).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_tipitid"))
+        Command::new(env!("CARGO_BIN_EXE_tipitid"))
             .args(["--config".into(), directory.join("tipiti.toml"), "--data".into(), directory.join("data")])
             .stderr(output)
             .spawn()
-            .unwrap();
-        let mut daemon = Self { child, directory, dns, panel, token: String::new() };
-        daemon.wait("the local access file", |d| d.directory.join("data/local.json").is_file());
-        let access: Value =
-            serde_json::from_slice(&fs::read(daemon.directory.join("data/local.json")).unwrap()).unwrap();
-        daemon.token = access["token"].as_str().unwrap().into();
-        daemon.wait("the list to compile", |d| d.api("GET", "/status", None).json()["blocked_domains"] == 1);
-        daemon
+            .unwrap()
+    }
+
+    fn wait_for_access(&mut self) {
+        self.wait("the local access file", |d| d.directory.join("data/local.json").is_file());
+        let access = fs::read(self.directory.join("data/local.json")).unwrap();
+        self.token = serde_json::from_slice::<Value>(&access).unwrap()["token"].as_str().unwrap().into();
+    }
+
+    /// Ends the daemon without a warning, so that it can start again.
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // Its next start is over once this file is there again.
+        let _ = fs::remove_file(self.directory.join("data/local.json"));
+    }
+
+    fn start_again(&mut self) {
+        self.child = Self::spawn(&self.directory);
+        self.wait_for_access();
     }
 
     fn wait(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
@@ -400,24 +420,16 @@ fn login_and_browser_protections() {
     assert_eq!(http(port, "POST", &path("/setup"), &[], Some(&guess)).status, 401);
 
     // The password can also be set from the command line.
-    let _ = daemon.child.kill();
-    let _ = daemon.child.wait();
-    let data = daemon.directory.join("data");
-    let _ = fs::remove_file(data.join("local.json"));
+    daemon.kill();
     let mut command = Command::new(env!("CARGO_BIN_EXE_tipitid"))
-        .args(["--data".into(), data.clone(), "set-password".into()])
+        .args(["--data".into(), daemon.directory.join("data"), "set-password".into()])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
     command.stdin.take().unwrap().write_all(b"correct horse\n").unwrap();
     assert!(command.wait().unwrap().success());
-    daemon.child = Command::new(env!("CARGO_BIN_EXE_tipitid"))
-        .args(["--config".into(), daemon.directory.join("tipiti.toml"), "--data".into(), data])
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    daemon.wait("the restart", |d| d.directory.join("data/local.json").is_file());
+    daemon.start_again();
 
     let login = |headers: &[(&str, &str)]| http(port, "POST", &path("/login"), headers, Some(&password));
     assert_eq!(login(&[("sec-fetch-site", "cross-site")]).status, 403);
@@ -789,20 +801,10 @@ fn panel_can_require_https() {
 fn a_missing_panel_certificate_does_not_stop_dns() {
     let upstream = FakeUpstream::start();
     let mut daemon = Daemon::start(&upstream, "");
-    let _ = daemon.child.kill();
-    let _ = daemon.child.wait();
-    let data = daemon.directory.join("data");
-    let _ = fs::remove_file(data.join("local.json"));
+    daemon.kill();
     let config = daemon.config_text().replace("[panel]\n", "[panel]\ncert = 'gone.pem'\nkey = 'gone.key'\n");
     fs::write(daemon.directory.join("tipiti.toml"), config).unwrap();
-    daemon.child = Command::new(env!("CARGO_BIN_EXE_tipitid"))
-        .args(["--config".into(), daemon.directory.join("tipiti.toml"), "--data".into(), data])
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    daemon.wait("the restart", |d| d.directory.join("data/local.json").is_file());
-    let access = fs::read(daemon.directory.join("data/local.json")).unwrap();
-    daemon.token = serde_json::from_slice::<Value>(&access).unwrap()["token"].as_str().unwrap().into();
+    daemon.start_again();
     assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
     let warnings = daemon.api("GET", "/status", None).json()["warnings"].to_string();
     assert!(warnings.contains("gone.pem"), "{warnings}");
@@ -907,22 +909,14 @@ struct SlowStart {
 impl SlowStart {
     fn new(upstream: &FakeUpstream) -> Self {
         let mut daemon = Daemon::start(upstream, "");
-        let _ = daemon.child.kill();
-        let _ = daemon.child.wait();
-        let data = daemon.directory.join("data");
-        fs::remove_file(data.join("local.json")).unwrap();
+        daemon.kill();
         let (cert, key) = (daemon.directory.join("cert.pem"), daemon.directory.join("key.pem"));
         assert!(Command::new("mkfifo").arg(&cert).status().unwrap().success(), "cannot make a pipe");
         fs::write(&key, "").unwrap();
         let paths = format!("[panel]\ncert = '{}'\nkey = '{}'\n", cert.display(), key.display());
         let config = daemon.config_text().replace("[panel]\n", &paths);
         fs::write(daemon.directory.join("tipiti.toml"), config).unwrap();
-        let output = fs::File::create(daemon.directory.join("output.txt")).unwrap();
-        daemon.child = Command::new(env!("CARGO_BIN_EXE_tipitid"))
-            .args(["--config".into(), daemon.directory.join("tipiti.toml"), "--data".into(), data])
-            .stderr(output)
-            .spawn()
-            .unwrap();
+        daemon.child = Daemon::spawn(&daemon.directory);
         let (opened, is_read) = std::sync::mpsc::channel();
         // Opening to write returns once the daemon has opened the pipe to read.
         std::thread::spawn(move || opened.send(fs::OpenOptions::new().write(true).open(cert)));
