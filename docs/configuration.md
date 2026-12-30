@@ -48,6 +48,8 @@ min_ttl = 0
 max_ttl = 86400
 negative_ttl = 900
 stale = 86400
+stale_first = true
+stale_first_for = 3600
 prefetch = true
 
 [dns.block]
@@ -212,6 +214,11 @@ stays on this network, as one without a dot does unless a route names it. A name
 an answer without data instead of "no such name". Reverse lookups find the names of exact records, not of wildcards.
 A name may lead to another name with a record, over up to eight such steps. Aliases that go in a circle, and longer
 chains, give an answer without addresses.
+
+`dns.cache.stale_first` sends an address that expired at most `dns.cache.stale_first_for` seconds ago to the first client that
+asks, and refreshes it afterwards. Nobody then waits for the upstream only because a TTL ran out. When a site moves, one
+client can get its old address once more, with a TTL of 30 seconds. `dns.cache.stale` is for upstreams that are slow or
+down, and is also the upper limit here.
 
 `dns.block_ipv6` answers AAAA queries without data and removes the IPv6 hints from HTTPS and SVCB answers.
 

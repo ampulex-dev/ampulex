@@ -192,6 +192,18 @@
             "format": "int32",
             "minimum": 0,
             "type": "integer"
+          },
+          "stale_first": {
+            "default": true,
+            "description": "Answer with an address that expired a short time ago and refresh it afterwards.",
+            "type": "boolean"
+          },
+          "stale_first_for": {
+            "default": 3600,
+            "description": "The longest time since it expired for that, in seconds.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "type": "object"
@@ -310,7 +322,9 @@
                 "min_ttl": 0,
                 "negative_ttl": 900,
                 "prefetch": true,
-                "stale": 86400
+                "stale": 86400,
+                "stale_first": true,
+                "stale_first_for": 3600
               },
               "encrypted": {
                 "cert": "",
@@ -714,7 +728,9 @@
               "min_ttl": 0,
               "negative_ttl": 900,
               "prefetch": true,
-              "stale": 86400
+              "stale": 86400,
+              "stale_first": true,
+              "stale_first_for": 3600
             }
           },
           "encrypted": {

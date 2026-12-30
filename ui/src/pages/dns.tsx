@@ -93,6 +93,17 @@ export function Dns() {
             unit="s"
             help="Only while the upstream servers are slow or down. 0 turns it off."
           />
+          <Toggle
+            path="dns.cache.stale_first"
+            label="Send recently expired addresses at once"
+            help="And refresh them afterwards, so nobody waits for it. For a moment, a device may get the old address of a site that moved."
+          />
+          <Num
+            path="dns.cache.stale_first_for"
+            label="Recently means at most"
+            unit="s"
+            help="Has no effect when that is turned off."
+          />
           <Toggle path="dns.cache.prefetch" label="Refresh popular names before they expire" />
         </div>
       </Card>

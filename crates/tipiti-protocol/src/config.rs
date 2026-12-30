@@ -128,6 +128,10 @@ config_types! {
         pub negative_ttl: u32,
         /// How long an expired answer may be used while upstreams are slow or down; 0 disables it.
         pub stale: u32,
+        /// Answer with an address that expired a short time ago and refresh it afterwards.
+        pub stale_first: bool,
+        /// The longest time since it expired for that, in seconds.
+        pub stale_first_for: u32,
         /// Refresh popular names shortly before they expire.
         pub prefetch: bool,
     }
@@ -474,7 +478,15 @@ impl Default for DnsConfig {
 
 impl Default for CacheConfig {
     fn default() -> Self {
-        Self { min_ttl: 0, max_ttl: 86_400, negative_ttl: 900, stale: 86_400, prefetch: true }
+        Self {
+            min_ttl: 0,
+            max_ttl: 86_400,
+            negative_ttl: 900,
+            stale: 86_400,
+            stale_first: true,
+            stale_first_for: 3_600,
+            prefetch: true,
+        }
     }
 }
 

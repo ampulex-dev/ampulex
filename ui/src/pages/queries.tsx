@@ -9,7 +9,7 @@ import { Action, Badge, Card, Chip, Empty } from '../ui.tsx';
 export const OUTCOMES: Record<Outcome, [label: string, kind: 'good' | 'warning' | 'bad' | 'plain']> = {
   forwarded: ['Allowed', 'plain'],
   cached: ['Cached', 'plain'],
-  stale: ['Stale', 'warning'],
+  stale: ['Stale', 'plain'],
   local: ['Local', 'plain'],
   blocked: ['Blocked', 'bad'],
   failed: ['Failed', 'warning'],
