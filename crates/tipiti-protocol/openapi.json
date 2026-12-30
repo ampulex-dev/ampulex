@@ -188,7 +188,7 @@
           },
           "stale": {
             "default": 86400,
-            "description": "How long an expired answer may be used while upstreams are slow or down; 0 disables it.",
+            "description": "How long an expired answer may be used at all; 0 disables it.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"

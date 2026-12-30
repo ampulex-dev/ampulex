@@ -126,7 +126,7 @@ config_types! {
         pub max_ttl: u32,
         /// Upper bound for "does not exist" answers.
         pub negative_ttl: u32,
-        /// How long an expired answer may be used while upstreams are slow or down; 0 disables it.
+        /// How long an expired answer may be used at all; 0 disables it.
         pub stale: u32,
         /// Answer with an address that expired a short time ago and refresh it afterwards.
         pub stale_first: bool,

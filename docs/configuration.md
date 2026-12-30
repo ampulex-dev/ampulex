@@ -216,9 +216,12 @@ A name may lead to another name with a record, over up to eight such steps. Alia
 chains, give an answer without addresses.
 
 `dns.cache.stale_first` sends an address that expired at most `dns.cache.stale_first_for` seconds ago to the first client that
-asks, and refreshes it afterwards. Nobody then waits for the upstream only because a TTL ran out. When a site moves, one
-client can get its old address once more, with a TTL of 30 seconds. `dns.cache.stale` is for upstreams that are slow or
-down, and is also the upper limit here.
+asks, with a TTL of 30 seconds, and refreshes it afterwards. That client does not wait for the upstream only because a TTL
+ran out, but it can get the old address of a site that moved. Others wait for the refresh. So do queries for names with a
+route, names that had no IPv4 address, and records that are not for connecting, such as TXT.
+
+`dns.cache.stale` is how long an expired answer may be used at all: by everybody when the upstream takes more than 400 ms or
+is down, and first for one client as above. With `0`, neither happens.
 
 `dns.block_ipv6` answers AAAA queries without data and removes the IPv6 hints from HTTPS and SVCB answers.
 

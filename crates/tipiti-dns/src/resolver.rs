@@ -1,7 +1,7 @@
 //! The path of one query: access, local names, policy, cache, upstreams.
 
 use crate::{
-    cache::{Cache, Generation, Key, Question, RETRY_WAITING_AFTER, STALE_AFTER, STALE_TTL},
+    cache::{Cache, Generation, Key, Question, RETRY_WAITING_AFTER, Refresh, STALE_AFTER, STALE_TTL},
     health::mix,
     limiter::Limiter,
     transport::{Resources, random},
@@ -238,13 +238,17 @@ impl Settings {
 
     /// Whether an expired answer may be sent before its refresh. People wait for
     /// addresses. Whoever asks for something else, such as the TXT record of a
-    /// certificate, may wait for a change, as may one for a name that did not
-    /// exist. A name with a route often belongs to a device here, whose address
+    /// certificate, may wait for a change, as may one for a name that had no
+    /// address. Many have no IPv6 address or HTTPS record, and devices do well
+    /// without, so that answer may be sent. A name with a route often belongs to a device here, whose address
     /// changes, and its server is near.
-    fn may_be_stale_first(&self, query: &Query, code: u8) -> bool {
-        code == rcode::NOERROR
-            && matches!(query.qtype, qtype::A | qtype::AAAA | qtype::HTTPS | qtype::SVCB)
-            && self.route(query.name.as_str()).is_none()
+    fn may_be_stale_first(&self, query: &Query, code: u8, message: &[u8]) -> bool {
+        let is_useful = match query.qtype {
+            qtype::A => !wire::addresses(message).is_empty(),
+            qtype::AAAA | qtype::HTTPS | qtype::SVCB => true,
+            _ => false,
+        };
+        code == rcode::NOERROR && is_useful && self.route(query.name.as_str()).is_none()
     }
 
     /// Where to resolve a name, or `None` when it must stay on this network.
@@ -754,9 +758,10 @@ impl Resolver {
         let question = Question::new(resolved);
         let mut stale = None;
         let mut is_stale_first = false;
-        if let Some(cached) = self.cache.get(question.as_key(), settings.stale, out) {
+        let wanted = Refresh { popular: settings.prefetch, expired: settings.stale_first_for > 0 };
+        if let Some(cached) = self.cache.get(question.as_key(), settings.stale, wanted, out) {
             let Some(expired_for) = cached.expired else {
-                if cached.refresh && settings.prefetch {
+                if cached.refresh {
                     // Dropping it lets it run on its own.
                     drop(self.fly(settings, &question, || Arc::new(*resolved), asked.client, true));
                 }
@@ -774,7 +779,7 @@ impl Resolver {
             };
             is_stale_first = cached.refresh
                 && expired_for < settings.stale_first_for
-                && settings.may_be_stale_first(resolved, cached.code);
+                && settings.may_be_stale_first(resolved, cached.code, out);
             stale = Some(Landed {
                 message: out.as_slice().into(),
                 code: cached.code,
@@ -796,8 +801,9 @@ impl Resolver {
             return Step::Reply;
         }
         // A flight that is dropped goes on and refreshes the answer. Only one
-        // client gets the expired one first: until the refresh succeeds, the
-        // others wait for it, so a failed validation is not hidden from them.
+        // client gets the expired one first: until a refresh succeeds, the others
+        // wait for it as long as `finish` lets them, so that a failed validation
+        // is not hidden from them.
         let flight =
             flight.filter(|_| !is_stale_first && (!is_cached || !self.is_outage(settings, resolved)));
         let Some(flight) = flight else {
@@ -1122,9 +1128,11 @@ impl Resolver {
                 let fly = |is_cached| self.fly(settings, &question, || Arc::new(query), client, is_cached);
                 let mut message = Vec::new();
                 // Clients may need an expired answer too, so the cache has to keep it.
-                match self.cache.get(question.as_key(), settings.stale, &mut message) {
+                // The first client that asks gets it early, so leave it that.
+                let wanted = Refresh { popular: settings.prefetch, expired: false };
+                match self.cache.get(question.as_key(), settings.stale, wanted, &mut message) {
                     Some(cached) if cached.expired.is_none() => {
-                        if cached.refresh && settings.prefetch {
+                        if cached.refresh {
                             // Dropping it lets it run on its own.
                             drop(fly(true));
                         }
@@ -1533,6 +1541,48 @@ mod tests {
         assert_eq!(ask("nas.lan", qtype::A).await, (50, 300), "a name with a route");
         tokio::time::sleep(Duration::from_secs(3_600)).await;
         assert_eq!(ask("old.com", qtype::A).await, (50, 300), "expired for longer than the limit");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_else_uses_up_the_early_answer() {
+        let bench = bench(|c| {
+            c.dns.cache.stale_first = true;
+            c.dns.cache.prefetch = false;
+        });
+        bench.ask("popular.com", qtype::A).await;
+        bench.ask("server.com", qtype::A).await;
+        tokio::time::sleep(Duration::from_secs(290)).await;
+        for _ in 0..5 {
+            bench.ask("popular.com", qtype::A).await;
+        }
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        assert_eq!(bench.ask("popular.com", qtype::A).await.ttl, STALE_TTL, "popular, without prefetch");
+        bench.main.set(Behavior::Silent);
+        let server = tokio::spawn({
+            let resolver = bench.resolver.clone();
+            async move { resolver.addresses("server.com").await }
+        });
+        tokio::task::yield_now().await;
+        let started = tokio::time::Instant::now();
+        assert_eq!(bench.ask("server.com", qtype::A).await.ttl, STALE_TTL);
+        assert_eq!(started.elapsed(), Duration::ZERO, "after a lookup of the server itself");
+        server.abort();
+    }
+
+    #[test]
+    fn a_name_without_an_address_is_not_sent_early() {
+        let settings = Settings::new(&Config::default(), pools(&[]));
+        let is_early = |qtype: u16, addresses: &[IpAddr]| {
+            let query = Query::new("example.com".parse().unwrap(), qtype);
+            let mut message = Vec::new();
+            let data = LocalData::Addresses(addresses);
+            wire::write_local(&mut message, &query.encode(1, false), &query, rcode::NOERROR, data, 300, 1232);
+            settings.may_be_stale_first(&query, rcode::NOERROR, &message)
+        };
+        let address = ["192.0.2.1".parse().unwrap()];
+        assert!(is_early(qtype::A, &address));
+        assert!(!is_early(qtype::A, &[]), "it may have one now");
+        assert!(is_early(qtype::AAAA, &[]), "a name with IPv4 only");
     }
 
     #[tokio::test(start_paused = true)]
