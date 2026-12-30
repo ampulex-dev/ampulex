@@ -46,8 +46,20 @@ in the network asked for 50 popular and 50 blocked names, 400 queries per second
 | 99th percentile | 13.2 ms | 7.5 ms |
 
 AdGuard Home had run for a day and Tipiti for a minute, so the memory before the load favors Tipiti. The 99th percentile
-is names whose answer had just expired: Tipiti asks the upstream, 10 ms away, while AdGuard Home sends the expired answer
-and asks afterwards. Without a limit, Tipiti answered 6,900 queries per second from that computer, with 7.1 MiB. It was
+is names whose answer had just expired: Tipiti asked the upstream, 10 ms away, while AdGuard Home sends the expired answer
+and asks afterwards. Since #261, Tipiti does that too for the first client. The same names at 40 queries per second, closer
+to a home, for 60 seconds, twice for each:
+
+| | `stale_first` off | on |
+|---|---|---|
+| Latency, median | 0.70 ms | 0.66 ms |
+| 95th percentile | 1.02 ms | 0.82 ms |
+| 99th percentile | 14.9 ms | 0.94 ms |
+
+At 400 per second, the 99th percentile stays between 4 and 13 ms with both, because of one site whose answers may be kept for
+a second at most.
+
+Without a limit, Tipiti answered 6,900 queries per second from that computer, with 7.1 MiB. It was
 idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
 
 ## Phase 1: DNS core
