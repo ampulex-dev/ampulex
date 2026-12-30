@@ -55,8 +55,12 @@ export interface CacheConfig {
   negative_ttl: number;
   /** Refresh popular names shortly before they expire. */
   prefetch: boolean;
-  /** How long an expired answer may be used while upstreams are slow or down; 0 disables it. */
+  /** How long an expired answer may be used at all; 0 disables it. */
   stale: number;
+  /** Answer with an address that expired a short time ago and refresh it afterwards. */
+  stale_first: boolean;
+  /** The longest time since it expired for that, in seconds. */
+  stale_first_for: number;
 }
 
 /** What the installed build and platform can do. */

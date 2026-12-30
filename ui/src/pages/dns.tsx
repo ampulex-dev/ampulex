@@ -91,7 +91,18 @@ export function Dns() {
             path="dns.cache.stale"
             label="Use expired answers for"
             unit="s"
-            help="Only while the upstream servers are slow or down. 0 turns it off."
+            help="While the upstream servers are slow or down, and at most this long for the setting below. 0 turns off both."
+          />
+          <Toggle
+            path="dns.cache.stale_first"
+            label="Send recently expired addresses at once"
+            help="The first device to ask does not wait for the refresh. It may get the old address of a site that moved."
+          />
+          <Num
+            path="dns.cache.stale_first_for"
+            label="Recently means at most"
+            unit="s"
+            help="Has no effect when that is turned off."
           />
           <Toggle path="dns.cache.prefetch" label="Refresh popular names before they expire" />
         </div>

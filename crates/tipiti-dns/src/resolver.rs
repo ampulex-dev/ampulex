@@ -1,7 +1,7 @@
 //! The path of one query: access, local names, policy, cache, upstreams.
 
 use crate::{
-    cache::{Cache, Generation, Key, Question, RETRY_WAITING_AFTER, STALE_AFTER, STALE_TTL},
+    cache::{Cache, Generation, Key, Question, RETRY_WAITING_AFTER, Refresh, STALE_AFTER, STALE_TTL},
     health::mix,
     limiter::Limiter,
     transport::{Resources, random},
@@ -104,6 +104,8 @@ struct Settings {
     inflight_limit: u32,
     limits: TtlLimits,
     stale: u32,
+    /// Seconds since its expiry in which an address is sent before its refresh.
+    stale_first_for: u32,
     prefetch: bool,
     block_ipv6: bool,
     keep_browsers_local: bool,
@@ -144,6 +146,7 @@ impl Settings {
                 negative: dns.cache.negative_ttl,
             },
             stale: dns.cache.stale,
+            stale_first_for: if dns.cache.stale_first { dns.cache.stale_first_for } else { 0 },
             prefetch: dns.cache.prefetch,
             block_ipv6: dns.block_ipv6,
             keep_browsers_local: dns.keep_browsers_local,
@@ -231,6 +234,21 @@ impl Settings {
             && self.record(name).is_none()
             && self.route(name).is_none()
             && !suffixes(name).any(|suffix| self.rebind_exceptions.contains(suffix))
+    }
+
+    /// Whether an expired answer may be sent before its refresh. People wait for
+    /// addresses. Whoever asks for something else, such as the TXT record of a
+    /// certificate, may wait for a change, as may one for a name that had no
+    /// address. Many have no IPv6 address or HTTPS record, and devices do well
+    /// without, so that answer may be sent. A name with a route often belongs to a device here, whose address
+    /// changes, and its server is near.
+    fn may_be_stale_first(&self, query: &Query, code: u8, message: &[u8]) -> bool {
+        let is_useful = match query.qtype {
+            qtype::A => !wire::addresses(message).is_empty(),
+            qtype::AAAA | qtype::HTTPS | qtype::SVCB => true,
+            _ => false,
+        };
+        code == rcode::NOERROR && is_useful && self.route(query.name.as_str()).is_none()
     }
 
     /// Where to resolve a name, or `None` when it must stay on this network.
@@ -739,9 +757,11 @@ impl Resolver {
         let resolved = alias.as_ref().unwrap_or(query);
         let question = Question::new(resolved);
         let mut stale = None;
-        if let Some(cached) = self.cache.get(question.as_key(), settings.stale, out) {
-            if !cached.expired {
-                if cached.refresh && settings.prefetch {
+        let mut is_stale_first = false;
+        let wanted = Refresh { popular: settings.prefetch, expired: settings.stale_first_for > 0 };
+        if let Some(cached) = self.cache.get(question.as_key(), settings.stale, wanted, out) {
+            let Some(expired_for) = cached.expired else {
+                if cached.refresh {
                     // Dropping it lets it run on its own.
                     drop(self.fly(settings, &question, || Arc::new(*resolved), asked.client, true));
                 }
@@ -756,7 +776,10 @@ impl Resolver {
                 };
                 self.deliver(settings, filter, &asked, &delivery, out);
                 return Step::Reply;
-            }
+            };
+            is_stale_first = cached.refresh
+                && expired_for < settings.stale_first_for
+                && settings.may_be_stale_first(resolved, cached.code, out);
             stale = Some(Landed {
                 message: out.as_slice().into(),
                 code: cached.code,
@@ -777,8 +800,12 @@ impl Resolver {
             self.fail(filter, &asked, verdict, out);
             return Step::Reply;
         }
-        // A flight that is dropped goes on and refreshes the answer.
-        let flight = flight.filter(|_| !is_cached || !self.is_outage(settings, resolved));
+        // A flight that is dropped goes on and refreshes the answer. Only one
+        // client gets the expired one first: until a refresh succeeds, the others
+        // wait for it as long as `finish` lets them, so that a failed validation
+        // is not hidden from them.
+        let flight =
+            flight.filter(|_| !is_stale_first && (!is_cached || !self.is_outage(settings, resolved)));
         let Some(flight) = flight else {
             let local = settings.destination(resolved).is_none();
             if let Some(cached) = stale.filter(|_| !local) {
@@ -1101,9 +1128,11 @@ impl Resolver {
                 let fly = |is_cached| self.fly(settings, &question, || Arc::new(query), client, is_cached);
                 let mut message = Vec::new();
                 // Clients may need an expired answer too, so the cache has to keep it.
-                match self.cache.get(question.as_key(), settings.stale, &mut message) {
-                    Some(cached) if !cached.expired => {
-                        if cached.refresh && settings.prefetch {
+                // The first client that asks gets it early, so leave it that.
+                let wanted = Refresh { popular: settings.prefetch, expired: false };
+                match self.cache.get(question.as_key(), settings.stale, wanted, &mut message) {
+                    Some(cached) if cached.expired.is_none() => {
+                        if cached.refresh {
                             // Dropping it lets it run on its own.
                             drop(fly(true));
                         }
@@ -1219,6 +1248,8 @@ mod tests {
     fn bench(change: impl FnOnce(&mut Config)) -> Bench {
         let mut config = Config::default();
         config.dns.pool[1].name = "router".into();
+        // Off, so that the tests see what an expired answer waits for.
+        config.dns.cache.stale_first = false;
         change(&mut config);
         let main = FakeServer::new(1, Behavior::Reply { after_ms: 10 });
         let router = FakeServer::new(2, Behavior::Reply { after_ms: 1 });
@@ -1479,6 +1510,92 @@ mod tests {
         assert_eq!(bench.ask("example.com", qtype::A).await.ttl, 297, "the slow refresh still landed");
         bench.main.set(Behavior::Refuse);
         assert_eq!(bench.ask("unknown.com", qtype::A).await.code, rcode::SERVFAIL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recently_expired_address_is_sent_before_its_refresh() {
+        let bench = bench(|c| {
+            c.dns.cache.stale_first = true;
+            c.dns.route =
+                vec![RouteConfig { domains: vec!["lan".into()], pool: "router".into(), fallback: None }];
+        });
+        bench.main.set(Behavior::Reply { after_ms: 50 });
+        bench.router.set(Behavior::Reply { after_ms: 50 });
+        let ask = async |name: &str, qtype: u16| {
+            let started = tokio::time::Instant::now();
+            let answer = bench.ask(name, qtype).await;
+            assert_eq!(answer.code, rcode::NOERROR, "{name}");
+            (started.elapsed().as_millis(), answer.ttl)
+        };
+        for (name, qtype) in
+            [("a.com", qtype::A), ("old.com", qtype::A), ("a.com", qtype::TXT), ("nas.lan", qtype::A)]
+        {
+            ask(name, qtype).await;
+        }
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        assert_eq!(ask("a.com", qtype::A).await, (0, STALE_TTL), "the first client");
+        assert_eq!(bench.last_outcome(), Outcome::Stale);
+        assert_eq!(ask("a.com", qtype::A).await, (50, 300), "the second one, during the refresh");
+        assert_eq!(ask("a.com", qtype::A).await, (0, 300), "after the refresh");
+        assert_eq!(ask("a.com", qtype::TXT).await, (50, 300), "something else than an address");
+        assert_eq!(ask("nas.lan", qtype::A).await, (50, 300), "a name with a route");
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
+        assert_eq!(ask("old.com", qtype::A).await, (50, 300), "expired for longer than the limit");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_else_uses_up_the_early_answer() {
+        let bench = bench(|c| {
+            c.dns.cache.stale_first = true;
+            c.dns.cache.prefetch = false;
+        });
+        bench.ask("popular.com", qtype::A).await;
+        bench.ask("server.com", qtype::A).await;
+        tokio::time::sleep(Duration::from_secs(290)).await;
+        for _ in 0..5 {
+            bench.ask("popular.com", qtype::A).await;
+        }
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        assert_eq!(bench.ask("popular.com", qtype::A).await.ttl, STALE_TTL, "popular, without prefetch");
+        bench.main.set(Behavior::Silent);
+        let server = tokio::spawn({
+            let resolver = bench.resolver.clone();
+            async move { resolver.addresses("server.com").await }
+        });
+        tokio::task::yield_now().await;
+        let started = tokio::time::Instant::now();
+        assert_eq!(bench.ask("server.com", qtype::A).await.ttl, STALE_TTL);
+        assert_eq!(started.elapsed(), Duration::ZERO, "after a lookup of the server itself");
+        server.abort();
+    }
+
+    #[test]
+    fn a_name_without_an_address_is_not_sent_early() {
+        let settings = Settings::new(&Config::default(), pools(&[]));
+        let is_early = |qtype: u16, addresses: &[IpAddr]| {
+            let query = Query::new("example.com".parse().unwrap(), qtype);
+            let mut message = Vec::new();
+            let data = LocalData::Addresses(addresses);
+            wire::write_local(&mut message, &query.encode(1, false), &query, rcode::NOERROR, data, 300, 1232);
+            settings.may_be_stale_first(&query, rcode::NOERROR, &message)
+        };
+        let address = ["192.0.2.1".parse().unwrap()];
+        assert!(is_early(qtype::A, &address));
+        assert!(!is_early(qtype::A, &[]), "it may have one now");
+        assert!(is_early(qtype::AAAA, &[]), "a name with IPv4 only");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_one_client_gets_the_expired_answer_of_a_bogus_name() {
+        let bench = bench(|c| c.dns.cache.stale_first = true);
+        bench.ask("example.com", qtype::A).await;
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        bench.main.set(Behavior::Bogus);
+        assert_eq!(bench.ask("example.com", qtype::A).await.ttl, STALE_TTL);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for _ in 0..2 {
+            assert_eq!(bench.ask("example.com", qtype::A).await.code, rcode::SERVFAIL);
+        }
     }
 
     #[tokio::test(start_paused = true)]

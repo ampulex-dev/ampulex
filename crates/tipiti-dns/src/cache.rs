@@ -165,9 +165,20 @@ pub struct Cached {
     pub has_cname: bool,
     /// Seconds since it was stored.
     pub age: u32,
-    pub expired: bool,
-    /// The caller should refresh this popular entry now. Reported once.
+    /// Seconds since it expired.
+    pub expired: Option<u32>,
+    /// The caller should refresh this entry now, for a reason in [`Refresh`].
+    /// Reported once for each stored answer.
     pub refresh: bool,
+}
+
+/// What the caller wants to refresh. Without a refresh, the one report of an
+/// entry would be lost.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Refresh {
+    /// Popular entries that expire soon.
+    pub popular: bool,
+    pub expired: bool,
 }
 
 /// Which entries of the oldest segment move to the newest one.
@@ -441,15 +452,15 @@ impl Cache {
     /// Replaces the contents of `message` with the stored answer. `key` comes
     /// from a [`Question`]. `stale` is how long after expiry an answer may
     /// still be returned.
-    pub fn get(&self, key: &[u8], stale: u32, message: &mut Vec<u8>) -> Option<Cached> {
+    pub fn get(&self, key: &[u8], stale: u32, wanted: Refresh, message: &mut Vec<u8>) -> Option<Cached> {
         let hash = self.hash(key);
         let now = self.now();
         let mut shard = self.shard(hash);
         let place = shard.find(hash, key)?;
         let (mut meta, stored) = shard.entry(place)?;
         let age = now.saturating_sub(meta.stored) / 10;
-        let expired = age >= meta.ttl;
-        if expired && age - meta.ttl >= stale {
+        let expired = age.checked_sub(meta.ttl);
+        if expired.is_some_and(|since| since >= stale) {
             shard.remove(hash, place);
             return None;
         }
@@ -457,7 +468,11 @@ impl Cache {
         message.extend_from_slice(stored);
         let hits = (meta.hits() + 1).min(MAX_HITS);
         let nearly_expired = meta.ttl >= 10 && meta.ttl - age.min(meta.ttl) <= meta.ttl / 10;
-        let refresh = !expired && nearly_expired && hits >= POPULAR && meta.state & REFRESHING == 0;
+        let is_due = match expired {
+            Some(_) => wanted.expired,
+            None => wanted.popular && nearly_expired && hits >= POPULAR,
+        };
+        let refresh = is_due && meta.state & REFRESHING == 0;
         let marks = VISITED | if refresh { REFRESHING } else { 0 };
         meta.state = meta.state & (REFRESHING | HAS_CNAME) | marks | hits << HITS_SHIFT;
         shard.write(place, meta, None);
@@ -553,7 +568,7 @@ mod tests {
     }
 
     fn get(cache: &Cache, name: &str, stale: u32) -> Option<Cached> {
-        cache.get(question(name).as_key(), stale, &mut Vec::new())
+        cache.get(question(name).as_key(), stale, Refresh { popular: true, expired: true }, &mut Vec::new())
     }
 
     /// Walks through all segments and compares them with the books.
@@ -627,7 +642,8 @@ mod tests {
         }
         for (size, query) in queries.iter().enumerate() {
             let mut message = Vec::new();
-            let cached = cache.get(Question::new(query).as_key(), 0, &mut message).unwrap();
+            let cached =
+                cache.get(Question::new(query).as_key(), 0, Refresh::default(), &mut message).unwrap();
             assert_eq!((message, cached.code), (answer("a.com", 60, 50 + size).message.to_vec(), size as u8));
         }
     }
@@ -649,9 +665,11 @@ mod tests {
         store(&cache, "a.com", &answer("a.com", 60, 50));
         tokio::time::advance(Duration::from_secs(30)).await;
         let hit = get(&cache, "a.com", 100).unwrap();
-        assert_eq!((hit.age, hit.expired), (30, false));
+        assert_eq!((hit.age, hit.expired), (30, None));
         tokio::time::advance(Duration::from_secs(40)).await;
-        assert!(get(&cache, "a.com", 100).unwrap().expired);
+        let hit = get(&cache, "a.com", 100).unwrap();
+        assert_eq!((hit.expired, hit.refresh), (Some(10), true));
+        assert!(!get(&cache, "a.com", 100).unwrap().refresh, "reported twice");
         tokio::time::advance(Duration::from_secs(90)).await;
         assert!(get(&cache, "a.com", 100).is_none());
         assert_eq!(cache.used_bytes(), 0);
@@ -675,7 +693,7 @@ mod tests {
         Arc::make_mut(&mut shouted.message)[HEADER + 1] = b'A';
         store(&cache, "a.com", &shouted);
         let mut message = b"left from the last query".to_vec();
-        cache.get(question("a.com").as_key(), 0, &mut message).unwrap();
+        cache.get(question("a.com").as_key(), 0, Refresh::default(), &mut message).unwrap();
         assert_eq!(message, *answer("a.com", 60, 50).message);
     }
 
@@ -760,7 +778,7 @@ mod tests {
                 latest.insert(name, new.message);
             } else {
                 let mut message = Vec::new();
-                if cache.get(question(&name).as_key(), 0, &mut message).is_some() {
+                if cache.get(question(&name).as_key(), 0, Refresh::default(), &mut message).is_some() {
                     found += 1;
                     assert_eq!(message, *latest[&name], "message of {name} in round {round}");
                 }

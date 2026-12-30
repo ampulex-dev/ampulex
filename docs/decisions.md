@@ -23,6 +23,10 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 - **SERVFAIL** gives way to an expired answer, as when no upstream can be reached. First, the upstreams that sent it are
   asked again without validation, because many do not say why they fail. If one then has an answer, its validation failed,
   and the expired answer stays unused.
+- **A recently expired address** is sent at once and refreshed afterwards (`dns.cache.stale_first`), so that the first
+  client after a TTL ran out does not wait for the upstream. Only one client gets it, with a TTL of 30 seconds. The others
+  wait for the refresh, up to the 400 ms after which every expired answer is used, so they notice a validation that fails
+  now. Names with a route, names that had no IPv4 address and records such as TXT always wait.
 - **Failures are remembered** for 5 seconds (RFC 9520), so that a name that cannot be resolved does not reach the upstreams
   with every retry. Only a name without an expired answer is affected, and not one that no upstream replied for.
 - **A clock that is behind** does not stop encrypted upstreams or list downloads. Routers and small boards start with an old
