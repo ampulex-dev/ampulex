@@ -3,12 +3,12 @@
 State of the acceptance criteria of the plan, with the evidence for each. A criterion is checked only when a test covers it
 or a measurement is recorded here. The open ones need hardware, devices or time that no automated test provides.
 
-Measured on 2026-12-24, and the table of phase 0 on 2026-12-28. "CI" means GitHub's x86-64 and ARM64 Linux runners; ARM64 there is a server, not a router.
+Measured on 2026-12-24, the first table of phase 0 on 2026-12-28, and the router on 2026-12-30. "CI" means GitHub's x86-64 and ARM64 Linux runners; ARM64 there is a server, not a router.
 
 ## Phase 0: assumptions
 
-- [ ] RAM, CPU, latency and size on a real ARM64 router. *Open: needs the router.* On x86-64 and ARM64 servers, see below.
-- [ ] AdGuard Home on the same hardware. Done on x86-64, see [comparison.md](comparison.md). *Open on a router.*
+- [x] RAM, CPU, latency and size on a real ARM64 router, see [below](#on-a-router).
+- [x] AdGuard Home on the same hardware: on x86-64 in [comparison.md](comparison.md), on the router [below](#on-a-router).
 - [x] The proxy tried on 50 real sites (`bench/sites.sh`). 47 answered with the same status as without it. The other three
   (`nytimes.com`, `theguardian.com`, `amazon.com`) treat `curl` as a bot and gave the *fuller* page through Tipiti. Two
   sites were also loaded in Chromium: elements were hidden and scriptlets ran, also under GitHub's strict content policy.
@@ -29,6 +29,26 @@ Measured on 2026-12-24, and the table of phase 0 on 2026-12-28. "CI" means GitHu
 The ARM64 runners are of two kinds, one twice as fast as the other; the latency is from the slower one.
 
 [comparison.md](comparison.md) has the numbers of AdGuard Home, Pi-hole, Blocky and other filtering proxies.
+
+### On a router
+
+The OpenWrt package beside the AdGuard Home 1.0.1 that already served a home, on a router with two Cortex-A53 and 256 MB (MediaTek
+Filogic, OpenWrt 25.12.5). Both had the AdGuard DNS list; AdGuard Home had two more with 1,500 lines together. A computer
+in the network asked for 50 popular and 50 blocked names, 400 queries per second for 20 seconds, twice for each:
+
+| | Tipiti | AdGuard Home |
+|---|---|---|
+| Resident memory before the load | 6.5 MiB | 77 MiB |
+| Resident memory under load | 6.7 MiB | 111 MiB |
+| CPU for each query | 0.23 ms | 1.17 ms |
+| Latency, median | 0.57 ms | 1.27 ms |
+| 95th percentile | 0.97 ms | 1.69 ms |
+| 99th percentile | 13.2 ms | 7.5 ms |
+
+AdGuard Home had run for a day and Tipiti for a minute, so the memory before the load favors Tipiti. The 99th percentile
+is names whose answer had just expired: Tipiti asks the upstream, 10 ms away, while AdGuard Home sends the expired answer
+and asks afterwards. Without a limit, Tipiti answered 6,900 queries per second from that computer, with 7.1 MiB. It was
+idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
 
 ## Phase 1: DNS core
 
@@ -53,12 +73,11 @@ The ARM64 runners are of two kinds, one twice as fast as the other; the latency 
   queue and slot counter.
 - [x] The panel works without internet access: its content policy forbids every external request, and a test compares the
   settings with the controls.
-- [ ] OpenWrt minimal installs, upgrades and uninstalls on reference hardware. *Open: needs the router.* Without it: the
-  OpenWrt 25.12.7 SDK builds the package for `aarch64_cortex-a53` (2.4 MB). In an emulated ARM64 OpenWrt 25.12 it installs,
-  serves, upgrades with settings and data kept, and uninstalls. `packaging/openwrt/test-service.sh` checks boot, upgrade,
-  new settings, crash, stop, what `sysupgrade` keeps and the dnsmasq commands of the guide in an OpenWrt container in CI.
-  These trials found that the service did not start at boot and that an upgrade left the old program running; both are
-  fixed.
+- [x] OpenWrt minimal installs, upgrades and uninstalls on reference hardware. On the router [above](#on-a-router), the
+  packages installed in 2 seconds, came back after a crash, kept settings over an upgrade and started the new program.
+  After removing them and the leftovers that the guide names, every file of the system was as before. Not tried there: a
+  reboot, `sysupgrade`, and Tipiti on port 53. `packaging/openwrt/test-service.sh` checks boot, upgrade, new settings,
+  crash, stop, what `sysupgrade` keeps and the dnsmasq commands of the guide in an OpenWrt container in CI.
 - [x] All three budget scenarios pass in CI.
 
 ## Phase 3: explicit proxy and CA
