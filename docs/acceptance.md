@@ -38,10 +38,11 @@ The ARM64 runners are of two kinds, one twice as fast as the other; the latency 
 - [x] NXDOMAIN never triggers fallback and `fallback = "none"` never leaks: `negative_answers_never_trigger_fallback`,
   `fallback_follows_pool_route_and_never_leaks`.
 - [x] Queries from other networks are refused: `clients_outside_allowed_networks_are_refused`.
-- [ ] 24-hour soak. *Open: passed on the build of December 24, to be repeated on the release candidate*, because the
-  filter, the log and the proxy changed since (#20 to #35). That run had 1,440 rounds of 58 seconds, 23 h 46 min in
-  total, with 386 million queries and 200,000 new names per round (`bench/soak.sh`): no query lost or failed, 24
-  descriptors in every round, memory between 14.9 and 26.9 MiB, 24.7 MiB after the first tenth and 14.9 MiB at the end.
+- [x] 24-hour soak with the static x86-64 release build of December 29 (`bench/soak.sh`, four processors): 1,440 rounds of
+  58 seconds, 23 h 16 min in total, with about 600 million queries and 200,000 new names per round. No query was lost or
+  failed, 25 descriptors in every round, memory between 16.8 and 18.7 MiB, 18.5 MiB after the first tenth and
+  16.9 MiB at the end. The rate fell from 8,200 to about 7,000 queries per second after the first hour; a fresh daemon
+  started after the run was no faster, so the machine had slowed down, not the daemon.
 
 ## Phase 2: filtering, API and panel
 
