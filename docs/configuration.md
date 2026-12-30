@@ -367,6 +367,9 @@ uci del_list dhcp.lan.dhcp_option='6,0.0.0.0'
 uci commit dhcp && /etc/init.d/dnsmasq restart
 ```
 
+Removing the package leaves the settings, the password and the lists. `rm -r /etc/tipiti /var/lib/tipiti` deletes them. The
+user `tipiti` also stays, as with every package of OpenWrt.
+
 ## Lists, policies and devices
 
 List URLs are `https://`, `http://` or a file path. `kind = "allow"` makes a list of exceptions. A user and password in
