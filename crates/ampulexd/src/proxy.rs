@@ -819,7 +819,7 @@ impl ProxyModule {
         let host = ampulex_policy::normalize_host(host);
         let filter = self.resolver.filter();
         let who = self.resolver.identify(client);
-        let mut verdict = self.resolver.decide(&filter, who, host.as_bytes());
+        let mut verdict = self.resolver.decide_host(&filter, who, &host);
         let failed_before = lock(&self.pairs.current).contains(&self.device(client), &host);
         let is_off = !filter.enabled || self.resolver.paused_seconds() > 0;
         let mut action = if resolve && verdict.is_blocked() {
@@ -1754,15 +1754,38 @@ mod tests {
 
     /// A module with the default configuration that keeps its files in `directory`.
     fn module_in(directory: &Path) -> Arc<ProxyModule> {
+        module_with(directory, &Config::default())
+    }
+
+    fn module_with(directory: &Path, config: &Config) -> Arc<ProxyModule> {
         std::fs::create_dir_all(directory).unwrap();
-        let config = Config::default();
-        let journal = Journal::new(directory.join("log"), &config);
-        let policy = ampulex_policy::PolicyEngine::new(&config);
+        let journal = Journal::new(directory.join("log"), config);
+        let policy = ampulex_policy::PolicyEngine::new(config);
         let rules = policy.domain_rules(Arc::default());
         let filter = ampulex_dns::Filter { policy, rules, enabled: true };
         let resources = ampulex_dns::Resources::new(Vec::new(), ampulex_dns::Resources::public_roots());
-        let resolver = Resolver::new(&config, &resources, filter, journal.clone()).unwrap();
+        let resolver = Resolver::new(config, &resources, filter, journal.clone()).unwrap();
         ProxyModule::new(Launcher::direct(directory.join("ca")), resolver, journal, directory)
+    }
+
+    /// DNS answers a name with a record before it asks the rules.
+    #[tokio::test]
+    async fn a_blocked_name_with_a_record_leads_where_the_record_says() {
+        let directory = std::env::temp_dir().join(format!("ampulexd-record-{}", std::process::id()));
+        let mut config = Config::default();
+        config.filter.rules = vec!["||ads.com^".into()];
+        config.dns.record = vec![ampulex_protocol::config::RecordConfig {
+            name: "own.ads.com".into(),
+            value: "93.184.215.14".into(),
+            ttl: 60,
+        }];
+        let module = module_with(&directory, &config);
+        let client = IpAddr::from([192, 168, 1, 9]);
+        let own = module.decide(client, "own.ads.com", true, false, true).await;
+        assert_eq!((own.action, own.addresses), (Action::Pass, vec!["93.184.215.14".parse().unwrap()]));
+        let other = module.decide(client, "other.ads.com", true, false, true).await;
+        assert_eq!((other.action, other.addresses), (Action::Block, vec![]));
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[tokio::test]
