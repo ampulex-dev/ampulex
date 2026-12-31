@@ -80,6 +80,16 @@ pub struct Panel<B> {
     per_client: Mutex<HashMap<IpAddr, usize>>,
 }
 
+/// What the rules say about a request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Verdict {
+    Serve,
+    /// Plain HTTP where TLS is needed.
+    Redirect,
+    /// The client may not open the panel.
+    Refuse,
+}
+
 /// Facts about the connection a request arrived on.
 #[derive(Clone, Copy)]
 struct Connection {
@@ -118,6 +128,22 @@ impl Access {
     fn admits(&self, client: IpAddr, local: Option<IpAddr>) -> Option<bool> {
         let here = client.is_loopback() || local.is_some_and(|local| canonical(local) == client);
         (here || self.allows(client)).then_some(here)
+    }
+
+    /// What the rules say now about a request on an admitted connection. Asked
+    /// again for every request and while events flow, because the rules change
+    /// while connections stay open. `command` marks a request of the local
+    /// `ampulex` command.
+    fn judge(&self, connection: Connection, command: bool) -> Verdict {
+        if !connection.here && !self.allows(connection.client) {
+            return Verdict::Refuse;
+        }
+        let plain_will_do = match self.tls {
+            TlsMode::Off => true,
+            TlsMode::Auto => connection.here,
+            TlsMode::Required => false,
+        };
+        if connection.secure || plain_will_do || command { Verdict::Serve } else { Verdict::Redirect }
     }
 
     fn allows(&self, ip: IpAddr) -> bool {
@@ -212,29 +238,25 @@ async fn serve_connection<B: Backend>(
     if first[0] == 0x16 {
         let Some(acceptor) = access.acceptor.clone() else { return Ok(()) };
         let stream = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await??;
-        return serve_http(panel, stream, Connection { client, secure: true, here }, false).await;
+        return serve_http(panel, stream, Connection { client, secure: true, here }).await;
     }
-    let plain = match access.tls {
-        TlsMode::Off => true,
-        TlsMode::Auto => here,
-        TlsMode::Required => false,
-    };
-    serve_http(panel, stream, Connection { client, secure: false, here }, !plain).await
+    serve_http(panel, stream, Connection { client, secure: false, here }).await
 }
 
 async fn serve_http<B: Backend>(
     panel: Arc<Panel<B>>,
     stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     connection: Connection,
-    redirect: bool,
 ) -> io::Result<()> {
     pace::serve(stream, move |request| {
         let panel = panel.clone();
         async move {
-            if redirect && !is_local_command(&panel.auth, connection, request.headers()) {
-                redirect_to_https(&panel.access(), &request)
-            } else {
-                handle(&panel, connection, request).await
+            let access = panel.access();
+            let command = is_local_command(&panel.auth, connection, request.headers());
+            match access.judge(connection, command) {
+                Verdict::Serve => handle(&panel, &access, connection, request).await,
+                Verdict::Redirect => redirect_to_https(&access, &request),
+                Verdict::Refuse => refuse(),
             }
         }
     })
@@ -297,18 +319,26 @@ fn redirect_to_https(access: &Access, request: &Request<Incoming>) -> Response<B
     response
 }
 
+/// For a connection that was admitted under rules that no longer hold. A new
+/// one would not be answered at all.
+fn refuse() -> Response<Body> {
+    let mut response = failure(&ApiFailure::new(403, "this address may not open the panel; see panel.allow"));
+    response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
 async fn handle<B: Backend>(
     panel: &Arc<Panel<B>>,
+    access: &Access,
     connection: Connection,
     request: Request<Incoming>,
 ) -> Response<Body> {
-    let access = panel.access();
     let mut response = if !access.accepts_host(text_header(request.headers(), "host").unwrap_or_default()) {
         plain(StatusCode::MISDIRECTED_REQUEST, "unknown host name; add it to panel.hosts")
     } else if let Some(path) = request.uri().path().strip_prefix(API_PREFIX).map(str::to_owned) {
         let (parts, mut body) = request.into_parts();
         let request = Request::from_parts(parts, ());
-        let mut response = match api(panel, &access, connection, &path, &request, &mut body).await {
+        let mut response = match api(panel, access, connection, &path, &request, &mut body).await {
             Ok(response) => response,
             Err(error) => failure(&error),
         };
@@ -600,7 +630,9 @@ async fn api<B: Backend>(
             ok(backend.stats(minutes).await)
         }
         RouteId::Events => {
-            events(panel.clone(), identity, Wanted::parse(query_parameter(request, "only").as_deref())?)
+            let wanted = Wanted::parse(query_parameter(request, "only").as_deref())?;
+            let command = is_local_command(auth, connection, request.headers());
+            events(panel.clone(), identity, (connection, command), wanted)
         }
         RouteId::Queries => {
             let parameter = |name| query_parameter(request, name).filter(|v| !v.is_empty());
@@ -711,15 +743,23 @@ impl Wanted {
 }
 
 /// Streams log entries as they happen and a status every few seconds. Costs
-/// nothing while no panel is open. Ends with the session or token.
-fn events<B: Backend>(panel: Arc<Panel<B>>, identity: Identity, wanted: Wanted) -> Response<Body> {
+/// nothing while no panel is open. Ends with the session or token, and when the
+/// rules no longer serve its connection.
+fn events<B: Backend>(
+    panel: Arc<Panel<B>>,
+    identity: Identity,
+    (connection, command): (Connection, bool),
+    wanted: Wanted,
+) -> Response<Body> {
     let (sender, receiver) = mpsc::channel(64);
     tokio::spawn(async move {
         // The journal prepares every query for as long as someone subscribes,
         // which costs more than answering it.
         let queries = wanted.queries.then(|| panel.backend.subscribe());
         let status = || wanted.status.then(|| encode_event("status", &panel.backend.status()));
-        send_events(&sender, queries, status, || identity.is_valid(&panel.auth)).await;
+        let is_valid =
+            || identity.is_valid(&panel.auth) && panel.access().judge(connection, command) == Verdict::Serve;
+        send_events(&sender, queries, status, is_valid).await;
     });
     let mut response = Response::new(StreamBody::new(Receiver(receiver)).boxed());
     let headers = response.headers_mut();
@@ -792,12 +832,14 @@ impl<T> futures_core::Stream for Receiver<T> {
 mod tests {
     use super::*;
     use ampulex_protocol::config::Profile;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     /// What the daemon would provide. The routes under test use only this.
     #[derive(Default)]
     struct FakeBackend {
         profile_fails: bool,
+        /// Kept, so that a stream of queries stays open.
+        journal: std::sync::OnceLock<broadcast::Sender<Arc<QueryEntry>>>,
     }
 
     impl Backend for FakeBackend {
@@ -817,7 +859,7 @@ mod tests {
             unimplemented!()
         }
         fn subscribe(&self) -> broadcast::Receiver<Arc<QueryEntry>> {
-            broadcast::channel(1).1
+            self.journal.get_or_init(|| broadcast::channel(1).0).subscribe()
         }
         async fn queries(&self, _: QueryFilter) -> QueryPage {
             unimplemented!()
@@ -913,7 +955,7 @@ mod tests {
         async fn send(&self, secure: bool, here: bool, head: &str, body: &str) -> String {
             let (mut client, server) = tokio::io::duplex(1 << 16);
             let connection = Connection { client: IpAddr::from([127, 0, 0, 1]), secure, here };
-            let serving = tokio::spawn(serve_http(self.panel.clone(), server, connection, !secure));
+            let serving = tokio::spawn(serve_http(self.panel.clone(), server, connection));
             let request = format!(
                 "{head}\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\n\
                  content-length: {}\r\n\r\n{body}",
@@ -941,6 +983,28 @@ mod tests {
 
         async fn get(&self, secure: bool, path: &str, headers: &str) -> String {
             self.send(secure, true, &format!("GET {API_PREFIX}{path} HTTP/1.1{headers}"), "").await
+        }
+
+        /// Replaces the rules, as a saved configuration does.
+        fn rules(&self, tls: TlsMode, allow: &[&str]) {
+            let allow = allow.iter().map(|n| n.parse().unwrap()).collect();
+            let old = self.panel.access();
+            self.panel.set_access(Access {
+                allow,
+                on_link: Vec::new(),
+                tls,
+                acceptor: None,
+                hosts: Vec::new(),
+                session: old.session,
+            });
+        }
+
+        /// A connection that stays open for several requests.
+        fn open(&self, client: &str, secure: bool, here: bool) -> DuplexStream {
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let connection = Connection { client: client.parse().unwrap(), secure, here };
+            tokio::spawn(serve_http(self.panel.clone(), far, connection));
+            near
         }
 
         /// The `name=value` of the cookie that a login sets.
@@ -995,6 +1059,116 @@ mod tests {
         }
     }
 
+    /// Reads until `done` or until the connection closes.
+    async fn read_until(client: &mut DuplexStream, done: impl Fn(&str) -> bool) -> String {
+        let mut answer = Vec::new();
+        while !done(&String::from_utf8_lossy(&answer)) {
+            if client.read_buf(&mut answer).await.unwrap() == 0 {
+                break;
+            }
+        }
+        String::from_utf8(answer).unwrap()
+    }
+
+    /// Sends a GET request on an open connection and reads the whole answer.
+    async fn ask(client: &mut DuplexStream, path: &str, headers: &str) -> String {
+        let request = format!("GET {API_PREFIX}{path} HTTP/1.1\r\nhost: localhost{headers}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let is_whole = |answer: &str| {
+            let Some((head, body)) = answer.split_once("\r\n\r\n") else { return false };
+            let length = head.lines().find_map(|line| line.strip_prefix("content-length: "));
+            length.is_some_and(|length| body.len() >= length.parse().unwrap())
+        };
+        read_until(client, is_whole).await
+    }
+
+    #[tokio::test]
+    async fn a_client_that_is_not_allowed_any_more_is_refused_on_its_open_connection() {
+        let test = TestPanel::ready("removed-client");
+        for (client, network) in [("192.168.1.3", "192.168.1.0/24"), ("2001:db8::3", "2001:db8::/64")] {
+            test.rules(TlsMode::Off, &[network]);
+            let mut open = test.open(client, false, false);
+            let answer = ask(&mut open, "/info", "").await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{client} while allowed: {answer}");
+            test.rules(TlsMode::Off, &[]);
+            let answer = ask(&mut open, "/info", "").await;
+            assert!(
+                answer.starts_with("HTTP/1.1 403") && answer.contains("panel.allow"),
+                "{client} after its removal | expected: 403 that names panel.allow | received: {answer}"
+            );
+            assert_eq!(read_until(&mut open, |_| false).await, "", "{client}: expected the end");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_connection_is_redirected_once_tls_is_required() {
+        let test = TestPanel::ready("tls-required");
+        test.rules(TlsMode::Off, &["any"]);
+        let mut plain = test.open("192.168.1.3", false, false);
+        let mut secure = test.open("192.168.1.3", true, false);
+        let mut here = test.open("127.0.0.1", false, true);
+        let mut command = test.open("127.0.0.1", false, true);
+        for open in [&mut plain, &mut secure, &mut here, &mut command] {
+            let answer = ask(open, "/info", "").await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "before: {answer}");
+        }
+        test.rules(TlsMode::Required, &["any"]);
+        let local = format!("\r\nauthorization: Bearer {}", test.panel.auth.local_token());
+        for (who, open, headers, status) in [
+            ("a plain connection", &mut plain, "", "308"),
+            ("a TLS connection", &mut secure, "", "200"),
+            ("a browser on this machine", &mut here, "", "308"),
+            ("the command", &mut command, local.as_str(), "200"),
+        ] {
+            let answer = ask(open, "/info", headers).await;
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status}")),
+                "{who} | expected: {status} | received: {answer}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_event_stream_ends_when_its_connection_loses_access() {
+        let test = TestPanel::ready("stream-access");
+        let lifetime = Duration::from_secs(3600);
+        let session = test.panel.auth.login(IpAddr::from([127, 0, 0, 1]), PASSWORD, lifetime).unwrap();
+        let cookie = format!("\r\ncookie: ampulex_session={}", session.cookie);
+        let local = format!("\r\nauthorization: Bearer {}", test.panel.auth.local_token());
+        type Who<'a> = (&'a str, bool, &'a str);
+        let browser: Who = ("192.168.1.3", false, &cookie);
+        let command: Who = ("127.0.0.1", true, &local);
+        for (what, (client, here, headers), tls, allow, ends) in [
+            ("nothing changes", browser, TlsMode::Off, &["any"][..], false),
+            ("the address is removed", browser, TlsMode::Off, &[], true),
+            ("TLS is required", browser, TlsMode::Required, &["any"], true),
+            ("TLS is required from the command", command, TlsMode::Required, &[], false),
+        ] {
+            test.rules(TlsMode::Off, &["any"]);
+            let mut open = test.open(client, false, here);
+            let request =
+                format!("GET {API_PREFIX}/events?only=query HTTP/1.1\r\nhost: localhost{headers}\r\n\r\n");
+            open.write_all(request.as_bytes()).await.unwrap();
+            let head = read_until(&mut open, |answer| answer.contains("\r\n\r\n")).await;
+            assert!(head.contains("text/event-stream"), "{what}: {head}");
+            test.rules(tls, allow);
+            // The last chunk of a body has no bytes.
+            let rest = read_until(&mut open, |answer| answer.ends_with("0\r\n\r\n"));
+            let ended = timeout(Duration::from_secs(60), rest).await.is_ok();
+            assert_eq!(ended, ends, "{what}: expected the stream to end: {ends}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_csrf_token_is_refused_by_name() {
+        let test = TestPanel::ready("csrf-name");
+        let (cookie, _) = test.log_in(true).await;
+        let headers = format!("\r\ncookie: {cookie}\r\nx-ampulex-csrf: of-an-older-login");
+        let answer = test.post(true, "/logout", &headers, "{}").await;
+        // The panel looks for the name, to fetch the token again.
+        assert!(answer.starts_with("HTTP/1.1 403") && answer.contains("X-Ampulex-CSRF"), "{answer}");
+    }
+
     #[tokio::test]
     async fn each_scheme_has_its_cookie() {
         let test = TestPanel::ready("cookies");
@@ -1045,7 +1219,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_profile_that_cannot_be_saved_does_not_lock_out_the_first_user() {
-        let test = TestPanel::new("setup-profile", FakeBackend { profile_fails: true }, |_| {});
+        let test = TestPanel::new(
+            "setup-profile",
+            FakeBackend { profile_fails: true, ..FakeBackend::default() },
+            |_| {},
+        );
         let token = test.panel.auth.setup_token().unwrap();
         let body = format!("{{\"token\":\"{token}\",\"password\":\"{PASSWORD}\",\"profile\":\"full\"}}");
         let answer = test.post(true, "/setup", "", &body).await;

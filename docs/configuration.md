@@ -497,6 +497,9 @@ client renewed them, Ampulex loads them without a restart; if it cannot, it keep
 warning. With every setting, the `ampulex` command reaches the daemon over plain HTTP from the
 same machine; it needs the panel to be enabled.
 
+A change of `panel.allow` or `panel.tls` also counts for connections that are open: their next request is refused or sent
+to HTTPS, and live events stop within seconds.
+
 `ampulexd health` exits successfully if the running daemon answers DNS, with or without the panel. The container uses it as
 its health check. The command asks where the running daemon says in its data directory, not where the configuration file
 says, so it needs the same `--data` as the daemon.
