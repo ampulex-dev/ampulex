@@ -39,28 +39,9 @@ if (resolvers.length === 0) {
 const work = mkdtempSync(join(tmpdir(), "ampulex-sites-"));
 writeFileSync(
   join(work, "ampulex.toml"),
-  `[dns]
-bind = ["127.0.0.1"]
-port = 5453
-[[dns.pool]]
+  `${readFileSync(join(directory, "sites.toml"), "utf8")}[[dns.pool]]
 name = "main"
 upstreams = ${JSON.stringify(resolvers)}
-[panel]
-bind = ["127.0.0.1"]
-[proxy]
-enabled = true
-bind = ["127.0.0.1"]
-default_exclusions = false
-[enroll]
-bind = ["127.0.0.1"]
-[[filter.list]]
-id = "easylist"
-url = "https://easylist.to/easylist/easylist.txt"
-[[device]]
-id = "test"
-match = ["127.0.0.1"]
-policy = "default"
-level = "inspect"
 `,
 );
 const daemon = spawn(resolve(program), ["--config", "ampulex.toml", "--data", "data"], { cwd: work, stdio: "ignore" });

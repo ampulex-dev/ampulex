@@ -1,0 +1,21 @@
+# The daemon of the site checks, sites.sh and render-sites.mjs: it inspects what
+# this machine visits.
+[dns]
+bind = ["127.0.0.1"]
+port = 5453
+[panel]
+bind = ["127.0.0.1"]
+[proxy]
+enabled = true
+bind = ["127.0.0.1"]
+default_exclusions = false
+[enroll]
+bind = ["127.0.0.1"]
+[[filter.list]]
+id = "easylist"
+url = "https://easylist.to/easylist/easylist.txt"
+[[device]]
+id = "test"
+match = ["127.0.0.1"]
+policy = "default"
+level = "inspect"
