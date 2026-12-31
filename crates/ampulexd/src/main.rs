@@ -377,17 +377,41 @@ fn reload_report(result: ampulex_api::ApiResult<ampulex_protocol::api::Applied>)
     }
 }
 
-/// The root key of the CA, wherever this installation keeps it.
+/// The root key of the CA that this installation uses.
 #[cfg(feature = "proxy")]
 fn root_key(paths: &Paths) -> Result<std::path::PathBuf, String> {
-    let candidates = [true, false].map(|is_isolated| paths.proxy(is_isolated).join("root-key.pem"));
-    let found = candidates.iter().find(|path| path.is_file());
-    found.cloned().ok_or_else(|| {
-        format!(
-            "there is no root key at {} | expected: a CA, and permission to read it",
-            candidates[0].display()
-        )
-    })
+    // The proxy keeps its files beside the data directory when it has a user of
+    // its own, and inside it otherwise.
+    let [beside, inside] = [true, false].map(|is_isolated| paths.proxy(is_isolated));
+    let holds_ca = |directory: &Path| {
+        for file in ["root-cert.pem", "root-key.pem"] {
+            let file = directory.join(file);
+            // A directory that cannot be looked into may hold the CA in use.
+            if file.try_exists().map_err(|e| format!("cannot look for {}: {e}", file.display()))? {
+                return Ok::<_, String>(true);
+            }
+        }
+        Ok(false)
+    };
+    let in_beside = holds_ca(&beside)?;
+    let directory = match (in_beside, beside != inside && holds_ca(&inside)?) {
+        // One is left over from before, and nothing tells which.
+        (true, true) => {
+            return Err(format!(
+                "there is a CA in {} and in {} | expected: one. Name the directory that the daemon uses with \
+                 --proxy-data, or delete the other",
+                beside.display(),
+                inside.display()
+            ));
+        }
+        (false, true) => inside,
+        _ => beside,
+    };
+    let key = directory.join("root-key.pem");
+    if key.is_file() {
+        return Ok(key);
+    }
+    Err(format!("there is no root key at {} | expected: a CA, and permission to read it", key.display()))
 }
 
 async fn launcher(arguments: &Arguments) -> Result<Launcher, String> {
@@ -519,6 +543,57 @@ mod tests {
             });
             Self { address, thread }
         }
+    }
+
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn the_root_key_is_the_one_of_the_ca_in_use() {
+        let directory = std::env::temp_dir().join(format!("ampulexd-ca-key-{}", std::process::id()));
+        let paths = Paths {
+            config: directory.join("ampulex.toml"),
+            data: directory.join("data"),
+            panel: None,
+            proxy: None,
+            cache: None,
+        };
+        let (beside, inside) = (directory.join("data-proxy"), directory.join("data/proxy"));
+        let put = |directory: &Path, files: &[&str]| {
+            std::fs::create_dir_all(directory).unwrap();
+            for file in files {
+                std::fs::write(directory.join(file), "pem").unwrap();
+            }
+        };
+        let both = ["root-cert.pem", "root-key.pem"];
+        // Which directory holds what, and where the key in use is.
+        for (in_beside, in_inside, expected) in [
+            (&[][..], &[][..], Err("there is no root key at")),
+            (&both[..], &[][..], Ok(&beside)),
+            (&[][..], &both[..], Ok(&inside)),
+            (&both[..1], &[][..], Err("there is no root key at")),
+            (&both[..], &both[..], Err("there is a CA in")),
+            // The CA in use has its key offline, and an earlier one has not.
+            (&both[..1], &both[..], Err("there is a CA in")),
+            (&both[..], &both[..1], Err("there is a CA in")),
+        ] {
+            let _ = std::fs::remove_dir_all(&directory);
+            put(&beside, in_beside);
+            put(&inside, in_inside);
+            let found = root_key(&paths);
+            let is_expected = match (&found, expected) {
+                (Ok(found), Ok(in_use)) => *found == in_use.join("root-key.pem"),
+                (Err(error), Err(words)) => error.contains(words),
+                _ => false,
+            };
+            assert!(
+                is_expected,
+                "beside {in_beside:?}, inside {in_inside:?}: {found:?} | expected: {expected:?}"
+            );
+        }
+        // Said which, the other one does not matter.
+        let chosen = Paths { proxy: Some(inside.clone()), ..paths };
+        put(&inside, &both);
+        assert_eq!(root_key(&chosen), Ok(inside.join("root-key.pem")));
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
