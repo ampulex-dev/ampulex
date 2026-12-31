@@ -4,7 +4,7 @@ A small, self-hosted filter for a whole network. Ampulex answers DNS queries, bl
 lists, and has a control panel for every setting. An optional proxy filters connections and, on devices you choose,
 inspects HTTPS to block single URLs, hide page elements and run scriptlets.
 
-Everything is one program. DNS needs about 15 MB of memory with 200,000 blocked domains, and nothing you leave off runs.
+Everything is one program. DNS needs about 16 MiB of memory with 500,000 blocked domains, and nothing you leave off runs.
 [Compared with AdGuard Home, Pi-hole, Blocky and other proxies](docs/comparison.md), it needs the least memory and CPU in
 almost every measurement.
 
@@ -91,7 +91,7 @@ cargo build --release -p ampulexd -p ampulex-cli
 The installers take the directory with the programs: `sudo packaging/systemd/install.sh target/release`, or
 `packaging\windows\install.ps1 target\release`. The image is `docker build -f packaging/Dockerfile -t ampulex .`
 
-`cargo build --release -p ampulexd --no-default-features` leaves out the proxy, the panel and QUIC.
+`cargo build --release -p ampulexd --no-default-features` leaves out the proxy, the panel, QUIC and DNS over HTTPS.
 With `AWS_LC_SYS_NO_JITTER_ENTROPY=1` in the environment, as in the OpenWrt package, that build also starts with a tenth of
 the CPU time, see "Randomness" in the [design decisions](docs/decisions.md).
 

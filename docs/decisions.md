@@ -1,6 +1,6 @@
 # Decisions
 
-## Where the implementation differs from the first plan
+## Planned and built
 
 | Planned | Built | Reason |
 |---|---|---|
@@ -14,8 +14,8 @@
 | Argon2 for the password | PBKDF2-SHA256, 600,000 rounds | Argon2 needs tens of megabytes per login, more than the whole daemon uses. |
 | Non-root container | Root supervisor that splits into two users | One non-root user could not protect the CA key from the DNS process. `docker run --user 953` still works, without that protection. |
 
-The *Decided* items of the plan are unchanged: DNS and proxy in one product, `hedged` by default, one full build with
-runtime switches, a minimal OpenWrt build, configurable limits, and an enrollment page served by Ampulex.
+Built as decided at the start: DNS and proxy in one product, `hedged` by default, one full build with runtime switches, a
+minimal OpenWrt build, configurable limits, and an enrollment page served by Ampulex.
 
 ## Choices worth knowing
 

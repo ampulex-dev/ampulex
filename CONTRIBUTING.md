@@ -20,6 +20,7 @@ Apache-2.0. GPL code cannot move into that crate without its author's agreement.
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets
+cargo clippy -p ampulexd -p ampulex-dns --no-default-features --all-targets
 cargo test --workspace
 cd ui && bun run check && bun test
 ```
