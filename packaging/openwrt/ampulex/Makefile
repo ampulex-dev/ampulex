@@ -11,8 +11,8 @@ PKG_RELEASE:=1
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/ampulex-dev/ampulex.git
 PKG_SOURCE_VERSION:=v$(PKG_VERSION)
-# Known only once the tag exists. A feed has to put the hash here that
-# `make package/ampulex/download FIXUP=1` finds.
+# Known only once the tag exists. For a feed, `make package/ampulex/download`
+# and then `make package/ampulex/check FIXUP=1` put the hash here.
 PKG_MIRROR_HASH:=skip
 
 PKG_LICENSE:=GPL-3.0-only
@@ -35,7 +35,7 @@ define Package/ampulex
   TITLE:=Network-wide DNS filter (minimal build)
   URL:=https://github.com/ampulex-dev/ampulex
   # Ampulex counts with 64-bit atomics, which these processors do not have.
-  DEPENDS:=$(RUST_ARCH_DEPENDS) @(!mips&&!mipsel&&!powerpc) @(!arm||arm_v6||arm_v7)
+  DEPENDS:=$(RUST_ARCH_DEPENDS) @(!mips&&!mipsel&&!powerpc) @(!arm||arm_v6||arm_v6k||arm_v7)
   USERID:=ampulex=953:ampulex=953
 endef
 

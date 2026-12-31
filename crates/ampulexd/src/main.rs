@@ -127,8 +127,11 @@ fn make_absolute(paths: &mut Paths) -> Result<(), String> {
     for path in
         [Some(config), Some(data), panel.as_mut(), proxy.as_mut(), cache.as_mut()].into_iter().flatten()
     {
-        *path = std::path::absolute(&*path)
+        let absolute = std::path::absolute(&*path)
             .map_err(|e| format!("invalid path: {path:?} | expected: a file or directory ({e})"))?;
+        // Without the slash that completion puts at the end. It would lead
+        // through a link, and the directory of the CA into that of the data.
+        *path = absolute.components().collect();
     }
     Ok(())
 }
@@ -567,6 +570,11 @@ mod tests {
         for path in [Some(paths.config), Some(paths.data), paths.panel, paths.cache, paths.proxy] {
             assert_eq!(path.as_ref(), Some(&expected));
         }
+        let paths = parse(&["--data", "some/place/"]).unwrap().unwrap().paths;
+        // Equal paths can differ in the slash at the end, so this compares text.
+        assert_eq!(paths.data.as_os_str(), expected.as_os_str());
+        let ca = paths.proxy(true);
+        assert_eq!(ca.parent(), expected.parent(), "the CA in {ca:?} | expected: beside the data");
         let error = parse(&["--data", ""]).err().unwrap();
         assert!(error.contains("invalid path: \"\""), "{error}");
     }
