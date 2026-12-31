@@ -542,8 +542,8 @@ impl App {
 
         let app = self.clone();
         tokio::spawn(async move {
-            // The table is read only when a device is matched by MAC address.
-            let is_needed = || app.resolver.filter().policy.needs_mac();
+            // The table is read only when MAC addresses are of use.
+            let is_needed = || app.resolver.needs_neighbors();
             let read = || async {
                 if let Ok(table) = tokio::task::spawn_blocking(neighbors::table).await {
                     app.resolver.set_neighbors(table);

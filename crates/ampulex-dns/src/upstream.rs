@@ -301,6 +301,11 @@ impl Upstreams {
         }
     }
 
+    /// Whether a pool keeps each device on one upstream.
+    pub fn is_sticky(&self) -> bool {
+        self.pools.iter().any(|pool| pool.strategy == Strategy::Sticky)
+    }
+
     pub fn pool_index(&self, name: &str) -> Option<usize> {
         self.pools.iter().position(|p| p.name == name)
     }
