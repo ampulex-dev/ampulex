@@ -363,9 +363,15 @@ export interface PolicyConfig {
   allow: string[];
   /** Domains always blocked, with their subdomains. */
   block: string[];
+  /** Instead of `dns.block_ipv6`. */
+  block_ipv6?: boolean | null;
+  block_mode?: BlockMode | null;
+  /** Instead of `dns.block_private_relay`. */
+  block_private_relay?: boolean | null;
   blocking: boolean;
   /** List ids. Without this setting, every enabled list; if it is empty, none. */
   lists?: string[] | null;
+  log_queries?: LogMode | null;
   name: string;
 }
 

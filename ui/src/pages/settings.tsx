@@ -4,6 +4,7 @@ import { call, post, startSession } from '../api.ts';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, parseBytes } from '../format.ts';
+import { LOG_MODES } from '../options.ts';
 import { store, usePolling, useStore } from '../store.ts';
 import { Action, Card, Empty } from '../ui.tsx';
 
@@ -55,12 +56,8 @@ export function Settings() {
         <Select
           path="log.queries"
           label="Queries in the log"
-          options={[
-            ['all', 'All'],
-            ['blocked', 'Only blocked ones'],
-            ['off', 'None'],
-          ]}
-          help="Counters and charts work in every case."
+          options={LOG_MODES}
+          help="Counters and charts work in every case. A policy can have its own choice."
         />
         <div class="grid">
           <Num

@@ -721,6 +721,7 @@ fn names_left_out_of_the_log_still_count() {
         journal.proxy(ProxyEntry {
             client,
             device: None,
+            mode: LogMode::All,
             host: name.into(),
             kind: ProxyKind::Tls,
             outcome: Outcome::Passed,
@@ -767,8 +768,8 @@ fn names_left_out_of_the_log_still_count() {
         test.config.log.exclude = vec![address.into()];
         test.journal.configure(&test.config);
         let settings = lock(&test.journal.settings);
-        assert!(!settings.wants(Outcome::Passed, address), "{address} gets an entry");
-        assert!(settings.wants(Outcome::Passed, "2.0.2.1"));
+        assert!(!settings.wants(LogMode::All, Outcome::Passed, address), "{address} gets an entry");
+        assert!(settings.wants(LogMode::All, Outcome::Passed, "2.0.2.1"));
     }
 }
 
@@ -846,6 +847,7 @@ fn entries_come_back_as_they_were_reported() {
         test.journal.proxy(ProxyEntry {
             client: "10.0.0.7".parse().unwrap(),
             device: Some("phone".into()),
+            mode: LogMode::All,
             host: "site.example".into(),
             kind,
             outcome: Outcome::Passed,
@@ -1070,4 +1072,75 @@ fn a_log_of_blocked_queries_restores_no_counts() {
     journal.restore_at(RESTORED_AT);
     assert_eq!(domains_in_memory(&journal), ["ads.example"]);
     assert!(journal.stats_at(NOW, 60, || {}).buckets.iter().all(|bucket| bucket.queries == 0));
+}
+
+/// The network logs everything, one policy only what was blocked, one nothing.
+fn policies_that_log_less(config: &mut Config) {
+    use ampulex_protocol::config::{DeviceConfig, PolicyConfig};
+    for (name, mode, addresses) in [
+        ("kids", LogMode::Blocked, ["10.0.0.7", "fd00::7"]),
+        ("guests", LogMode::Off, ["10.0.0.8", "fd00::8"]),
+    ] {
+        config.policy.push(PolicyConfig { name: name.into(), log_queries: Some(mode), ..Default::default() });
+        config.device.push(DeviceConfig {
+            id: name.into(),
+            matches: addresses.map(String::from).into(),
+            policy: name.into(),
+            ..Default::default()
+        });
+    }
+}
+
+#[test]
+fn a_policy_decides_what_the_log_gets_of_its_devices() {
+    let test = TestJournal::new("policy-log", |c| {
+        policies_that_log_less(c);
+        c.log.exclude = vec!["bank.example".into()];
+    });
+    let policy = ampulex_policy::PolicyEngine::new(&test.config);
+    let filter = ampulex_dns::Filter { rules: policy.domain_rules(Arc::default()), policy, enabled: true };
+    let names = ["blocked.example", "other.example", "bank.example"];
+    for (last, expected) in
+        [(9, &["other.example", "blocked.example"][..]), (8, &[]), (7, &["blocked.example"])]
+    {
+        for client in [format!("10.0.0.{last}"), format!("fd00::{last}")] {
+            let client: IpAddr = client.parse().unwrap();
+            test.journal.clear().unwrap();
+            for name in names {
+                let outcome = if name == "other.example" { Outcome::Forwarded } else { Outcome::Blocked };
+                let name: wire::Name = name.parse().unwrap();
+                test.journal.query(&Event {
+                    client,
+                    who: filter.policy.identify(client, None),
+                    name: &name,
+                    qtype: 1,
+                    outcome,
+                    code: 0,
+                    duration: std::time::Duration::ZERO,
+                    upstream: None,
+                    verdict: ampulex_policy::Verdict::Default,
+                    matched: &name,
+                    filter: &filter,
+                });
+            }
+            assert_eq!(test.all(QueryFilter::default()), expected, "entries of {client}");
+        }
+    }
+    let counters = test.journal.counters();
+    assert_eq!((counters.queries, counters.blocked), (18, 12), "all queries count");
+}
+
+#[test]
+fn counts_come_back_only_if_every_device_is_in_the_log() {
+    let mut config = Config::default();
+    assert!(logs_everything(&config));
+    policies_that_log_less(&mut config);
+    assert!(!logs_everything(&config), "two policies log less");
+    config.device.clear();
+    assert!(logs_everything(&config), "no device uses those policies");
+    config.log.queries = LogMode::Off;
+    assert!(!logs_everything(&config), "the network logs nothing");
+    config.policy[0].name = DEFAULT_POLICY.into();
+    config.policy[0].log_queries = Some(LogMode::All);
+    assert!(logs_everything(&config), "every device uses the default policy, which logs all");
 }

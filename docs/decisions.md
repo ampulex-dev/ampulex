@@ -100,7 +100,8 @@ minimal OpenWrt build, configurable limits, and an enrollment page served by Amp
 - **The query log on disk** (`queries-*.blocks`) has the same blocks, each with its length and a checksum. Every write is a
   block of its own, so a crash costs the last one at most. An entry takes 13 to 40 bytes instead of about 214 as JSON, and
   half of what `gzip` for each write would take. After a start, the log in memory and the counts of the last day are
-  filled from these files while DNS already answers. The counts stay empty if only blocked queries are logged.
+  filled from these files while DNS already answers. The counts stay empty if the log lacks queries of any
+  device because of `log.queries` or a policy: too low for some devices would look like a quiet day.
 - **Compiled URL rules** are a memory-mapped file too. `adblock` does not check the offsets in it, and a checksum finds
   damage but no forgery, so the file is only as trustworthy as its place: a directory that only the proxy's user can enter,
   next to the CA key. The key of the file covers the lists, the user's rules, the resources, the included scriptlets and the

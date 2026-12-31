@@ -926,8 +926,20 @@ impl ProxyModule {
         let host = ampulex_policy::normalize_host(&host);
         let who = self.resolver.identify(client);
         // The name, as in the DNS entries, or the device would count as two.
-        let device = self.resolver.filter().policy.device_name(who).map(str::to_owned);
-        self.journal.proxy(ProxyEntry { client, device, host, kind, outcome, duration_us, reason, url });
+        let filter = self.resolver.filter();
+        let device = filter.policy.device_name(who).map(str::to_owned);
+        let mode = filter.policy.choices(who).log_queries;
+        self.journal.proxy(ProxyEntry {
+            client,
+            device,
+            mode,
+            host,
+            kind,
+            outcome,
+            duration_us,
+            reason,
+            url,
+        });
     }
 
     fn rules(&self, lists: &Lists, config: &Config) -> Rules {

@@ -243,8 +243,11 @@ export function Toggle(props: Common & { disabled?: boolean }) {
   );
 }
 
-export function Select(props: Common & { options: [value: string, label: string][]; empty?: string }) {
-  const value = useStore((s) => s.value<string | null>(props.path) ?? '');
+/** `empty` is the label for a setting that is not there. */
+export function Select(
+  props: Common & { options: [value: string | boolean, label: string][]; empty?: string },
+) {
+  const value = useStore((s) => String(s.value<string | boolean | null>(props.path) ?? ''));
   const { id, below } = useControl(props);
   return (
     <Field {...props} id={id}>
@@ -252,11 +255,14 @@ export function Select(props: Common & { options: [value: string, label: string]
         id={id}
         value={value}
         aria-describedby={below}
-        onChange={(e) => store.set(props.path, e.currentTarget.value === '' ? null : e.currentTarget.value)}
+        onChange={(e) => {
+          const chosen = props.options.find(([value]) => String(value) === e.currentTarget.value);
+          store.set(props.path, chosen?.[0] ?? null);
+        }}
       >
         {props.empty && <option value="">{props.empty}</option>}
         {props.options.map(([value, label]) => (
-          <option key={value} value={value}>
+          <option key={String(value)} value={String(value)}>
             {label}
           </option>
         ))}

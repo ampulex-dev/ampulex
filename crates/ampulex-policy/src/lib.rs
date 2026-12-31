@@ -4,7 +4,7 @@
 use ampulex_filter::{Compiler, DomainSet, Hit, Rule, Scope, parse_line};
 use ampulex_protocol::{
     api::Reason,
-    config::{Config, DEFAULT_POLICY, Level, ListConfig, ListKind},
+    config::{BlockMode, Config, DEFAULT_POLICY, Level, ListConfig, ListKind, LogMode, PolicyConfig},
     net::{Cidr, canonical, parse_mac},
 };
 use std::{collections::HashMap, fmt, net::IpAddr, sync::Arc};
@@ -30,6 +30,31 @@ fn suffix_set<'a>(domains: impl IntoIterator<Item = &'a str>) -> DomainSet {
     compiler.build().unwrap_or_default()
 }
 
+/// Settings of the network that a policy can have for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choices {
+    pub block_ipv6: bool,
+    pub block_mode: BlockMode,
+    pub block_private_relay: bool,
+    pub log_queries: LogMode,
+}
+
+impl Choices {
+    /// Those of `policy`, and where it has none, or without one, those of the
+    /// network.
+    fn new(config: &Config, policy: Option<&PolicyConfig>) -> Self {
+        let dns = &config.dns;
+        Self {
+            block_ipv6: policy.and_then(|p| p.block_ipv6).unwrap_or(dns.block_ipv6),
+            block_mode: policy.and_then(|p| p.block_mode).unwrap_or(dns.block.mode),
+            block_private_relay: policy
+                .and_then(|p| p.block_private_relay)
+                .unwrap_or(dns.block_private_relay),
+            log_queries: policy.and_then(|p| p.log_queries).unwrap_or(config.log.queries),
+        }
+    }
+}
+
 struct Policy {
     name: String,
     blocking: bool,
@@ -40,6 +65,7 @@ struct Policy {
     url_lists: Option<Vec<String>>,
     block: DomainSet,
     allow: DomainSet,
+    choices: Choices,
 }
 
 struct Device {
@@ -157,6 +183,7 @@ impl PolicyEngine {
                 url_lists: p.lists.as_ref().and_then(url_lists),
                 block: suffix_set(p.block.iter().map(String::as_str)),
                 allow: suffix_set(p.allow.iter().map(String::as_str)),
+                choices: Choices::new(config, Some(p)),
             })
             .collect();
         // Index 0 is always the default policy, configured or not.
@@ -171,6 +198,7 @@ impl PolicyEngine {
                     url_lists: None,
                     block: DomainSet::default(),
                     allow: DomainSet::default(),
+                    choices: Choices::new(config, None),
                 },
             ),
         }
@@ -245,6 +273,10 @@ impl PolicyEngine {
 
     pub fn policy_name(&self, client: Client) -> &str {
         &self.policies[client.policy].name
+    }
+
+    pub fn choices(&self, client: Client) -> Choices {
+        self.policies[client.policy].choices
     }
 
     /// Lists whose URL rules apply to the client; `None` means all of them.
@@ -459,6 +491,39 @@ mod tests {
         assert_eq!(decide("192.168.0.2", tablet, "a.games.com"), (true, text("policy:kids ||games.com^")));
         assert_eq!(decide("10.0.0.5", None, "ads.com"), (false, text("policy:work @@||ads.com^")));
         assert_eq!(decide("10.0.0.9", None, "ads.com"), (false, None));
+    }
+
+    #[test]
+    fn a_policy_has_the_settings_of_the_network_unless_it_has_its_own() {
+        let mut config = config();
+        config.dns.block_ipv6 = true;
+        config.dns.block.mode = BlockMode::Nodata;
+        config.log.queries = LogMode::Blocked;
+        let network = Choices {
+            block_ipv6: true,
+            block_mode: BlockMode::Nodata,
+            block_private_relay: true,
+            log_queries: LogMode::Blocked,
+        };
+        let choices = |config: &Config, address: &str| {
+            let engine = PolicyEngine::new(config);
+            engine.choices(engine.identify(ip(address), None))
+        };
+        assert_eq!(choices(&config, "10.0.0.5"), network);
+        assert_eq!(choices(&config, "192.168.0.2"), network, "without a policy named default");
+        let work = &mut config.policy[2];
+        (work.block_ipv6, work.block_private_relay) = (Some(false), Some(false));
+        (work.block_mode, work.log_queries) = (Some(BlockMode::Nxdomain), Some(LogMode::All));
+        let own = Choices {
+            block_ipv6: false,
+            block_mode: BlockMode::Nxdomain,
+            block_private_relay: false,
+            log_queries: LogMode::All,
+        };
+        assert_eq!(choices(&config, "10.0.0.5"), own);
+        assert_eq!(choices(&config, "192.168.0.2"), network);
+        config.policy[2].name = DEFAULT_POLICY.into();
+        assert_eq!(choices(&config, "192.168.0.2"), own, "the default policy");
     }
 
     #[test]
