@@ -2,7 +2,7 @@ import type { DeviceConfig, Level, PolicyConfig, SeenDevice } from '../api.gen.t
 import type { PageProps } from '../app.tsx';
 import { Lines, Select, Text } from '../fields.tsx';
 import { number, percent } from '../format.ts';
-import { store, usePolling, useStore } from '../store.ts';
+import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Ago, Card, Details, Empty } from '../ui.tsx';
 import { uniqueId } from './filters.tsx';
 
@@ -12,23 +12,15 @@ export const LEVELS: [Level, string][] = [
   ['inspect', 'Inspect HTTPS (needs the CA)'],
 ];
 
-const currentDevices = () => store.value<DeviceConfig[]>('device');
-
 function addDevice(matches: string[], name: string) {
-  const devices = currentDevices();
-  store.set('device', [
-    ...devices,
-    {
-      id: uniqueId(
-        name,
-        devices.map((d) => d.id),
-      ),
-      name,
-      match: matches,
-      policy: 'default',
-      level: null,
-    },
-  ]);
+  const taken = store.value<DeviceConfig[]>('device').map((d) => d.id);
+  store.append('device', {
+    id: uniqueId(name, taken),
+    name,
+    match: matches,
+    policy: 'default',
+    level: null,
+  });
 }
 
 export function Devices({ capabilities }: PageProps) {
@@ -79,9 +71,9 @@ function DeviceSummary({ index, seen }: { index: number; seen: SeenDevice[] | nu
 }
 
 function Device({ index, seen, proxy }: { index: number; seen: SeenDevice[] | null; proxy: boolean }) {
-  const names = useStore((s) =>
-    JSON.stringify([...new Set(['default', ...s.value<PolicyConfig[]>('policy').map((p) => p.name)])]),
-  );
+  const names = useStoreCopy((s) => [
+    ...new Set(['default', ...s.value<PolicyConfig[]>('policy').map((p) => p.name)]),
+  ]);
   const path = `device.${index}`;
   return (
     <li>
@@ -90,11 +82,7 @@ function Device({ index, seen, proxy }: { index: number; seen: SeenDevice[] | nu
         <div class="grid">
           <Text path={`${path}.name`} label="Name" />
           <Text path={`${path}.id`} label="Id" />
-          <Select
-            path={`${path}.policy`}
-            label="Policy"
-            options={(JSON.parse(names) as string[]).map((n) => [n, n])}
-          />
+          <Select path={`${path}.policy`} label="Policy" options={names.map((n) => [n, n])} />
           {proxy && (
             <Select
               path={`${path}.level`}
@@ -106,16 +94,7 @@ function Device({ index, seen, proxy }: { index: number; seen: SeenDevice[] | nu
           )}
           <Lines path={`${path}.match`} label="Addresses" placeholder={'192.168.1.20\naa:bb:cc:dd:ee:ff'} />
         </div>
-        <button
-          type="button"
-          class="danger"
-          onClick={() =>
-            store.set(
-              'device',
-              currentDevices().filter((_, n) => n !== index),
-            )
-          }
-        >
+        <button type="button" class="danger" onClick={() => store.removeAt('device', index)}>
           Remove device
         </button>
       </Details>
@@ -124,8 +103,7 @@ function Device({ index, seen, proxy }: { index: number; seen: SeenDevice[] | nu
 }
 
 function OtherClients({ seen }: { seen: SeenDevice[] | null }) {
-  const matched = useStore((s) => JSON.stringify(s.value<DeviceConfig[]>('device').flatMap((d) => d.match)));
-  const matches = new Set(JSON.parse(matched) as string[]);
+  const matches = new Set(useStoreCopy((s) => s.value<DeviceConfig[]>('device').flatMap((d) => d.match)));
   const unknown = seen?.filter((d) => !d.device && !matches.has(d.mac ?? d.address)) ?? [];
   return (
     <Card title="Other clients" help="Clients seen since the daemon started that match no device.">

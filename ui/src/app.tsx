@@ -1,7 +1,15 @@
 import type { FunctionComponent } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Capabilities, Info, Profile } from './api.gen.ts';
-import { ApiFailure, connect, post, reachability, setUnauthorizedHandler, startSession } from './api.ts';
+import {
+  ApiFailure,
+  connect,
+  messageOf,
+  post,
+  reachability,
+  setUnauthorizedHandler,
+  startSession,
+} from './api.ts';
 import { Devices } from './pages/devices.tsx';
 import { Dns } from './pages/dns.tsx';
 import { Filters } from './pages/filters.tsx';
@@ -46,7 +54,7 @@ export function App() {
       setInfo(next);
       setError(null);
     } catch (failure) {
-      setError({ message: failure instanceof Error ? failure.message : String(failure) });
+      setError({ message: messageOf(failure) });
     }
   };
   useEffect(() => {

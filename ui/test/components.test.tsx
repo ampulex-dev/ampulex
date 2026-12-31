@@ -764,6 +764,17 @@ test('password managers see the change of the password as a form', async () => {
   expect(button(page.root, 'Change password').getAttribute('type')).toBe('submit');
 });
 
+test('lists of the draft grow, shrink and toggle, and errors inside them go', () => {
+  store.issues = [{ path: 'filter.rules[0]', message: 'not a rule' }];
+  store.append('filter.rules', 'a');
+  expect(store.issues).toEqual([]);
+  store.toggle('filter.rules', 'b');
+  store.removeAt('filter.rules', 0);
+  expect(store.value<string[]>('filter.rules')).toEqual(['b']);
+  store.toggle('filter.rules', 'b');
+  expect(store.value<string[]>('filter.rules')).toEqual([]);
+});
+
 test('controls point at their help and errors', async () => {
   store.issues = [{ path: 'dns.port', message: 'in use' }];
   await show(page, <Num path="dns.port" label="Port" help="Where DNS listens." />);

@@ -2,10 +2,20 @@ import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Interface, QueryEntry } from '../src/api.gen.ts';
-import { whileVisible } from '../src/api.ts';
+import { messageOf, whileVisible } from '../src/api.ts';
 import { resolveBind } from '../src/bind.tsx';
 import { ticks } from '../src/chart.tsx';
-import { ago, bytes, duration, milliseconds, parseBytes, percent, queries } from '../src/format.ts';
+import {
+  ago,
+  bytes,
+  calendarDate,
+  clock,
+  duration,
+  milliseconds,
+  parseBytes,
+  percent,
+  queries,
+} from '../src/format.ts';
 import { fromDetail, toDetail } from '../src/pages/dns.tsx';
 import { uniqueId } from '../src/pages/filters.tsx';
 import {
@@ -101,6 +111,13 @@ test('sizes and times', () => {
   ]);
   expect([percent(0, 0), percent(1, 3), percent(1, 200)]).toEqual(['0%', '33%', '0.5%']);
   expect([ago(0), ago(1000, 1002), ago(1000, 4700)]).toEqual(['never', 'now', '1 h ago']);
+  const afternoon = new Date(2027, 0, 15, 13, 5).getTime() / 1000;
+  expect(clock(afternoon)).toBe('13:05');
+  expect(calendarDate(afternoon)).toContain('2027');
+});
+
+test('what was thrown is said by its message', () => {
+  expect([messageOf(new Error('refused')), messageOf('refused')]).toEqual(['refused', 'refused']);
 });
 
 test('chart ticks are round and cover the maximum', () => {

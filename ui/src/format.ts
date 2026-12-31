@@ -1,7 +1,18 @@
+// Formatters are built once: making them costs far more than using them.
+const COMPACT = new Intl.NumberFormat('en', { notation: 'compact' });
+const TIME = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+const CLOCK = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+const DAY = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+
 export const number = (value: number) => value.toLocaleString('en');
 
 export function compact(value: number): string {
-  return value < 10_000 ? number(value) : Intl.NumberFormat('en', { notation: 'compact' }).format(value);
+  return value < 10_000 ? number(value) : COMPACT.format(value);
 }
 
 export const queries = (count: number) => `${compact(count)} ${count === 1 ? 'query' : 'queries'}`;
@@ -49,14 +60,11 @@ export function ago(unixSeconds: number, now = Date.now() / 1000): string {
   return seconds < 5 ? 'now' : `${duration(seconds).split(' ').slice(0, 2).join(' ')} ago`;
 }
 
-// Built once: making them costs far more than using them.
-const TIME = new Intl.DateTimeFormat(undefined, {
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  hour12: false,
-});
-const DAY = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+/** A date without a time. */
+export const calendarDate = (unixSeconds: number) => new Date(unixSeconds * 1000).toLocaleDateString();
+
+/** Hours and minutes. */
+export const clock = (unixSeconds: number) => CLOCK.format(unixSeconds * 1000);
 
 /** The time of day, with the date when that is not today. */
 export function moment(unixMs: number, now = Date.now()): string {

@@ -2,7 +2,7 @@
 import { useEffect, useId, useState } from 'preact/hooks';
 import type { Interface } from './api.gen.ts';
 import { get, whileVisible } from './api.ts';
-import { describedBy } from './fields.tsx';
+import { describedBy, noteBelow } from './fields.tsx';
 import { store, useStore } from './store.ts';
 import { Chip } from './ui.tsx';
 
@@ -77,17 +77,13 @@ export function Bind(props: { path: string; label: string }) {
   const [address, setAddress] = useState('');
   const id = useId();
   const targets = useStore((s) => s.value<string[]>(props.path));
-  const toggle = (target: string) =>
-    store.set(
-      props.path,
-      targets.includes(target) ? targets.filter((t) => t !== target) : [...targets, target],
-    );
+  const toggle = (target: string) => store.toggle(props.path, target);
   const known = new Set([...CHOICES.map(([value]) => value), ...interfaces.map((i) => `if:${i.name}`)]);
   const custom = targets.filter((target) => !known.has(target));
-  const issue = useStore((s) => s.issues.find((i) => i.path.startsWith(props.path))?.message);
+  const issue = useStore((s) => s.issueWithin(props.path));
   const add = () => {
     const value = address.trim();
-    if (value && !targets.includes(value)) store.set(props.path, [...targets, value]);
+    if (value && !targets.includes(value)) store.append(props.path, value);
     setAddress('');
   };
   return (
@@ -129,11 +125,7 @@ export function Bind(props: { path: string; label: string }) {
           onKeyDown={(e) => e.key === 'Enter' && add()}
         />
       </div>
-      {issue && (
-        <p class="issue" id={`${id}-issue`}>
-          {issue}
-        </p>
-      )}
+      {noteBelow('issue', `${id}-issue`, issue)}
       <p class="help" id={`${id}-help`}>
         Listens on {resolveBind(targets, interfaces).join(', ') || 'nothing'}.
       </p>

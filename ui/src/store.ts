@@ -89,26 +89,34 @@ class Store {
   }
 
   /**
+   * {@link load} after a change that left the panel with these settings. Tells
+   * whether it moved: nothing answers here then, and the link is all that helps.
+   */
+  private async loadUnlessMoved(panel: Config['panel'] | undefined, sent?: Config | null): Promise<boolean> {
+    const moved = panelAddress(this.saved?.panel, panel);
+    try {
+      await this.load(sent);
+      return false;
+    } catch (error) {
+      if (!moved) throw error;
+      this.moved = moved;
+      return true;
+    }
+  }
+
+  /**
    * Loads what a change of the whole file left, and says what the daemon could
    * not do. Tells whether the panel is out of reach, because it moved.
    */
   private async replaced({ warnings, panel }: Applied): Promise<boolean> {
     this.warnings = saidAfterSave(warnings);
-    const moved = panelAddress(this.saved?.panel, panel);
-    try {
-      await this.load();
-      return false;
-    } catch (error) {
-      // The panel left this address, so the link is all that helps.
-      if (!moved) throw error;
-      // The change gave up what was not saved.
-      this.saved = this.saved && { ...this.saved, panel };
-      this.draft = this.saved;
-      this.resets++;
-      this.moved = moved;
-      this.changed();
-      return true;
-    }
+    if (!(await this.loadUnlessMoved(panel))) return false;
+    // The change gave up what was not saved.
+    this.saved = this.saved && { ...this.saved, panel };
+    this.draft = this.saved;
+    this.resets++;
+    this.changed();
+    return true;
   }
 
   /** Reads the file again, which may have been edited by hand, and drops the draft. */
@@ -184,6 +192,23 @@ class Store {
     this.changed();
   }
 
+  append(path: string, item: unknown) {
+    this.set(path, [...this.value<unknown[]>(path), item]);
+  }
+
+  removeAt(path: string, index: number) {
+    this.set(
+      path,
+      this.value<unknown[]>(path).filter((_, n) => n !== index),
+    );
+  }
+
+  /** Puts an item into a list, or takes it out. */
+  toggle(path: string, item: unknown) {
+    const list = this.value<unknown[]>(path);
+    this.set(path, list.includes(item) ? list.filter((other) => other !== item) : [...list, item]);
+  }
+
   discard() {
     this.draft = this.saved;
     this.resets++;
@@ -193,14 +218,14 @@ class Store {
     this.changed();
   }
 
-  /** The message for a setting, or for something inside it. */
+  /** The message for a setting itself. */
   issue(path: string): string | undefined {
     return this.issues.find(({ path: p }) => normalizePath(p) === path)?.message;
   }
 
-  /** The message for a line or an entry inside a setting. */
-  issueBelow(path: string): string | undefined {
-    return this.issues.find(({ path: p }) => normalizePath(p).startsWith(`${path}.`))?.message;
+  /** The first message for a setting or for a line or an entry inside it. */
+  issueWithin(path: string): string | undefined {
+    return this.issues.find(({ path: p }) => `${normalizePath(p)}.`.startsWith(`${path}.`))?.message;
   }
 
   /** Closes the notes about the last save. */
@@ -235,15 +260,8 @@ class Store {
     try {
       const applied = await call<Applied>('PUT', '/config', { revision: this.revision, config: sent });
       this.warnings = saidAfterSave(applied.warnings);
-      const moved = panelAddress(this.saved?.panel, sent?.panel);
-      try {
-        await this.load(sent);
-      } catch (error) {
-        // The panel left this address, so the link is all that helps.
-        if (!moved) throw error;
-        this.saved = sent;
-        this.moved = moved;
-      }
+      // What was sent is saved, also when it cannot be read back.
+      if (await this.loadUnlessMoved(sent?.panel, sent)) this.saved = sent;
       return true;
     } catch (error) {
       if (!(error instanceof ApiFailure)) throw error;
@@ -294,6 +312,14 @@ export function useStore<T>(select: (store: Store) => T): T {
     return unsubscribe;
   }, []);
   return selected;
+}
+
+/**
+ * {@link useStore} for a part that `select` builds anew each time. The component
+ * renders again only when the JSON of it changes.
+ */
+export function useStoreCopy<T>(select: (store: Store) => T): T {
+  return JSON.parse(useStore((store) => JSON.stringify(select(store)))) as T;
 }
 
 /**

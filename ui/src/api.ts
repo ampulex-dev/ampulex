@@ -12,6 +12,9 @@ export class ApiFailure extends Error {
   }
 }
 
+/** What the page says about something that was thrown. */
+export const messageOf = (failure: unknown) => (failure instanceof Error ? failure.message : String(failure));
+
 const RETRY_MS = 3000;
 
 /**

@@ -2,7 +2,7 @@
 // a table for people who cannot or prefer not to read the chart.
 import { useState } from 'preact/hooks';
 import type { Bucket } from './api.gen.ts';
-import { compact, number, percent } from './format.ts';
+import { clock, compact, number, percent } from './format.ts';
 import { useWidth } from './ui.tsx';
 
 const HEIGHT = 180;
@@ -34,8 +34,6 @@ export function QueryChart(props: { buckets: Bucket[]; bucketSeconds: number }) 
   const slot = Math.max(0, width - LEFT) / Math.max(1, buckets.length);
   const bar = Math.max(1, Math.min(24, slot - 2));
   const y = (value: number) => TOP + plot * (1 - value / top);
-  const time = (unix: number) =>
-    new Date(unix * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
   const labelEvery = Math.max(1, Math.ceil(buckets.length / Math.max(2, Math.floor(width / 110))));
   const shown = active === null ? undefined : buckets[active];
 
@@ -92,7 +90,7 @@ export function QueryChart(props: { buckets: Bucket[]; bucketSeconds: number }) 
                 )}
                 {index % labelEvery === 0 && index * slot < width - LEFT - 30 && (
                   <text class="axis" x={x} y={HEIGHT - 5}>
-                    {time(bucket.start)}
+                    {clock(bucket.start)}
                   </text>
                 )}
               </g>
@@ -106,7 +104,7 @@ export function QueryChart(props: { buckets: Bucket[]; bucketSeconds: number }) 
           style={{ left: `${LEFT + (active + 0.5) * slot}px` }}
         >
           <strong>
-            {time(shown.start)}–{time(shown.start + props.bucketSeconds)}
+            {clock(shown.start)}–{clock(shown.start + props.bucketSeconds)}
           </strong>
           <span>
             <i class="allowed" /> {number(shown.queries - shown.blocked)} allowed
@@ -131,7 +129,7 @@ export function QueryChart(props: { buckets: Bucket[]; bucketSeconds: number }) 
             <tbody>
               {buckets.map((bucket) => (
                 <tr key={bucket.start}>
-                  <td>{time(bucket.start)}</td>
+                  <td>{clock(bucket.start)}</td>
                   <td class="num">{number(bucket.queries - bucket.blocked)}</td>
                   <td class="num">{number(bucket.blocked)}</td>
                   <td class="num">{number(bucket.cached)}</td>

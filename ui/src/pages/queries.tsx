@@ -1,12 +1,12 @@
 import { Component } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CheckResult, Outcome, QueryEntry, QueryPage } from '../api.gen.ts';
-import { call, get, listen, post, whileVisible } from '../api.ts';
+import { call, get, listen, messageOf, post, whileVisible } from '../api.ts';
 import { duration, milliseconds, moment } from '../format.ts';
 import { store } from '../store.ts';
 import { Action, Badge, Card, Chip, Empty } from '../ui.tsx';
 
-export const OUTCOMES: Record<Outcome, [label: string, kind: 'good' | 'warning' | 'bad' | 'plain']> = {
+const OUTCOMES: Record<Outcome, [label: string, kind: 'good' | 'warning' | 'bad' | 'plain']> = {
   forwarded: ['Allowed', 'plain'],
   cached: ['Cached', 'plain'],
   stale: ['Stale', 'plain'],
@@ -42,7 +42,7 @@ export function withArrivals(page: QueryEntry[], shown: QueryEntry[], newestBefo
 }
 
 /** Whether a rule can express the name: one with a space, say, cannot. */
-export const isRuleName = (name: string) =>
+const isRuleName = (name: string) =>
   name.length <= 253 && /^([\w-]{1,63}\.)*[\w-]{1,63}$/.test(name) && /[a-z_-]/i.test(name);
 
 /** Adds a custom rule, replacing the opposite one for the same domain. */
@@ -442,7 +442,7 @@ function Check() {
       setError('');
     } catch (failure) {
       setResult(null);
-      setError(failure instanceof Error ? failure.message : String(failure));
+      setError(messageOf(failure));
     }
   };
   return (

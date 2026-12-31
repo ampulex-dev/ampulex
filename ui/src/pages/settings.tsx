@@ -3,7 +3,7 @@ import type { ApiToken, CreatedToken, Status } from '../api.gen.ts';
 import { call, post, startSession } from '../api.ts';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
-import { bytes, parseBytes } from '../format.ts';
+import { bytes, calendarDate, parseBytes } from '../format.ts';
 import { store, usePolling, useStore } from '../store.ts';
 import { Action, Card, Empty } from '../ui.tsx';
 
@@ -232,8 +232,7 @@ function Tokens() {
         {data?.map((token) => (
           <li key={token.id} class="row">
             <span class="grow">
-              {token.name}{' '}
-              <span class="muted">since {new Date(token.created * 1000).toLocaleDateString()}</span>
+              {token.name} <span class="muted">since {calendarDate(token.created)}</span>
             </span>
             <Action
               kind="danger"
