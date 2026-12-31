@@ -697,7 +697,8 @@ fn read_rules(
     loop {
         line.clear();
         if read_line(&mut reader, &mut line, |bytes| see(Piece::Excess(bytes)))? == 0 {
-            count.is_list = count.domains > 0 || has_other_rules && is_page != Some(true);
+            // A page can have lines that look like rules, as `.class` in a style.
+            count.is_list = is_page != Some(true) && (count.domains > 0 || has_other_rules);
             return Ok(count);
         }
         // One rule of either kind is enough, so most lines are not looked at.
@@ -1631,6 +1632,9 @@ mod tests {
             ("<!doctype html>\n||x^$script\n#a##b", false),
             ("\n \r\n\t <html>\n##.ad", false),
             ("\u{feff}<html>\n##.ad", false),
+            // Style sheets and scripts of a page have lines that look like rules.
+            ("<!doctype html>\n<style>\n.container\n</style>", false),
+            ("<html>\n||x.example^\n", false),
             (&long_page, false),
             (&format!("{spaces}\n<html>\n##.ad"), false),
         ] {
