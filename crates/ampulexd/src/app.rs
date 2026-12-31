@@ -474,6 +474,7 @@ impl App {
         self.journal.configure(config);
         let revision = new.revision();
         let restart = config.server.workers != old.config.server.workers;
+        let panel = config.panel.clone();
         let mut warnings = ignored_rules.to_vec();
         // Nothing else tells the one who saves that a certificate did not load.
         warnings.extend(read(&self.panel_problem));
@@ -481,13 +482,15 @@ impl App {
         write(&self.ignored_rules, ignored_rules);
         write(&self.document, new);
         self.configured.notify_waiters();
+        // Binding told the proxy before its rules were in place.
+        self.proxy.rules_changed.notify_one();
         // Compiles or downloads whatever the new settings need.
         self.lists.wake();
         warnings.extend(self.listener_warnings());
         if restart {
             warnings.push("server.workers takes effect after a restart".into());
         }
-        Ok(Applied { revision, warnings })
+        Ok(Applied { revision, warnings, panel })
     }
 
     /// What applying `document` needs and only takes time to make. Changes
@@ -905,7 +908,7 @@ impl Backend for App {
         };
         let filter = self.resolver.filter();
         let who = self.resolver.identify(client);
-        let verdict = self.resolver.decide(&filter, who, domain.as_bytes());
+        let verdict = self.resolver.decide_host(&filter, who, &domain);
         Ok(CheckResult {
             blocked: verdict.is_blocked(),
             policy: filter.policy.policy_name(who).into(),

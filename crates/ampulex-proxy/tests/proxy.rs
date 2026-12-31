@@ -1008,6 +1008,69 @@ async fn overlapping_rule_updates_keep_every_list_of_the_latest() {
     assert_eq!(rules, 7, "rules in use: {rules} | expected: the 7 of both lists of the latest update");
 }
 
+/// An earlier build goes on to its next set after newer rules have begun, and
+/// must not take their lists.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_build_leaves_the_lists_of_newer_rules_alone() {
+    let authority = FakeAuthority::new();
+    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let set = |inputs: &str| RuleSet { lists: 1, inputs: inputs.into(), used_by: vec![None] };
+    let begin = |generation, sets| ToProxy::BeginRules { generation, sets, resources: None };
+    let asked = async |core: &FakeCore, question: (u64, usize)| {
+        for _ in 0..400 {
+            if core.asked.lock().unwrap().contains(&question) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the proxy did not ask for {question:?} | expected: generation and set");
+    };
+    core.to_proxy.send(begin(1, vec![set("first"), set("second")])).unwrap();
+    asked(&core, (1, 0)).await;
+    // Takes long enough to build that the newer rules begin meanwhile.
+    let large = (0..20_000).map(|n| format!("/old{n}/*$script\n")).collect();
+    core.to_proxy.send(ToProxy::List { generation: 1, text: large }).unwrap();
+    core.to_proxy.send(begin(2, vec![set("newer")])).unwrap();
+    asked(&core, (2, 0)).await;
+    // The earlier build has ended by then.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let text = "/new1/*$script\n/new2/*$script\n/new3/*$script\n".into();
+    core.to_proxy.send(ToProxy::List { generation: 2, text }).unwrap();
+    core.wait("the newer rules", |r| r.rules == 3).await;
+}
+
+/// The status of `GET /` sent to `address` itself.
+async fn status_of_a_visit(address: SocketAddr) -> Option<String> {
+    let mut stream = TcpStream::connect(address).await.ok()?;
+    let request = format!("GET / HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut head = [0; 12];
+    stream.read_exact(&mut head).await.ok()?;
+    Some(String::from_utf8_lossy(&head[9..]).into_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proxy_and_the_enrollment_page_can_exchange_their_ports() {
+    let authority = FakeAuthority::new();
+    let core = FakeCore::start(&authority, &[], |_| {}).await;
+    let (proxy, enroll) = (core.proxy, core.enroll);
+    let mut settings = core.settings.clone();
+    (settings.explicit, settings.enroll, settings.proxy_port) = (vec![enroll], vec![proxy], enroll.port());
+    core.to_proxy.send(ToProxy::Configure(Box::new(settings))).unwrap();
+    // A visit of the proxy is answered with 404, the enrollment page with 200.
+    let mut found = (None, None);
+    for _ in 0..100 {
+        found = (status_of_a_visit(enroll).await, status_of_a_visit(proxy).await);
+        if found == (Some("404".into()), Some("200".into())) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let failures = core.report.lock().unwrap().failures.clone();
+    assert_eq!(found, (Some("404".into()), Some("200".into())), "failures: {failures:?}");
+    assert_eq!(failures, Vec::<String>::new());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn saved_rules_replace_the_transfer_until_an_input_changes() {
     let authority = FakeAuthority::new();

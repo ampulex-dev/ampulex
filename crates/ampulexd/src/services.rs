@@ -11,7 +11,7 @@ use ampulex_dns::{
 };
 use ampulex_platform::{
     interfaces,
-    listen::{BindFailure, Listeners},
+    listen::{BindFailure, Listeners, release_claimed},
 };
 use ampulex_protocol::{
     api::ListenerStatus,
@@ -133,15 +133,14 @@ impl Services {
         certificate: &Arc<Certificate>,
         panel: &Arc<Panel<App>>,
     ) -> (Vec<ListenerStatus>, Vec<Unbound>) {
-        // A port can pass from one service to another in one change, so those
-        // that give one up stop first.
-        let wanted = [&plan.dns, &plan.tls, &plan.https, &plan.panel].map(|target| &target.addresses);
-        let holders = [&mut self.tcp, &mut self.tls, &mut self.https, &mut self.panel];
-        for (n, listeners) in holders.into_iter().enumerate() {
-            let others = wanted.iter().enumerate().filter(|(other, _)| *other != n);
-            let claimed: Vec<_> = others.flat_map(|(_, addresses)| addresses.iter().copied()).collect();
-            listeners.release(wanted[n], &claimed).await;
-        }
+        // A port can pass from one service to another in one change.
+        release_claimed([
+            (&mut self.tcp, &plan.dns.addresses),
+            (&mut self.tls, &plan.tls.addresses),
+            (&mut self.https, &plan.https.addresses),
+            (&mut self.panel, &plan.panel.addresses),
+        ])
+        .await;
         let udp = self.udp.apply(&plan.dns.addresses, |a| serve_udp(resolver.clone(), a)).await;
         let tcp =
             self.tcp.apply(&plan.dns.addresses, |a| serve_tcp(resolver.clone(), slots.clone(), a)).await;

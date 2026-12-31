@@ -13,4 +13,4 @@ rcgen.workspace = true
 rustls.workspace = true
 time.workspace = true
 ampulex-platform.workspace = true
-x509-parser.workspace = true
+x509-parser = { workspace = true, features = ["verify-aws"] }

@@ -1,5 +1,6 @@
 import { useId, useState } from 'preact/hooks';
 import type {
+  Config,
   HealthState,
   PoolConfig,
   RecordConfig,
@@ -40,6 +41,41 @@ export function fromDetail(detail: UpstreamDetail): UpstreamConfig {
   const { url, addresses = [], weight } = detail;
   if (addresses.length === 0 && weight === 1) return url;
   return addresses.length === 0 ? { url, weight } : { url, addresses, weight };
+}
+
+/** As a fallback it means none, so it is never the name of a pool. */
+const NO_FALLBACK = 'none';
+
+/** Whether a pool other than the one at `index` has this name. */
+const sharedPool = (name: string, index: number) =>
+  store.value<PoolConfig[]>('dns.pool').some((p, n) => n !== index && p.name === name);
+
+/** Points the routes and fallbacks that name the pool `before` at its new name. */
+function renamePool(index: number, before: string, after: string) {
+  if ([before, after].includes(NO_FALLBACK) || sharedPool(before, index) || sharedPool(after, index)) return;
+  const renamed = <T extends string | null | undefined>(name: T) => (name === before ? after : name);
+  store.set(
+    'dns.pool',
+    store.value<PoolConfig[]>('dns.pool').map((p) => ({ ...p, fallback: renamed(p.fallback) })),
+  );
+  store.set(
+    'dns.route',
+    store
+      .value<RouteConfig[]>('dns.route')
+      .map((r) => ({ ...r, pool: renamed(r.pool), fallback: renamed(r.fallback) })),
+  );
+}
+
+/** What would be left without a pool if the one at `index` were removed. */
+function poolUsers({ dns }: Config, index: number): string[] {
+  const name = dns.pool[index]?.name;
+  if (name === undefined || dns.pool.some((p, n) => n !== index && p.name === name)) return [];
+  const routes = dns.route.filter((r) => r.pool === name || r.fallback === name);
+  const pools = dns.pool.filter((p, n) => n !== index && p.fallback === name);
+  return [
+    ...routes.map((r) => `the route for ${r.domains.join(', ')}`),
+    ...pools.map((p) => `the fallback of pool ${p.name}`),
+  ];
 }
 
 export function Dns() {
@@ -179,11 +215,13 @@ function Upstreams() {
           status={data?.filter((s) => s.pool === pool.name) ?? []}
           remove={
             pools.length > 1
-              ? () =>
-                  store.set(
-                    'dns.pool',
-                    pools.filter((p) => p !== pool),
-                  )
+              ? () => {
+                  const next = pools.filter((p) => p !== pool);
+                  // If the first one is in this network, its names would go to the next one.
+                  const question = `Names without a route go to the first pool. That would be “${next[0]?.name}” instead of “${pool.name}”. Remove it?`;
+                  if (index === 0 && !window.confirm(question)) return;
+                  store.set('dns.pool', next);
+                }
               : undefined
           }
         />
@@ -236,10 +274,17 @@ function Pool(props: {
   const issue = useStore(
     (s) => s.issues.find((i) => i.path.startsWith(`dns.pool[${props.index}].upstreams`))?.message,
   );
+  const users = useStore((s) => (s.draft ? poolUsers(s.draft, props.index).join('; ') : ''));
+  // The pool whose removal was refused. Another one may take its place here.
+  const [refused, setRefused] = useState('');
   return (
     <div class={`pool${issue ? ' invalid' : ''}`} data-path="dns.pool.*.upstreams">
       <div class="grid">
-        <Text path={`${path}.name`} label="Pool" />
+        <Text
+          path={`${path}.name`}
+          label="Pool"
+          onCommit={(before, after) => renamePool(props.index, before, after)}
+        />
         <Select
           path={`${path}.strategy`}
           label="Strategy"
@@ -292,11 +337,21 @@ function Pool(props: {
           <option value="other">Another address</option>
         </select>
         {props.remove && (
-          <button type="button" class="danger" onClick={props.remove}>
+          <button
+            type="button"
+            class="danger"
+            // Another pool in its place could send private names to a public server.
+            onClick={() => (users ? setRefused(props.pool.name) : props.remove?.())}
+          >
             Remove pool
           </button>
         )}
       </div>
+      {users && refused === props.pool.name && (
+        <p class="issue" role="alert">
+          Not removed. Still used by: {users}.
+        </p>
+      )}
     </div>
   );
 }

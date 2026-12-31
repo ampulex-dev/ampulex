@@ -579,10 +579,11 @@ async fn plain_request(
 mod tests {
     use super::*;
     use crate::{
+        in_use::AuthorityInUse,
         ipc::{MAX_TO_CORE, Settings, read},
         link::Link,
+        saved::SavedRules,
     };
-    use ampulex_ca::Authority;
     use ampulex_protocol::config::OverLimit;
 
     /// The size of the future that `start` returns, without calling it.
@@ -648,9 +649,10 @@ mod tests {
             local_names: Vec::new(),
             record_names: Vec::new(),
         };
-        let authority = Authority::open(directory, "Home").unwrap();
+        let authority = AuthorityInUse::open(directory.to_owned(), "Home").unwrap();
+        let saved_rules = SavedRules::new(directory.join("url-rules"));
         let roots = crate::state::public_roots();
-        let shared = Shared::new(settings, link, authority, directory.to_owned(), roots);
+        let shared = Shared::new(settings, link, authority, saved_rules, roots);
         (shared, core)
     }
 

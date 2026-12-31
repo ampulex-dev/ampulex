@@ -1,6 +1,7 @@
 //! What all connections of the proxy share.
 
 use crate::{
+    in_use::AuthorityInUse,
     ipc::{Report, Settings},
     link::Link,
     origin::CertificateRequest,
@@ -8,7 +9,6 @@ use crate::{
     saved::SavedRules,
     sessions::OriginSessions,
 };
-use ampulex_ca::Authority;
 use ampulex_platform::activity::Activity;
 use ampulex_protocol::{
     api::CaStatus,
@@ -21,7 +21,6 @@ use rustls::{ClientConfig, RootCertStore, client::Resumption};
 use std::{
     collections::HashMap,
     net::IpAddr,
-    path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -51,8 +50,7 @@ pub struct Shared {
     pub link: Arc<Link>,
     pub engines: ArcSwap<Engines>,
     pub saved_rules: SavedRules,
-    pub authority: ArcSwap<Authority>,
-    pub ca_directory: PathBuf,
+    pub authority: AuthorityInUse,
     /// Trusts only public authorities, never our own.
     pub origin_tls: Arc<ClientConfig>,
     /// The sessions that `origin_tls` resumes.
@@ -134,8 +132,8 @@ impl Shared {
     pub fn new(
         settings: Settings,
         link: Arc<Link>,
-        authority: Authority,
-        ca_directory: PathBuf,
+        authority: AuthorityInUse,
+        saved_rules: SavedRules,
         roots: RootCertStore,
     ) -> Arc<Self> {
         let sessions = origin_sessions();
@@ -143,10 +141,8 @@ impl Shared {
             settings: ArcSwap::from_pointee(settings),
             link,
             engines: Default::default(),
-            authority: ArcSwap::from_pointee(authority),
-            // A directory of its own, so that cleaning up never touches the CA.
-            saved_rules: SavedRules::new(ca_directory.join("url-rules")),
-            ca_directory,
+            authority,
+            saved_rules,
             origin_tls: origin_tls(roots, sessions.clone()),
             origin_sessions: sessions,
             path_key: hmac::Key::new(hmac::HMAC_SHA256, random_token().as_bytes()),
@@ -224,7 +220,7 @@ impl Shared {
                 root_offline: authority.root_is_offline(),
             }),
             ca_pem: authority.root_pem(),
-            failures: self.failures.load().iter().cloned().chain(authority.problem()).collect(),
+            failures: self.failures.load().iter().cloned().chain(self.authority.problem()).collect(),
         }
     }
 }
