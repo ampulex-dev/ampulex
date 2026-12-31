@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, jest, test } from 'bun:test';
 import { options, type VNode } from 'preact';
 import { act } from 'preact/test-utils';
 import type { Capabilities, Config, ListenerStatus, PassthroughReason, QueryEntry } from '../src/api.gen.ts';
-import { listen, Reachability } from '../src/api.ts';
+import { listen, post, Reachability } from '../src/api.ts';
 import { App, SaveBar } from '../src/app.tsx';
 import { Bind } from '../src/bind.tsx';
 import { Lines, Num, Size } from '../src/fields.tsx';
@@ -433,6 +433,99 @@ describe('a daemon that does not answer', () => {
     expect(FakeEventSource.opened).toHaveLength(2);
     stop();
   });
+});
+
+describe('sessions', () => {
+  const info = { name: 'Ampulex', version: '1', setup_required: false, capabilities: {} };
+  /** A logged-in panel on the settings page. */
+  async function settings() {
+    page.daemon.on('GET /info', () => ({ ...info, authenticated: true }));
+    page.daemon.on('GET /session', () => ({ csrf: 'first' }));
+    page.daemon.on('GET /config', () => document_(config()));
+    page.daemon.on('GET /status', () => new Promise(() => {}));
+    page.daemon.on('GET /tokens', () => []);
+    page.daemon.on('GET /interfaces', () => []);
+    location.hash = '#settings';
+    await show(page, <App />);
+  }
+  const loggedOut = () => !page.root.querySelector('nav');
+
+  async function changePassword() {
+    await type(find(page.root, 'input[autocomplete="current-password"]'), 'not the password');
+    await type(find(page.root, 'input[autocomplete="new-password"]'), 'a new password');
+    await click(button(page.root, 'Change password'));
+  }
+
+  test('a wrong current password is said on the page', async () => {
+    await settings();
+    page.daemon.on('POST /password', () => new Refusal(401, 'wrong password or token'));
+    await changePassword();
+    expect(loggedOut()).toBe(false);
+    expect(find(page.root, '[role="alert"]').textContent).toBe('wrong password or token');
+  });
+
+  test('a session that ended while the password changes leads to the login', async () => {
+    await settings();
+    page.daemon.on('POST /password', () => new Refusal(401, 'login required'));
+    page.daemon.on('GET /session', () => new Refusal(401, 'login required'));
+    await changePassword();
+    expect(loggedOut()).toBe(true);
+    expect(button(page.root, 'Log in')).toBeDefined();
+  });
+
+  test('a logout that fails keeps the session and the button', async () => {
+    await settings();
+    page.daemon.on('POST /logout', () => new Refusal(500, 'the daemon is busy'));
+    await click(button(page.root, 'Log out'));
+    expect(loggedOut()).toBe(false);
+    expect(find(page.root, 'nav [role="alert"]').textContent).toBe('the daemon is busy');
+    for (const answer of [() => ({}), () => new Refusal(401, 'login required')]) {
+      page.daemon.on('POST /logout', answer);
+      await click(button(page.root, 'Log out'));
+      expect(loggedOut()).toBe(true);
+      await show(page, <p />);
+      await settings();
+    }
+  });
+
+  const stale = () => new Refusal(403, 'missing or wrong X-Ampulex-CSRF header');
+
+  test('a change with a token of an older login is repeated with the new one', async () => {
+    await settings();
+    page.daemon.on('GET /session', () => ({ csrf: 'second' }));
+    const sent: string[] = [];
+    const answer = page.daemon.fetch;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      const token = new Headers(init?.headers).get('x-ampulex-csrf');
+      if (init?.method === 'POST') sent.push(`${token}`);
+      return answer(url, init);
+    }) as typeof fetch;
+    page.daemon.on('POST /pause', () => (sent.at(-1) === 'second' ? {} : stale()));
+    await post('/pause', { seconds: 1 });
+    expect(sent).toEqual(['first', 'second']);
+  });
+
+  test('a change that is refused twice is not sent again', async () => {
+    page.daemon.on('GET /session', () => ({ csrf: 'second' }));
+    page.daemon.on('POST /pause', stale);
+    await expect(post('/pause')).rejects.toThrow('X-Ampulex-CSRF');
+    expect(page.daemon.requests).toEqual(['POST /pause', 'GET /session', 'POST /pause']);
+    // Another refusal says something else, so it is not repeated.
+    page.daemon.on('POST /pause', () => new Refusal(403, 'requests from other sites are not accepted'));
+    await expect(post('/pause')).rejects.toThrow('other sites');
+    expect(page.daemon.requests).toHaveLength(4);
+  });
+});
+
+test('a panel opened while the daemon is down keeps trying', async () => {
+  let asked = 0;
+  page.daemon.on('GET /info', () => {
+    asked++;
+    return new Refusal(503, 'The server cannot be reached.');
+  });
+  await show(page, <App />);
+  for (let retry = 0; retry < 3; retry++) await settle(3000);
+  expect(asked).toBe(4);
 });
 
 describe('the query log', () => {
