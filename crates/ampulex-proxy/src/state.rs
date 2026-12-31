@@ -196,7 +196,6 @@ impl Shared {
             ca: Some(CaStatus {
                 fingerprint: authority.fingerprint(),
                 expires: authority.root_expires().max(0) as u64,
-                intermediate_expires: authority.intermediate_expires().max(0) as u64,
                 root_offline: authority.root_is_offline(),
             }),
             ca_pem: authority.root_pem(),

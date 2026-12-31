@@ -69,9 +69,9 @@ pub trait Backend: Send + Sync + 'static {
     fn pause(&self, seconds: u64);
     fn flush_cache(&self);
 
-    fn proxy(&self) -> impl Future<Output = ProxyStatus> + Send;
+    fn proxy(&self) -> ProxyStatus;
     /// Root certificate in PEM format.
     fn proxy_ca(&self) -> ApiResult<String>;
     fn rotate_ca(&self) -> impl Future<Output = ApiResult<()>> + Send;
-    fn clear_passthrough(&self) -> impl Future<Output = ApiResult<()>> + Send;
+    fn clear_passthrough(&self);
 }

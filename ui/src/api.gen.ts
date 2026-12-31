@@ -45,7 +45,6 @@ export interface CaStatus {
   expires: number;
   /** SHA-256 of the root certificate. */
   fingerprint: string;
-  intermediate_expires: number;
   /** The root key was exported and removed from this machine. */
   root_offline: boolean;
 }
@@ -70,9 +69,7 @@ export interface Capabilities {
   /** The CA key is out of reach of the DNS process. */
   isolated_ca: boolean;
   mac_matching: boolean;
-  platform: string;
   proxy: boolean;
-  quic: boolean;
   /** Transparent mode needs Linux, nftables and a daemon started as root. */
   transparent: boolean;
 }
@@ -564,8 +561,6 @@ export interface UpstreamStatus {
   last_error?: string | null;
   /** Smoothed answer time in microseconds; 0 before the first answer. */
   latency_us: number;
-  /** Time that 95% of recent answers beat. */
-  p95_us: number;
   pool: string;
   queries: number;
   state: HealthState;

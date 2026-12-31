@@ -782,11 +782,9 @@ impl Backend for App {
         let abilities = self.proxy.abilities();
         Capabilities {
             proxy: proxy::IS_BUILT,
-            quic: cfg!(feature = "quic"),
             transparent: abilities.firewall,
             isolated_ca: abilities.isolated_ca,
             mac_matching: neighbors::SUPPORTED,
-            platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
         }
     }
 
@@ -977,7 +975,7 @@ impl Backend for App {
         self.resolver.flush_cache();
     }
 
-    async fn proxy(&self) -> ProxyStatus {
+    fn proxy(&self) -> ProxyStatus {
         self.proxy.status()
     }
 
@@ -989,9 +987,8 @@ impl Backend for App {
         self.proxy.rotate_ca().await.map_err(|e| ApiFailure::new(503, e))
     }
 
-    async fn clear_passthrough(&self) -> ApiResult<()> {
+    fn clear_passthrough(&self) {
         self.proxy.clear_passthrough();
-        Ok(())
     }
 }
 
