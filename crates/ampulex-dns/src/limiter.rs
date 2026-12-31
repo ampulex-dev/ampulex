@@ -1,11 +1,8 @@
 //! Token bucket for each client network.
 
+use ampulex_platform::lock;
 use ampulex_protocol::net::Cidr;
-use std::{
-    collections::HashMap,
-    net::IpAddr,
-    sync::{Mutex, PoisonError},
-};
+use std::{collections::HashMap, net::IpAddr, sync::Mutex};
 
 /// Clients tracked at once. Idle ones are forgotten first.
 const MAX_CLIENTS: usize = 2048;
@@ -38,7 +35,7 @@ impl Limiter {
         let (rate, burst) = (rate as f32, rate as f32 * 2.0);
         let refill =
             |b: &Bucket| (b.tokens + now_ms.saturating_sub(b.updated_ms) as f32 * rate / 1000.0).min(burst);
-        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut buckets = lock(&self.buckets);
         let key = key(ip);
         if buckets.len() >= MAX_CLIENTS && !buckets.contains_key(&key) {
             // A full bucket carries no information.

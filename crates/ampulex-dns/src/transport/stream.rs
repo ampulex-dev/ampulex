@@ -2,9 +2,10 @@
 
 use super::{Connector, IDLE, TransportError, reuse_or_open, silence::Silence};
 use crate::wire::{HEADER, Query, framed};
+use ampulex_platform::lock;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -55,7 +56,7 @@ impl Drop for Pending<'_> {
         // After an answer, another query may have the same id. Its entry still
         // has someone who listens; the own one has none from here on.
         self.answer.close();
-        if let Some(waiting) = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
+        if let Some(waiting) = lock(self.waiting).as_mut()
             && waiting.queries.get(&self.id).is_some_and(oneshot::Sender::is_closed)
         {
             waiting.queries.remove(&self.id);
@@ -92,13 +93,12 @@ impl Connection {
                         break;
                     }
                     let id = u16::from_be_bytes([message[0], message[1]]);
-                    let sender =
-                        shared.lock().unwrap_or_else(PoisonError::into_inner).as_mut().and_then(|waiting| {
-                            let sender = waiting.queries.remove(&id);
-                            // Also the answer to a query that was given up.
-                            waiting.silence.heard(!waiting.queries.is_empty());
-                            sender
-                        });
+                    let sender = lock(&shared).as_mut().and_then(|waiting| {
+                        let sender = waiting.queries.remove(&id);
+                        // Also the answer to a query that was given up.
+                        waiting.silence.heard(!waiting.queries.is_empty());
+                        sender
+                    });
                     if let Some(sender) = sender {
                         let _ = sender.send(message);
                     }
@@ -106,13 +106,13 @@ impl Connection {
             };
             tokio::select! { () = write => {}, () = read => {} }
             // Dropping the senders tells every waiting query to retry.
-            shared.lock().unwrap_or_else(PoisonError::into_inner).take();
+            lock(&shared).take();
         });
         Self { outgoing, waiting }
     }
 
     fn is_open(&self) -> bool {
-        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting = lock(&self.waiting);
         !self.outgoing.is_closed() && waiting.as_ref().is_some_and(|w| !w.silence.is_silent())
     }
 
@@ -120,7 +120,7 @@ impl Connection {
         let closed = || TransportError("connection closed".into());
         let (sender, receiver) = oneshot::channel();
         let id = {
-            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut waiting = lock(&self.waiting);
             let waiting = waiting.as_mut().ok_or_else(closed)?;
             if waiting.queries.len() >= MAX_PENDING {
                 return Err(TransportError("too many queries on one connection".into()));

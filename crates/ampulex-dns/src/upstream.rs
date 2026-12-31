@@ -5,6 +5,7 @@ use crate::{
     transport::{Resources, Transport, TransportError, random},
     wire::{Answer, Name, Query, TtlLimits, qtype, rcode},
 };
+use ampulex_platform::lock;
 use ampulex_protocol::{
     api::{HealthState, UpstreamStatus},
     config::{DnsConfig, NO_FALLBACK, Strategy, UpstreamDetail, UpstreamUrl},
@@ -16,7 +17,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc, LazyLock, Mutex, PoisonError,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::Poll,
@@ -83,7 +84,7 @@ impl Upstream {
     }
 
     fn health<T>(&self, use_health: impl FnOnce(&mut Health) -> T) -> T {
-        use_health(&mut self.health.lock().unwrap_or_else(PoisonError::into_inner))
+        use_health(&mut lock(&self.health))
     }
 
     fn record(&self, outcome: Outcome) {
@@ -95,7 +96,7 @@ impl Upstream {
 
     fn note_error(&self, error: String) {
         self.failures.fetch_add(1, Ordering::Relaxed);
-        *self.last_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        *lock(&self.last_error) = Some(error);
     }
 
     /// Measures the upstream with a neutral query that reveals nothing.
@@ -544,7 +545,7 @@ impl Upstreams {
                     p95_us: health.p95_us(),
                     queries: upstream.queries.load(Ordering::Relaxed),
                     failures: upstream.failures.load(Ordering::Relaxed),
-                    last_error: upstream.last_error.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+                    last_error: lock(&upstream.last_error).clone(),
                 }
             })
             .collect()

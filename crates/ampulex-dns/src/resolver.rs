@@ -8,6 +8,7 @@ use crate::{
     upstream::{Fallback, ResolveError, Upstreams},
     wire::{self, Age, Answer, LocalData, MAX_MESSAGE, Name, Query, TtlLimits, qtype, rcode},
 };
+use ampulex_platform::lock;
 use ampulex_policy::{Client, DomainRules, PolicyEngine, Verdict};
 use ampulex_protocol::{
     api::Outcome,
@@ -23,7 +24,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -548,7 +549,7 @@ impl Resolver {
         let upstreams = Upstreams::new(&config.dns, resources, Some(&previous.upstreams))?;
         self.settings.store(Arc::new(Settings::new(config, upstreams)));
         // Those that could not be reached may be gone.
-        *self.outage.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *lock(&self.outage) = None;
         self.cache.resize(config.limits.dns_cache.as_usize());
         // Routes and TTL limits shape what is stored, so answers that the old
         // settings still bring must not get in either.
@@ -635,7 +636,7 @@ impl Resolver {
         self.cache.clear();
         // After the cache, which counts the clearing: a resolution that ends
         // now sees the count or has its failure removed here.
-        self.flights.lock().unwrap_or_else(PoisonError::into_inner).failed.clear();
+        lock(&self.flights).failed.clear();
     }
 
     pub fn inflight(&self) -> u32 {
@@ -655,7 +656,7 @@ impl Resolver {
         if settings.destination(query).is_none_or(|(pool, _)| pool != 0) {
             return false;
         }
-        let outage = self.outage.lock().unwrap_or_else(PoisonError::into_inner);
+        let outage = lock(&self.outage);
         outage.is_some_and(|since| since.elapsed() < RETRY_WAITING_AFTER)
     }
 
@@ -951,7 +952,7 @@ impl Resolver {
     ) -> Option<Flight> {
         let query = query();
         let (pool, fallback) = settings.destination(&query)?;
-        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut flights = lock(&self.flights);
         // After a change of the settings, an upstream or route may be another.
         if let Some(running) = flights.running.get(question.as_key())
             && Arc::ptr_eq(&running.settings, settings)
@@ -985,7 +986,7 @@ impl Resolver {
             // Other pools may serve only a part of the network that is down.
             if pool == 0 {
                 let is_unreachable = matches!(result, Err(ResolveError::Exhausted));
-                let mut outage = guard.resolver.outage.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut outage = lock(&guard.resolver.outage);
                 // Replaced settings tell nothing about the upstreams of the new
                 // ones. Asked under the lock, after which `configure` clears.
                 if Arc::ptr_eq(&settings, &guard.resolver.settings.load()) {
@@ -1392,7 +1393,7 @@ struct FlightGuard {
 
 impl Drop for FlightGuard {
     fn drop(&mut self) {
-        let mut flights = self.resolver.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut flights = lock(&self.resolver.flights);
         // A resolution under newer settings may have taken the place.
         let is_own = |running: &Running| Arc::ptr_eq(&running.settings, &self.settings);
         if flights.running.get(&self.key).is_some_and(is_own) {

@@ -8,16 +8,16 @@ use crate::{
 };
 use ampulex_platform::{
     listen,
+    shares::{Share, Shares},
     udp::{Batch, ServerSocket},
 };
 use ampulex_protocol::net::canonical;
 use std::{
-    collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
     pin::pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc,
         atomic::{AtomicU32, Ordering},
     },
     time::Duration,
@@ -42,7 +42,7 @@ const MIN_PER_CLIENT: u32 = 8;
 pub struct TcpSlots {
     used: AtomicU32,
     limit: AtomicU32,
-    clients: Mutex<HashMap<Holder, u32>>,
+    clients: Arc<Shares<Holder>>,
 }
 
 /// Who holds slots: one address, or all addresses of one IPv6 /64 together.
@@ -65,40 +65,29 @@ impl TcpSlots {
         // One device can use many addresses of its /64, but all devices of a
         // home share one too, so the network gets more than one address.
         let network = client.is_ipv6().then(|| Holder::Network(limiter::key(client)));
-        let slot = TcpSlot(self.clone(), [Some(Holder::Address(client)), network]);
-        let (of_client, of_network) = {
-            let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut count = |holder| {
-                let count = clients.entry(holder).or_default();
-                *count += 1;
-                *count
-            };
-            (count(Holder::Address(client)), network.map_or(0, count))
-        };
+        let of_client = self.clients.take(Holder::Address(client));
+        let of_network = network.map(|network| self.clients.take(network));
+        let (client_count, network_count) =
+            (of_client.count, of_network.as_ref().map_or(0, |held| held.count));
         let before = self.used.fetch_add(1, Ordering::Relaxed);
+        let slot = TcpSlot { slots: self.clone(), _shares: (of_client, of_network) };
         let limit = self.limit.load(Ordering::Relaxed);
         // One client must not keep the others out. A forwarder on this
         // machine asks for everyone.
         let share = |part: u32| if client.is_loopback() { limit } else { (limit / part).max(MIN_PER_CLIENT) };
-        (before < limit && of_client <= share(4) && of_network <= share(2)).then_some(slot)
+        (before < limit && client_count <= share(4) && network_count <= share(2)).then_some(slot)
     }
 }
 
 /// One used connection; dropping it frees the slot.
-struct TcpSlot(Arc<TcpSlots>, [Option<Holder>; 2]);
+struct TcpSlot {
+    slots: Arc<TcpSlots>,
+    _shares: (Share<Holder>, Option<Share<Holder>>),
+}
 
 impl Drop for TcpSlot {
     fn drop(&mut self) {
-        self.0.used.fetch_sub(1, Ordering::Relaxed);
-        let mut clients = self.0.clients.lock().unwrap_or_else(PoisonError::into_inner);
-        for holder in self.1.into_iter().flatten() {
-            if let Some(count) = clients.get_mut(&holder) {
-                *count -= 1;
-                if *count == 0 {
-                    clients.remove(&holder);
-                }
-            }
-        }
+        self.slots.used.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -475,7 +464,7 @@ pub(crate) mod tests {
         // Loopback has no share of its own, over IPv6 too.
         let local: Vec<_> = (0..64).map(|_| slots.take("::1".parse().unwrap()).unwrap()).collect();
         drop(local);
-        assert_eq!((slots.used(), slots.clients.lock().unwrap().len()), (0, 0));
+        assert_eq!((slots.used(), slots.clients.holders()), (0, 0));
     }
 
     #[test]
@@ -492,6 +481,6 @@ pub(crate) mod tests {
         let local: Vec<_> = (0..64).map(|_| slots.take(IpAddr::from([127, 0, 0, 1])).unwrap()).collect();
         assert!(slots.take(other).is_none(), "the limit for all");
         drop(local);
-        assert_eq!((slots.used(), slots.clients.lock().unwrap().len()), (0, 0));
+        assert_eq!((slots.used(), slots.clients.holders()), (0, 0));
     }
 }
