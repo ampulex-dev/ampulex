@@ -4,14 +4,17 @@
 //   node bench/meta-policies.mjs [chromium|firefox|webkit]
 //
 // Needs playwright-core and the browser. No page comes from the network. Also
-// lists the elements after which a policy still counts; they must be the ones
-// in HEAD in crates/ampulex-rewrite/src/inject.rs, except html, whose end tag starts the body.
+// checks that a policy counts after the elements of HEAD in
+// crates/ampulex-rewrite/src/inject.rs, and after no other one.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as playwright from "playwright-core";
 
 const policy = `<meta http-equiv=Content-Security-Policy content="connect-src 'none'">`;
-const table = JSON.parse(readFileSync(join(import.meta.dirname, "../crates/ampulex-rewrite/tests/meta-policies.json"), "utf8"));
+const rewriter = join(import.meta.dirname, "../crates/ampulex-rewrite");
+const table = JSON.parse(readFileSync(join(rewriter, "tests/meta-policies.json"), "utf8"));
+const head = readFileSync(join(rewriter, "src/inject.rs"), "utf8").match(/const HEAD: [^=]*= \[([^\]]*)\]/)?.[1];
+if (!head) throw new Error("inject.rs: no table | expected: const HEAD: [&str; _] = [..]");
 const elements = `a abbr address applet area article aside audio b base basefont bdi bdo bgsound big blink
   blockquote body br button canvas caption center cite code col colgroup command content data datalist dd del
   details dfn dialog dir div dl dt em embed fencedframe fieldset figcaption figure font footer form frame
@@ -20,7 +23,8 @@ const elements = `a abbr address applet area article aside audio b base basefont
   optgroup option output p param picture plaintext pre progress q rb rp rt rtc ruby s samp script search section
   select selectedcontent shadow slot small source spacer span strike strong style sub summary sup svg table tbody
   td template textarea tfoot th thead time title tr track tt u ul var video wbr x-app xmp`.split(/\s+/);
-const inHead = "head title meta link base style script noscript template noframes basefont bgsound".split(" ");
+// Not html, whose end tag starts the body.
+const inHead = head.match(/[a-z]+/g).filter((name) => name !== "html");
 const cases = [
   ...table,
   ...elements.map((name) => [`<!doctype html><head><${name}></${name}>POLICY`, inHead.includes(name)]),
