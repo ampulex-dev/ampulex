@@ -610,6 +610,10 @@ impl ProxyModule {
         outgoing.send(ToProxy::RotateCa).await.map_err(|_| "the proxy is not running")?;
         // The new certificate arrives with the next report.
         for _ in 0..50 {
+            // A proxy that ended takes its certificate with it.
+            if lock(&self.state).outgoing.is_none() {
+                return Err("the proxy ended before it replaced the certificate".into());
+            }
             if self.ca_pem() != old {
                 lock(&self.pairs.current).failures.clear();
                 return Ok(());
@@ -1283,6 +1287,26 @@ mod tests {
             assert_eq!(asking.await.unwrap(), expected, "answer to who asked");
             assert_eq!(fake.module.status().error.as_deref(), Some(shown), "in the panel");
         }
+        let _ = std::fs::remove_dir_all(&fake.directory);
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn a_proxy_that_ends_has_not_replaced_the_ca() {
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        let mut fake = fake_proxy("rotation-end", config).await;
+        let report = Report { ca_pem: "old".into(), ..Report::default() };
+        ipc::write(&mut fake.stream, &ToCore::Status(Box::new(report))).await.unwrap();
+        while fake.module.ca_pem().is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let module = fake.module.clone();
+        let asking = tokio::spawn(async move { module.rotate_ca().await });
+        while !matches!(ipc::read(&mut fake.stream, ipc::MAX_TO_PROXY).await.unwrap(), ToProxy::RotateCa) {}
+        drop(fake.stream);
+        let answer = asking.await.unwrap();
+        assert_eq!(answer, Err("the proxy ended before it replaced the certificate".to_owned()));
         let _ = std::fs::remove_dir_all(&fake.directory);
     }
 
