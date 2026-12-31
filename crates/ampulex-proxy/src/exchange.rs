@@ -102,6 +102,29 @@ fn request_kind(headers: &HeaderMap) -> &'static str {
     }
 }
 
+/// Path and query as origins expect them: with a `/`, also for an address such
+/// as `http://host?x=1` that has no path.
+pub fn origin_form(uri: &Uri) -> String {
+    uri.path_and_query().map_or_else(|| "/".into(), ToString::to_string)
+}
+
+/// Whether the client takes gzip, as `Accept-Encoding` says it.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let values = headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|value| value.to_str().ok());
+    let (mut gzip, mut any) = (None, false);
+    for coding in values.flat_map(|value| value.split(',')) {
+        let (name, parameters) = coding.split_once(';').unwrap_or((coding, ""));
+        let weight = parameters.split_once('=').filter(|(name, _)| name.trim().eq_ignore_ascii_case("q"));
+        let is_wanted = weight.is_none_or(|(_, q)| q.trim().parse::<f32>().is_ok_and(|q| q > 0.0));
+        match name.trim().to_ascii_lowercase().as_str() {
+            "gzip" | "x-gzip" => gzip = Some(is_wanted),
+            "*" => any = is_wanted,
+            _ => {}
+        }
+    }
+    gzip.unwrap_or(any)
+}
+
 fn is_page(kind: &str) -> bool {
     matches!(kind, "document" | "subdocument")
 }
@@ -161,10 +184,16 @@ pub async fn handle(
     origin: &Origin,
     request: Request<Incoming>,
 ) -> Response<Body> {
-    let path = request.uri().path_and_query().map_or("/", |p| p.as_str()).to_owned();
-    let url = format!("{}://{}{path}", route.scheme, route.authority);
+    let path = origin_form(request.uri());
     let engine = route.inspect.then(|| shared.engines.load().for_lists(&route.lists).cloned()).flatten();
     let kind = request_kind(request.headers());
+    // Rules for WebSockets name their scheme.
+    let scheme = match (kind, route.scheme) {
+        ("websocket", "https") => "wss",
+        ("websocket", _) => "ws",
+        (_, scheme) => scheme,
+    };
+    let url = format!("{scheme}://{}{path}", route.authority);
 
     let mut target = path;
     if let Some(engine) = &engine {
@@ -184,10 +213,8 @@ pub async fn handle(
             });
             return blocked(&rule, kind, check.replacement.as_deref());
         }
-        if let Some(cleaned) = check.cleaned_url.and_then(|u| u.parse::<Uri>().ok())
-            && let Some(cleaned) = cleaned.path_and_query()
-        {
-            target = cleaned.as_str().to_owned();
+        if let Some(cleaned) = check.cleaned_url.and_then(|u| u.parse::<Uri>().ok()) {
+            target = origin_form(&cleaned);
         }
     }
     let rewrite = engine.filter(|_| is_page(kind));
@@ -296,7 +323,10 @@ async fn forward(
     };
     if rewrite.is_some() {
         // The rewriter reads gzip. Asking for nothing else keeps pages compressed on the way here.
-        parts.headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        // A response that is not rewritten goes on as it came, so only a client that takes gzip
+        // may ask for it.
+        let encoding = if accepts_gzip(&parts.headers) { "gzip" } else { "identity" };
+        parts.headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(encoding));
     }
     let is_head = parts.method == Method::HEAD;
     let mut response =
@@ -573,6 +603,41 @@ mod tests {
         assert_eq!(kind(&[("sec-fetch-dest", "empty"), ("upgrade", "websocket")]), "websocket");
         assert_eq!(kind(&[("accept", "text/html,*/*")]), "document");
         assert_eq!(kind(&[]), "other");
+    }
+
+    #[test]
+    fn who_takes_gzip() {
+        for (values, expected) in [
+            (&["gzip"][..], true),
+            (&["br, x-gzip"], true),
+            (&["br", "GZIP;q=0.5"], true),
+            (&["*"], true),
+            (&[], false),
+            (&["identity"], false),
+            (&["br, deflate"], false),
+            (&["gzip;q=0"], false),
+            (&["gzip; Q=0.000, *"], false),
+            (&["*;q=0"], false),
+        ] {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static(value));
+            }
+            assert_eq!(accepts_gzip(&headers), expected, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn paths_for_origins() {
+        for (uri, expected) in [
+            ("http://a.example", "/"),
+            ("http://a.example?x=1", "/?x=1"),
+            ("http://a.example/p?x=1", "/p?x=1"),
+            ("/p", "/p"),
+            ("*", "*"),
+        ] {
+            assert_eq!(origin_form(&uri.parse().unwrap()), expected, "{uri}");
+        }
     }
 
     #[test]
