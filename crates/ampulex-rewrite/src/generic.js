@@ -8,6 +8,7 @@
   let classes = [];
   let ids = [];
   let timer = 0;
+  let failures = 0;
   const add = (list, prefix, name) => {
     if (name && name.length < 200 && !seen.has(prefix + name)) {
       seen.add(prefix + name);
@@ -21,9 +22,11 @@
   const flush = async () => {
     timer = 0;
     if (classes.length + ids.length === 0) return;
-    const body = JSON.stringify({ url: location.href, classes: classes.splice(0, 500), ids: ids.splice(0, 500) });
+    const sent = { url: location.href, classes: classes.splice(0, 500), ids: ids.splice(0, 500) };
     try {
+      const body = JSON.stringify(sent);
       const answer = await send(url, { method: "POST", body, credentials: "omit", cache: "no-store" });
+      if (!answer.ok) throw new Error();
       const selectors = await answer.json();
       if (selectors.length > 0) {
         // A constructed sheet needs no exception in the page's policy.
@@ -35,13 +38,22 @@
         }
         document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
       }
+      failures = 0;
     } catch {
-      return;
+      // Asked again a few times, then given up. What comes later is tried once.
+      if (failures < 5) {
+        failures++;
+        classes.unshift(...sent.classes);
+        ids.unshift(...sent.ids);
+        // A timer that was set meanwhile would not wait long enough.
+        clearTimeout(timer);
+        timer = 0;
+      }
     }
     if (classes.length + ids.length > 0) schedule();
   };
   const schedule = () => {
-    timer ||= later(flush, 50);
+    timer ||= later(flush, 50 * 4 ** failures);
   };
   new MutationObserver((changes) => {
     for (const change of changes) {

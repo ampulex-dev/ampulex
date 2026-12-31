@@ -204,10 +204,32 @@ async function genericPage(answer: () => Promise<unknown>) {
 
 describe('generic rules', () => {
   const nothing = () => Promise.resolve({ ok: true, json: async () => [] });
+  const offline = () => Promise.reject(new TypeError('Failed to fetch'));
 
   test('are asked for the class and id of the root element', async () => {
     const page = await genericPage(nothing);
     await page.run();
     expect(page.requests).toEqual([expect.objectContaining({ classes: ['dark'], ids: ['root'] })]);
+  });
+
+  test('are asked again after a failed request, a few times and later each time', async () => {
+    const page = await genericPage(offline);
+    await page.run();
+    expect(page.requests.map((r) => r.classes)).toEqual(Array(6).fill(['dark']));
+    const delays = page.delays.slice(1);
+    expect(delays, 'delays before the retries').toEqual([...new Set(delays)].sort((a, b) => a - b));
+    // What comes later is tried once.
+    page.add('late');
+    await page.run();
+    expect(page.requests.slice(6).map((r) => r.classes)).toEqual([['late']]);
+  });
+
+  test('keep the names of a request that failed once', async () => {
+    let failures = 1;
+    const page = await genericPage(() => (failures-- > 0 ? offline() : nothing()));
+    await page.run();
+    page.add('dark');
+    await page.run();
+    expect(page.requests.map((r) => r.classes)).toEqual([['dark'], ['dark']]);
   });
 });
