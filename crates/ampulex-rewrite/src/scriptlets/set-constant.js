@@ -26,8 +26,12 @@ function ampulexSetConstant(path, text) {
       Object.defineProperty(owner, key, { configurable: true, enumerable: true, get: () => value, set() {} });
       return;
     }
-    // Another rule may wait for this object too, so what it set up stays in use.
-    const old = Object.getOwnPropertyDescriptor(owner, key);
+    // Another rule may wait for this object too, so what it set up stays in use. So does an accessor
+    // that the object inherits, such as `document.body`.
+    let old;
+    for (let next = owner; next && !old; next = Object.getPrototypeOf(next)) {
+      old = Object.getOwnPropertyDescriptor(next, key);
+    }
     let current = owner[key];
     if (isHolder(current)) {
       define(current, rest);

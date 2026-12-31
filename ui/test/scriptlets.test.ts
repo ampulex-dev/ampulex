@@ -66,6 +66,21 @@ describe('properties of functions', () => {
   });
 });
 
+// Scripts run before the body is there, and `Document.prototype` has `body`.
+for (const name of ['set-constant', 'abort-on-property-read']) {
+  test(`${name} waits below an accessor that the object inherits`, async () => {
+    const page = await fakePage(name, 'document.body.ads', ...(name === 'set-constant' ? ['false'] : []));
+    page.run(`
+      var body = null;
+      document = Object.create({ get body() { return body; } });
+      document.currentScript = null;
+    `);
+    page.install();
+    page.run('body = {};');
+    expect(page.run('document.body === body'), 'document.body is the body').toBe(true);
+  });
+}
+
 test('abort-current-script keeps an accessor that the object inherits', async () => {
   const page = await fakePage('abort-current-script', 'document.cookie', 'advert');
   // Like `document.cookie`, which `Document.prototype` defines.
