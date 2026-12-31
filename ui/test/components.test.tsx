@@ -743,14 +743,14 @@ test('password managers see the change of the password as a form', async () => {
 });
 
 test('a change leaves the errors of settings whose names begin the same', () => {
-  const issue = { path: 'dns.rate_limit_exempt[0]', message: 'not a network' };
+  const issue = { path: 'dns.rate_limit_exempt.0', message: 'not a network' };
   store.issues = [issue, { path: 'dns.rate_limit', message: 'too many' }];
   store.set('dns.rate_limit', 5);
   expect(store.issues).toEqual([issue]);
 });
 
 test('lists of the draft grow, shrink and toggle, and errors inside them go', () => {
-  store.issues = [{ path: 'filter.rules[0]', message: 'not a rule' }];
+  store.issues = [{ path: 'filter.rules.0', message: 'not a rule' }];
   store.append('filter.rules', 'a');
   expect(store.issues).toEqual([]);
   store.toggle('filter.rules', 'b');
@@ -775,15 +775,15 @@ test('a size points at what it says below', async () => {
 });
 
 test('errors of single lines appear below their field', async () => {
-  store.issues = [{ path: 'filter.list[0].rules[1]', message: 'not a rule' }];
+  store.issues = [{ path: 'filter.list.0.rules.1', message: 'not a rule' }];
   await show(page, <Lines path="filter.rules" label="Rules" />);
   expect(page.root.textContent).not.toContain('not a rule');
-  store.issues = [{ path: 'filter.rules[1]', message: 'not a rule' }];
+  store.issues = [{ path: 'filter.rules.1', message: 'not a rule' }];
   await show(page, <Lines path="filter.rules" label="Rules" />);
   expect(page.root.textContent).toContain('not a rule');
   // A field inside a list, which the panel names with dots.
   store.draft = { policy: [{ block: ['x'] }] } as unknown as Config;
-  store.issues = [{ path: 'policy[0].block[0]', message: 'not a name' }];
+  store.issues = [{ path: 'policy.0.block.0', message: 'not a name' }];
   await show(page, <Lines path="policy.0.block" label="Always block" />);
   expect(page.root.textContent).toContain('not a name');
 });
@@ -1272,7 +1272,7 @@ describe('work that is not needed', () => {
     expect(names.sort()).toEqual(['Field', 'Text']);
     // An error still shows, and goes with the next character.
     await act(() => {
-      store.issues = [{ path: 'dns.record[0].name', message: 'not a name' }];
+      store.issues = [{ path: 'dns.record.0.name', message: 'not a name' }];
       store.set('server.name', 'other');
     });
     expect(page.root.textContent).toContain('not a name');

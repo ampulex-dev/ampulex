@@ -26,7 +26,7 @@ import {
   withArrivals,
   withRule,
 } from '../src/pages/queries.tsx';
-import { getPath, normalizePath, setPath } from '../src/store.ts';
+import { getPath, setPath } from '../src/store.ts';
 
 const root = join(import.meta.dir, '../..');
 
@@ -81,9 +81,6 @@ describe('settings paths', () => {
     expect(next.dns.pool[0]).toBe(config.dns.pool[0] as { name: string });
     expect(Array.isArray(next.dns.pool)).toBe(true);
     expect(getPath(config, 'dns.nothing.here')).toBeUndefined();
-  });
-  test('daemon paths match panel paths', () => {
-    expect(normalizePath('dns.pool[0].upstreams[2]')).toBe('dns.pool.0.upstreams.2');
   });
 });
 

@@ -661,7 +661,7 @@ impl Config {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ConfigIssue {
-    /// Dotted path of the setting, such as `dns.pool[0].name`.
+    /// Dotted path of the setting, such as `dns.pool.0.name`.
     pub path: String,
     pub message: String,
 }
@@ -793,7 +793,7 @@ impl Config {
             ("enroll", &self.enroll.bind, self.proxy.enabled && self.enroll.enabled),
         ] {
             for (n, target) in section.iter().enumerate() {
-                i.check(format!("{path}.bind[{n}]"), target.parse::<BindTarget>());
+                i.check(format!("{path}.bind.{n}"), target.parse::<BindTarget>());
             }
             if enabled && section.is_empty() {
                 i.add(format!("{path}.bind"), "invalid value: empty | expected: at least one bind target");
@@ -801,7 +801,7 @@ impl Config {
         }
         for (path, networks) in [("dns.allow", &self.dns.allow), ("panel.allow", &self.panel.allow)] {
             for (n, network) in networks.iter().enumerate() {
-                i.check(format!("{path}[{n}]"), network.parse::<Network>());
+                i.check(format!("{path}.{n}"), network.parse::<Network>());
             }
             if networks.is_empty() {
                 i.add(path, "invalid value: empty | expected: at least one network");
@@ -847,12 +847,12 @@ impl Config {
             }
         }
         for (n, host) in self.panel.hosts.iter().enumerate() {
-            i.check(format!("panel.hosts[{n}]"), host_name(host));
+            i.check(format!("panel.hosts.{n}"), host_name(host));
         }
         for (n, name) in self.log.exclude.iter().enumerate() {
             // Connections of the proxy without a name have the address instead.
             if name.parse::<IpAddr>().is_err() {
-                i.check(format!("log.exclude[{n}]"), host_name(name));
+                i.check(format!("log.exclude.{n}"), host_name(name));
             }
         }
         i.at_least("panel.session_hours", self.panel.session_hours, 1);
@@ -863,7 +863,7 @@ impl Config {
             );
         }
         for (n, host) in self.proxy.exclude.iter().enumerate() {
-            i.check(format!("proxy.exclude[{n}]"), host_name(host));
+            i.check(format!("proxy.exclude.{n}"), host_name(host));
         }
         if self.transparent.enabled {
             if !self.proxy.enabled {
@@ -882,7 +882,7 @@ impl Config {
         for (n, name) in self.transparent.interfaces.iter().enumerate() {
             if !is_interface_name(name) {
                 i.add(
-                    format!("transparent.interfaces[{n}]"),
+                    format!("transparent.interfaces.{n}"),
                     format!("invalid interface: {name:?} | expected: a name such as br-lan"),
                 );
             }
@@ -893,19 +893,19 @@ impl Config {
     fn validate_dns(&self, i: &mut Issues) {
         let dns = &self.dns;
         for (n, network) in dns.rate_limit_exempt.iter().enumerate() {
-            i.check(format!("dns.rate_limit_exempt[{n}]"), network.parse::<Cidr>());
+            i.check(format!("dns.rate_limit_exempt.{n}"), network.parse::<Cidr>());
         }
         for (n, address) in dns.bootstrap.iter().enumerate() {
-            i.check(format!("dns.bootstrap[{n}]"), ip(address));
+            i.check(format!("dns.bootstrap.{n}"), ip(address));
         }
         if !(250..=60_000).contains(&dns.timeout_ms) {
             i.add("dns.timeout_ms", format!("invalid value: {} | expected: 250 to 60000", dns.timeout_ms));
         }
         for (n, name) in dns.local_names.iter().enumerate() {
-            i.check(format!("dns.local_names[{n}]"), host_name(name));
+            i.check(format!("dns.local_names.{n}"), host_name(name));
         }
         for (n, name) in dns.rebind_exceptions.iter().enumerate() {
-            i.check(format!("dns.rebind_exceptions[{n}]"), host_name(name));
+            i.check(format!("dns.rebind_exceptions.{n}"), host_name(name));
         }
         if dns.cache.min_ttl > dns.cache.max_ttl {
             i.add(
@@ -917,7 +917,7 @@ impl Config {
             );
         }
         for (n, address) in dns.block.addresses.iter().enumerate() {
-            i.check(format!("dns.block.addresses[{n}]"), ip(address));
+            i.check(format!("dns.block.addresses.{n}"), ip(address));
         }
         if dns.block.mode == BlockMode::Address && dns.block.addresses.is_empty() {
             i.add(
@@ -931,7 +931,7 @@ impl Config {
         }
         let mut names = HashSet::new();
         for (n, pool) in dns.pool.iter().enumerate() {
-            let path = format!("dns.pool[{n}]");
+            let path = format!("dns.pool.{n}");
             i.check(format!("{path}.name"), identifier(&pool.name));
             if pool.name == NO_FALLBACK {
                 i.add(
@@ -953,7 +953,7 @@ impl Config {
             }
             for (u, upstream) in pool.upstreams.iter().enumerate() {
                 let upstream = upstream.detail();
-                let path = format!("{path}.upstreams[{u}]");
+                let path = format!("{path}.upstreams.{u}");
                 match upstream.url.parse::<UpstreamUrl>() {
                     Err(message) => i.add(&path, message),
                     Ok(url) => {
@@ -976,13 +976,13 @@ impl Config {
                 && !names.contains(fallback)
             {
                 i.add(
-                    format!("dns.pool[{n}].fallback"),
+                    format!("dns.pool.{n}.fallback"),
                     format!("invalid pool: {fallback:?} | expected: \"none\" or an existing pool"),
                 );
             }
         }
         for (n, route) in dns.route.iter().enumerate() {
-            let path = format!("dns.route[{n}]");
+            let path = format!("dns.route.{n}");
             if route.domains.is_empty() {
                 i.add(format!("{path}.domains"), "invalid value: empty | expected: at least one domain");
             }
@@ -1003,7 +1003,7 @@ impl Config {
             }
         }
         for (n, record) in dns.record.iter().enumerate() {
-            let path = format!("dns.record[{n}]");
+            let path = format!("dns.record.{n}");
             i.check(
                 format!("{path}.name"),
                 host_name(record.name.strip_prefix("*.").unwrap_or(&record.name)),
@@ -1029,7 +1029,7 @@ impl Config {
         // Each list has a file with its id as name, and Windows ignores case there.
         let (mut ids, mut file_names) = (HashSet::new(), HashSet::from(["custom".to_owned()]));
         for (n, list) in lists.iter().enumerate() {
-            let path = format!("filter.list[{n}]");
+            let path = format!("filter.list.{n}");
             i.check(format!("{path}.id"), identifier(&list.id));
             ids.insert(list.id.as_str());
             if !file_names.insert(list.id.to_ascii_lowercase()) {
@@ -1056,7 +1056,7 @@ impl Config {
             for list in policy.lists.iter().flatten() {
                 if !ids.contains(list.as_str()) {
                     i.add(
-                        format!("policy[{n}].lists"),
+                        format!("policy.{n}.lists"),
                         format!("invalid list: {list:?} | expected: an existing list id"),
                     );
                 }
@@ -1083,7 +1083,7 @@ impl Config {
         let mut policies = HashSet::from([DEFAULT_POLICY]);
         let mut seen = HashSet::new();
         for (n, policy) in self.policy.iter().enumerate() {
-            let path = format!("policy[{n}]");
+            let path = format!("policy.{n}");
             i.check(format!("{path}.name"), identifier(&policy.name));
             if !seen.insert(policy.name.as_str()) {
                 i.add(
@@ -1100,7 +1100,7 @@ impl Config {
         }
         let mut ids = HashSet::new();
         for (n, device) in self.device.iter().enumerate() {
-            let path = format!("device[{n}]");
+            let path = format!("device.{n}");
             i.check(format!("{path}.id"), identifier(&device.id));
             if !ids.insert(device.id.as_str()) {
                 i.add(format!("{path}.id"), format!("invalid id: {:?} | expected: a unique id", device.id));
@@ -1211,11 +1211,11 @@ mod tests {
         let mut other = config.filter.list[0].clone();
         other.id = other.id.to_ascii_uppercase();
         config.filter.list.push(other);
-        let second = format!("filter.list[{}].id", config.filter.list.len() - 1);
+        let second = format!("filter.list.{}.id", config.filter.list.len() - 1);
         assert_eq!(issue_paths(&config), [second.as_str()], "ids that differ only in case were accepted");
         config.filter.list.pop();
         config.filter.list[0].id = "Custom".into();
-        assert_eq!(issue_paths(&config), ["filter.list[0].id"], "\"Custom\" was accepted");
+        assert_eq!(issue_paths(&config), ["filter.list.0.id"], "\"Custom\" was accepted");
         // Policies name a list as it is written.
         config.filter.list[0].id = "Ads".into();
         assert_eq!(config.validate(), []);
@@ -1245,7 +1245,7 @@ mod tests {
         let mut config = Config::default();
         config.log.exclude =
             ["bank.example", "https://bank.example/", "192.0.2.1", "2001:db8::1"].map(String::from).into();
-        assert_eq!(issue_paths(&config), ["log.exclude[1]"]);
+        assert_eq!(issue_paths(&config), ["log.exclude.1"]);
     }
 
     #[test]
@@ -1258,7 +1258,7 @@ mod tests {
             level: Some(Level::Inspect),
             ..Default::default()
         });
-        assert_eq!(issue_paths(&config), ["device[0].match", "proxy.default_level"]);
+        assert_eq!(issue_paths(&config), ["device.0.match", "proxy.default_level"]);
     }
 
     #[test]
@@ -1274,7 +1274,7 @@ mod tests {
         });
         assert_eq!(
             issue_paths(&config),
-            ["dns.pool[0].fallback", "device[0].policy", "device[0].match", "panel.port"]
+            ["dns.pool.0.fallback", "device.0.policy", "device.0.match", "panel.port"]
         );
     }
 
@@ -1301,7 +1301,7 @@ mod tests {
         let mut config = Config::default();
         assert!(!config.dns.rebind_protection);
         config.dns.rebind_exceptions = vec!["plex.direct".into(), "192.168.1.0/24".into()];
-        assert_eq!(issue_paths(&config), ["dns.rebind_exceptions[1]"]);
+        assert_eq!(issue_paths(&config), ["dns.rebind_exceptions.1"]);
     }
 
     #[test]
@@ -1325,7 +1325,7 @@ mod tests {
         let mut config = Config::default();
         config.dns.rate_limit_exempt =
             ["10.0.0.2", "fd00::/64", "any", "router.lan"].map(String::from).into();
-        assert_eq!(issue_paths(&config), ["dns.rate_limit_exempt[2]", "dns.rate_limit_exempt[3]"]);
+        assert_eq!(issue_paths(&config), ["dns.rate_limit_exempt.2", "dns.rate_limit_exempt.3"]);
     }
 
     #[test]

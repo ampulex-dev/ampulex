@@ -113,7 +113,7 @@ export interface ConfigDocument {
 /** One problem found by [`Config::validate`]. */
 export interface ConfigIssue {
   message: string;
-  /** Dotted path of the setting, such as `dns.pool[0].name`. */
+  /** Dotted path of the setting, such as `dns.pool.0.name`. */
   path: string;
 }
 
@@ -455,7 +455,7 @@ export interface RawConfig {
 
 /** Why a domain was blocked or allowed, or a connection not inspected. */
 export interface Reason {
-  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, and `proxy.client_certificate` for a connection passed through because the site asks for one. */
+  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, `proxy.url_rules` for a rule about URLs, and `proxy.client_certificate` for a connection passed through because the site asks for one. No list id has a dot or a colon. */
   lists: string[];
   rule: string;
 }

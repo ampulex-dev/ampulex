@@ -823,7 +823,7 @@ impl ProxyModule {
                 lock(&self.state).ca_error = Some(error);
             }
             ToCore::Blocked { client, host, rule, url } => {
-                let reason = Some(Reason { lists: vec!["url".into()], rule });
+                let reason = Some(Reason { lists: vec!["proxy.url_rules".into()], rule });
                 self.log(client, host, ProxyKind::Http, Outcome::Blocked, 0, reason, url);
             }
             ToCore::Hello { .. }

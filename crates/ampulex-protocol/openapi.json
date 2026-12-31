@@ -542,7 +542,7 @@
             "type": "string"
           },
           "path": {
-            "description": "Dotted path of the setting, such as `dns.pool[0].name`.",
+            "description": "Dotted path of the setting, such as `dns.pool.0.name`.",
             "type": "string"
           }
         },
@@ -1842,7 +1842,7 @@
         "description": "Why a domain was blocked or allowed, or a connection not inspected.",
         "properties": {
           "lists": {
-            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address, and\n`proxy.client_certificate` for a connection passed through because the site asks for one.",
+            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address,\n`proxy.url_rules` for a rule about URLs, and `proxy.client_certificate` for a connection\npassed through because the site asks for one. No list id has a dot or a colon.",
             "items": {
               "type": "string"
             },
