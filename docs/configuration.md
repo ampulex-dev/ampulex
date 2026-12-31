@@ -148,6 +148,9 @@ port = 8443
 | `if:eth0` | The addresses of one interface |
 | `192.168.1.2` | One address |
 
+A change that would leave a service without any address is refused. At a start, Ampulex waits for the address, for example
+until a VPN is up, and the overview page shows what cannot listen.
+
 `dns.allow` and `panel.allow` say which clients get an answer: `private`, `onlink` (networks attached to this machine),
 `any`, or a network such as `203.0.113.0/24`. The proxy follows `dns.allow`.
 
