@@ -579,10 +579,15 @@ impl Lists {
         }
     }
 
+    /// Takes the requests for updates. Call this before the settings are read:
+    /// a request can name a list that older settings did not have enabled.
+    pub fn take_requests(&self) -> Vec<Option<String>> {
+        std::mem::take(&mut self.state().requested)
+    }
+
     /// Lists to download now.
-    fn due(&self, config: &Config, now: u64) -> Vec<ListConfig> {
-        let mut state = self.state();
-        let requested = std::mem::take(&mut state.requested);
+    fn due(&self, config: &Config, requested: &[Option<String>], now: u64) -> Vec<ListConfig> {
+        let state = self.state();
         let interval = u64::from(config.filter.update_hours) * 3600;
         let is_due = |list: &&ListConfig| {
             if !list.enabled {
@@ -617,8 +622,8 @@ impl Lists {
 
     /// Lists to download now, in groups to compile together. On a RAM disk each
     /// list is compiled alone, so that never more than one takes memory.
-    pub fn due_groups(&self, config: &Config) -> Vec<Vec<ListConfig>> {
-        let due = self.due(config, unix_seconds());
+    pub fn due_groups(&self, config: &Config, requested: &[Option<String>]) -> Vec<Vec<ListConfig>> {
+        let due = self.due(config, requested, unix_seconds());
         let size = if self.keeps_files(config) { due.len() } else { 1 };
         due.chunks(size.max(1)).map(<[_]>::to_vec).collect()
     }
@@ -775,7 +780,10 @@ impl Lists {
             if is_woken {
                 compile(config.clone()).await;
             }
-            for lists in self.due_groups(&config) {
+            // The compilation takes long, and the settings can change meanwhile.
+            let requested = self.take_requests();
+            let config = settings();
+            for lists in self.due_groups(&config, &requested) {
                 self.update(lists, &config, lookup, tls).await;
                 compile(config.clone()).await;
             }
@@ -843,9 +851,14 @@ mod tests {
     }
 
     impl Lists {
+        /// What [`Lists::due`] says with the requests so far.
+        fn due_now(&self, config: &Config, now: u64) -> Vec<ListConfig> {
+            self.due(config, &self.take_requests(), now)
+        }
+
         /// One pass over all lists, as the daemon does it.
         async fn update_due(&self, config: &Config, lookup: &impl Lookup, tls: &TlsConnector) {
-            for lists in self.due_groups(config) {
+            for lists in self.due_groups(config, &self.take_requests()) {
                 self.update(lists, config, lookup, tls).await;
             }
         }
@@ -964,7 +977,7 @@ mod tests {
             (checked + interval, 1, 1),
             (behind, 1, 1),
         ] {
-            assert_eq!(lists.due(config, now).len(), due, "lists due {now}, checked {checked}");
+            assert_eq!(lists.due_now(config, now).len(), due, "lists due {now}, checked {checked}");
             assert_eq!(lists.next_due(config, now), sleep, "seconds to sleep at {now}");
         }
         // The same for a retry that was planned before the clock went back.
@@ -973,12 +986,12 @@ mod tests {
             let meta = state.index.lists.get_mut("list0").unwrap();
             (meta.failures, meta.retry_at) = (1, behind + ahead);
             drop(state);
-            assert_eq!(lists.due(config, behind).len(), due, "lists due with a retry {ahead} s ahead");
+            assert_eq!(lists.due_now(config, behind).len(), due, "lists due with a retry {ahead} s ahead");
         }
         let mut off = config.clone();
         off.filter.update_hours = 0;
         lists.state().index.lists.get_mut("list0").unwrap().failures = 0;
-        assert_eq!(lists.due(&off, behind).len(), 0, "an update although updates are off");
+        assert_eq!(lists.due_now(&off, behind).len(), 0, "an update although updates are off");
     }
 
     #[tokio::test]
@@ -1147,8 +1160,8 @@ mod tests {
         warns(&fixture, "The previous lists stay active");
         fixture.config.filter.list[0].kind = ListKind::Block;
         let now = unix_seconds();
-        assert_eq!(fixture.lists.due(&fixture.config, now + 5).len(), 0, "downloads without a pause");
-        assert_eq!(fixture.lists.due(&fixture.config, now + FIRST_RETRY + 5).len(), 1);
+        assert_eq!(fixture.lists.due_now(&fixture.config, now + 5).len(), 0, "downloads without a pause");
+        assert_eq!(fixture.lists.due_now(&fixture.config, now + FIRST_RETRY + 5).len(), 1);
 
         // Without an earlier set, the intact lists are better than none.
         fixture.lists.state().index.compiled = Compiled::default();
@@ -1183,8 +1196,12 @@ mod tests {
             "warnings: {warnings:?} | expected: one that list0 cannot be read"
         );
         let now = unix_seconds();
-        assert_eq!(fixture.lists.due(&fixture.config, now).len(), 0, "a download right after the last one");
-        assert_eq!(fixture.lists.due(&fixture.config, now + FIRST_RETRY).len(), 1);
+        assert_eq!(
+            fixture.lists.due_now(&fixture.config, now).len(),
+            0,
+            "a download right after the last one"
+        );
+        assert_eq!(fixture.lists.due_now(&fixture.config, now + FIRST_RETRY).len(), 1);
 
         fixture.lists.state().index.lists.get_mut("list0").unwrap().retry_at = now;
         let set = turn(&fixture.lists, &fixture, 3).await.expect("the list to be downloaded and compiled");
@@ -1422,7 +1439,8 @@ mod tests {
             self.lists.has_disk = false;
             let mut downloaded = Vec::new();
             self.lists.compile(&self.config, seed);
-            for (n, group) in (1..).zip(self.lists.due_groups(&self.config)) {
+            let requested = self.lists.take_requests();
+            for (n, group) in (1..).zip(self.lists.due_groups(&self.config, &requested)) {
                 assert_eq!(group.len(), 1, "lists that take memory at the same time");
                 downloaded.push(group[0].id.clone());
                 self.lists.update(group, &self.config, &NoLookup, &self.tls).await;
@@ -1496,7 +1514,10 @@ mod tests {
 
         // The proxy needs the text.
         fixture.config.proxy.enabled = true;
-        assert_eq!(fixture.lists.due_groups(&fixture.config).concat().len(), 2);
+        assert_eq!(
+            fixture.lists.due_groups(&fixture.config, &fixture.lists.take_requests()).concat().len(),
+            2
+        );
         fixture.lists.update_due(&fixture.config, &NoLookup, &fixture.tls).await;
         fixture.lists.compile(&fixture.config, 70);
         assert_eq!(fixture.texts(), 2);
@@ -1522,7 +1543,7 @@ mod tests {
             assert_eq!(fixture.blocked(), ["a.com"], "the previous set");
             let warnings = fixture.lists.warnings(&fixture.config);
             assert!(matches!(&warnings[..], [w] if w.contains("\"list0\" was not updated")), "{warnings:?}");
-            let (now, due) = (unix_seconds(), |at| fixture.lists.due(&fixture.config, at).len());
+            let (now, due) = (unix_seconds(), |at| fixture.lists.due_now(&fixture.config, at).len());
             assert_eq!((due(now + delay - 5), due(now + delay + 5)), (0, 1), "downloads after {delay} s");
         }
         fixture.lists.request_update(None);
@@ -1558,7 +1579,10 @@ mod tests {
             assert!(warnings.contains(expected), "{step}: {warnings}");
             assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["a.com", "b.com"]), "{step}");
             let now = unix_seconds();
-            assert!(fixture.lists.due(&fixture.config, now).is_empty(), "{step}: downloaded again at once");
+            assert!(
+                fixture.lists.due_now(&fixture.config, now).is_empty(),
+                "{step}: downloaded again at once"
+            );
             fixture.rewrite(list, &if list == 0 { text("a.com") } else { "||b.com^\n".into() });
             fixture.lists.available = || 0;
             fixture.lists.request_update(None);
@@ -1660,7 +1684,7 @@ mod tests {
         fixture.turn_in_memory(10).await;
         fixture.rewrite(0, "||c.com^\n");
         fixture.lists.request_update(Some("list0".into()));
-        let group = fixture.lists.due_groups(&fixture.config).concat();
+        let group = fixture.lists.due_groups(&fixture.config, &fixture.lists.take_requests()).concat();
         fixture.lists.update(group, &fixture.config, &NoLookup, &fixture.tls).await;
         let file = fixture.lists.file("list0");
         let mut bytes = fs::read(&file).unwrap();
@@ -1670,12 +1694,54 @@ mod tests {
         assert!(fixture.lists.compile(&fixture.config, 20).is_none(), "a damaged list was used");
         assert_eq!(fixture.blocked(), ["a.com", "b.com"], "the previous set");
         let now = unix_seconds();
-        assert!(fixture.lists.due(&fixture.config, now).is_empty(), "downloaded again at once");
-        let later = fixture.lists.due(&fixture.config, now + FIRST_RETRY + 5);
+        assert!(fixture.lists.due_now(&fixture.config, now).is_empty(), "downloaded again at once");
+        let later = fixture.lists.due_now(&fixture.config, now + FIRST_RETRY + 5);
         assert_eq!(later.iter().map(|list| &list.id).collect::<Vec<_>>(), ["list0"]);
         fixture.lists.request_update(Some("list0".into()));
         assert_eq!(fixture.turn_in_memory(30).await, ["list0"]);
         assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["b.com", "c.com"]));
+    }
+
+    /// Any two of these expressions fit into a set, but not all three.
+    #[tokio::test]
+    async fn an_expression_that_was_dropped_for_lack_of_room_comes_back() {
+        let texts = ["/(.?){400}a[.]com/\n", "/(.?){400}b[.]com/\n", "/(.?){400}c[.]com/\n"];
+        let mut fixture = Fixture::new("dropped", &texts);
+        let set = fixture.update(1).await.unwrap();
+        assert!(blocks(&set, "b.com") && !blocks(&set, "c.com"), "expected: room for the first two only");
+        fixture.config.filter.list[0].enabled = false;
+        let set = fixture.lists.compile(&fixture.config, 2).unwrap();
+        assert!(!blocks(&set, "a.com"));
+        assert!(blocks(&set, "c.com"), "c.com is not blocked although its list has room now");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_requested_during_a_compilation_is_not_lost() {
+        let mut fixture = Fixture::new("requested", &["||a.com^\n", "||b.com^\n"]);
+        fixture.update(1).await.unwrap();
+        fixture.config.filter.list[1].enabled = false;
+        fixture.rewrite(1, "||c.com^\n");
+        let settings = std::cell::RefCell::new(Arc::new(fixture.config.clone()));
+        fixture.config.filter.list[1].enabled = true;
+        let enabled = Arc::new(fixture.config.clone());
+        let compiled = std::cell::Cell::new(2);
+        let compile = |config: Arc<Config>| {
+            if compiled.get() == 2 {
+                // Someone enables the list while this takes long.
+                *settings.borrow_mut() = enabled.clone();
+                fixture.lists.request_update(Some("list1".into()));
+            }
+            drop(fixture.lists.compile(&config, compiled.replace(compiled.get() + 1)));
+            std::future::ready(())
+        };
+        let current = || settings.borrow().clone();
+        let running = fixture.lists.keep_current(&NoLookup, &fixture.tls, current, compile);
+        tokio::select! {
+            () = running => {}
+            () = tokio::time::sleep(Duration::from_secs(10)) => {}
+        }
+        let set = fixture.lists.open_compiled();
+        assert!(blocks(&set, "c.com"), "the list was not downloaded after it was enabled and requested");
     }
 
     #[tokio::test]
@@ -1716,19 +1782,6 @@ mod tests {
             // Both hash with the seed of the first set.
             assert!(read_set(&fixture) == quick, "{what}: another set than from a full compilation");
         }
-    }
-
-    /// Any two of these expressions fit into a set, but not all three.
-    #[tokio::test]
-    async fn an_expression_that_was_dropped_for_lack_of_room_comes_back() {
-        let texts = ["/(.?){400}a[.]com/\n", "/(.?){400}b[.]com/\n", "/(.?){400}c[.]com/\n"];
-        let mut fixture = Fixture::new("dropped", &texts);
-        let set = fixture.update(1).await.unwrap();
-        assert!(blocks(&set, "b.com") && !blocks(&set, "c.com"), "expected: room for the first two only");
-        fixture.config.filter.list[0].enabled = false;
-        let set = fixture.lists.compile(&fixture.config, 2).unwrap();
-        assert!(!blocks(&set, "a.com"));
-        assert!(blocks(&set, "c.com"), "c.com is not blocked although its list has room now");
     }
 
     #[tokio::test]
@@ -1812,10 +1865,10 @@ mod tests {
             kind: ListKind::Block,
         });
         let now = unix_seconds();
-        assert_eq!(fixture.lists.due(&fixture.config, now).len(), 1);
+        assert_eq!(fixture.lists.due_now(&fixture.config, now).len(), 1);
         fixture.lists.update_due(&fixture.config, &NoLookup, &fixture.tls).await;
-        assert_eq!(fixture.lists.due(&fixture.config, now).len(), 0);
-        assert_eq!(fixture.lists.due(&fixture.config, now + FIRST_DOWNLOAD_RETRY + 5).len(), 1);
+        assert_eq!(fixture.lists.due_now(&fixture.config, now).len(), 0);
+        assert_eq!(fixture.lists.due_now(&fixture.config, now + FIRST_DOWNLOAD_RETRY + 5).len(), 1);
         assert!((1..=FIRST_DOWNLOAD_RETRY + 5).contains(&fixture.lists.next_due(&fixture.config, now)));
     }
 }
