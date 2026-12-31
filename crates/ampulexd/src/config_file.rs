@@ -131,7 +131,9 @@ fn merge(old: &mut Table, new: &Table, current: Option<&Table>) {
 }
 
 fn merge_item(existing: &mut Item, value: &Item, current: Option<&Item>) {
-    if same(existing, value) {
+    // The file can say the same in another way, as with `2048KiB`, or without
+    // the defaults.
+    if same(existing, value) || current.is_some_and(|current| same(current, value)) {
         return;
     }
     if let (Some(old), Some(new)) = (existing.as_table_mut(), value.as_table_like()) {
@@ -330,6 +332,25 @@ dns_cache = "2MiB"
     #[test]
     fn unchanged_settings_leave_the_file_untouched() {
         assert_eq!(edit(COMMENTED, |_| {}), COMMENTED);
+    }
+
+    #[test]
+    fn settings_written_in_another_way_stay_as_they_are() {
+        let text = concat!(
+            "[limits]\ndns_cache = \"2048KiB\"\n\n",
+            "[dns]\ncache = { min_ttl = 60 }\n\n",
+            "[[dns.pool]]\nname = \"main\"\nupstreams = [\n",
+            "  { url = \"tls://dns.quad9.net\", addresses = [\"9.9.9.9\"] }, # quad9\n",
+            "  \"tls://dns.example\", # another\n]\n\n",
+            "[panel]\nport = 9000\n",
+        );
+        let edited = edit(text, |c| c.panel.port = 9001);
+        assert_eq!(edited, text.replace("9000", "9001"));
+        // The list of a pool also stays when another setting of the pool changes.
+        let edited = edit(text, |c| c.dns.pool[0].strategy = Strategy::Strict);
+        assert!(edited.contains("}, # quad9\n") && edited.contains("strategy = \"strict\""), "{edited}");
+        let edited = edit(text, |c| c.limits.dns_cache = ByteSize::mib(4));
+        assert_eq!(edited, text.replace("2048KiB", "4MiB"));
     }
 
     #[test]
