@@ -54,7 +54,9 @@ export const slug = (text: string) =>
 export function uniqueId(name: string, taken: string[]): string {
   const base = slug(name) || 'item';
   let id = base;
-  for (let n = 2; taken.includes(id) || id === 'custom'; n++) id = `${base}-${n}`;
+  // Ids of lists have to differ in more than case.
+  const used = new Set(taken.map((t) => t.toLowerCase()));
+  for (let n = 2; used.has(id) || id === 'custom'; n++) id = `${base}-${n}`;
   return id;
 }
 

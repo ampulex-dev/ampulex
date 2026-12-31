@@ -1012,14 +1012,20 @@ impl Config {
                 format!("invalid count: {} | expected: at most {}", lists.len(), MAX_LISTS - 1),
             );
         }
-        let mut ids = HashSet::new();
+        // Each list has a file with its id as name, and Windows ignores case there.
+        let (mut ids, mut file_names) = (HashSet::new(), HashSet::from(["custom".to_owned()]));
         for (n, list) in lists.iter().enumerate() {
             let path = format!("filter.list[{n}]");
             i.check(format!("{path}.id"), identifier(&list.id));
-            if list.id == "custom" || !ids.insert(list.id.as_str()) {
+            ids.insert(list.id.as_str());
+            if !file_names.insert(list.id.to_ascii_lowercase()) {
                 i.add(
                     format!("{path}.id"),
-                    format!("invalid id: {:?} | expected: a unique id other than \"custom\"", list.id),
+                    format!(
+                        "invalid id: {:?} | expected: an id other than \"custom\" that no other list has, \
+                         whatever its case",
+                        list.id
+                    ),
                 );
             }
             if !is_web_address(&list.url) && !std::path::Path::new(&list.url).is_absolute() {
@@ -1182,6 +1188,23 @@ mod tests {
             message.contains("\"htps://lists.example/x\"") && !message.contains("secret"),
             "{message} | expected: the address without its login"
         );
+    }
+
+    /// Each list has a file with its id as name, and Windows ignores case there.
+    #[test]
+    fn list_ids_differ_in_more_than_case() {
+        let mut config = Config::default();
+        let mut other = config.filter.list[0].clone();
+        other.id = other.id.to_ascii_uppercase();
+        config.filter.list.push(other);
+        let second = format!("filter.list[{}].id", config.filter.list.len() - 1);
+        assert_eq!(issue_paths(&config), [second.as_str()], "ids that differ only in case were accepted");
+        config.filter.list.pop();
+        config.filter.list[0].id = "Custom".into();
+        assert_eq!(issue_paths(&config), ["filter.list[0].id"], "\"Custom\" was accepted");
+        // Policies name a list as it is written.
+        config.filter.list[0].id = "Ads".into();
+        assert_eq!(config.validate(), []);
     }
 
     #[test]
