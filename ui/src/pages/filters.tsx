@@ -3,7 +3,7 @@ import type { DeviceConfig, ListConfig, ListStatus, PolicyConfig } from '../api.
 import { post } from '../api.ts';
 import { Lines, Num, Select, Text, Toggle } from '../fields.tsx';
 import { bytes, number } from '../format.ts';
-import { store, usePolling, useStore } from '../store.ts';
+import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Action, Ago, Badge, Card, Chip, Empty } from '../ui.tsx';
 
 const ADGUARD = 'https://adguardteam.github.io/HostlistsRegistry/assets';
@@ -42,7 +42,7 @@ const CATALOG: [id: string, name: string, url: string, about: string][] = [
   ],
 ];
 
-export const slug = (text: string) =>
+const slug = (text: string) =>
   text
     .toLowerCase()
     .normalize('NFKD')
@@ -61,7 +61,6 @@ export function uniqueId(name: string, taken: string[]): string {
 }
 
 const currentLists = () => store.value<ListConfig[]>('filter.list');
-const setLists = (next: ListConfig[]) => store.set('filter.list', next);
 const currentPolicies = () => store.value<PolicyConfig[]>('policy');
 
 /** Whether a list other than the one at `index` has this id, so that it is not clear which is meant. */
@@ -116,10 +115,7 @@ function removePolicy(index: number) {
     if (!window.confirm(`Used by: ${names}. ${effect} Remove it?`)) return;
     moveDevices(name, DEFAULT_POLICY);
   }
-  store.set(
-    'policy',
-    currentPolicies().filter((_, n) => n !== index),
-  );
+  store.removeAt('policy', index);
 }
 
 /** Removes a list, also from the policies that use it, or the daemon would refuse to save. */
@@ -133,7 +129,7 @@ function removeList(index: number) {
     if (widened.length > 0 && !window.confirm(question)) return;
     changePolicyLists(id, null);
   }
-  setLists(currentLists().filter((_, n) => n !== index));
+  store.removeAt('filter.list', index);
 }
 
 export function Filters() {
@@ -166,24 +162,19 @@ export function Filters() {
 function Lists() {
   const { data, reload } = usePolling<ListStatus[]>('/lists', 5);
   // Their number and addresses, which the catalog below needs.
-  const addresses = useStore((s) => JSON.stringify(s.value<ListConfig[]>('filter.list').map((l) => l.url)));
-  const urls = JSON.parse(addresses) as string[];
+  const urls = useStoreCopy((s) => s.value<ListConfig[]>('filter.list').map((l) => l.url));
   const [url, setUrl] = useState('');
   const add = (name: string, location: string, id?: string) => {
-    const lists = currentLists();
-    setLists([
-      ...lists,
-      {
-        id: uniqueId(
-          id ?? name,
-          lists.map((l) => l.id),
-        ),
-        name,
-        url: location,
-        enabled: true,
-        kind: 'block',
-      },
-    ]);
+    store.append('filter.list', {
+      id: uniqueId(
+        id ?? name,
+        currentLists().map((l) => l.id),
+      ),
+      name,
+      url: location,
+      enabled: true,
+      kind: 'block',
+    });
   };
   const addUrl = (event: Event) => {
     event.preventDefault();
@@ -326,20 +317,17 @@ function ListItem({ index, statuses }: { index: number; statuses: ListStatus[] |
 function Policies() {
   const count = useStore((s) => s.value<PolicyConfig[]>('policy').length);
   const add = () => {
-    const policies = store.value<PolicyConfig[]>('policy');
-    store.set('policy', [
-      ...policies,
-      {
-        name: uniqueId(
-          policies.some((p) => p.name === 'default') ? 'policy' : 'default',
-          policies.map((p) => p.name),
-        ),
-        blocking: true,
-        lists: [],
-        block: [],
-        allow: [],
-      },
-    ]);
+    const policies = currentPolicies();
+    store.append('policy', {
+      name: uniqueId(
+        policies.some((p) => p.name === 'default') ? 'policy' : 'default',
+        policies.map((p) => p.name),
+      ),
+      blocking: true,
+      lists: [],
+      block: [],
+      allow: [],
+    });
   };
   return (
     <Card
@@ -363,22 +351,17 @@ function Policies() {
 
 function Policy({ index }: { index: number }) {
   const policy = useStore((s) => s.value<PolicyConfig | undefined>(`policy.${index}`));
-  const names = useStore((s) =>
-    JSON.stringify(s.value<ListConfig[]>('filter.list').map(({ id, name }) => [id, name || id])),
+  const lists = useStoreCopy((s) =>
+    s.value<ListConfig[]>('filter.list').map(({ id, name }): [string, string] => [id, name || id]),
   );
   if (!policy) return null;
-  const lists = JSON.parse(names) as [id: string, name: string][];
   const path = `policy.${index}`;
   // Devices on “default” have no policy of their own, so they stay there.
   const rename = (before: string, after: string) => {
     if (before !== DEFAULT_POLICY && !sharedName(before, index) && !sharedName(after, index))
       moveDevices(before, after);
   };
-  const toggle = (id: string) =>
-    store.set(
-      `${path}.lists`,
-      policy.lists.includes(id) ? policy.lists.filter((l) => l !== id) : [...policy.lists, id],
-    );
+  const toggle = (id: string) => store.toggle(`${path}.lists`, id);
   return (
     <li>
       <details>

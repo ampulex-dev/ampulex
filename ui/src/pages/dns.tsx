@@ -12,9 +12,9 @@ import type {
 } from '../api.gen.ts';
 import { post } from '../api.ts';
 import { Bind } from '../bind.tsx';
-import { Lines, Num, NumberInput, Select, Text, Toggle } from '../fields.tsx';
+import { Lines, Num, NumberInput, noteBelow, Select, Text, Toggle } from '../fields.tsx';
 import { milliseconds, number, queries } from '../format.ts';
-import { store, usePolling, useStore } from '../store.ts';
+import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Action, Badge, Card, Empty } from '../ui.tsx';
 import { uniqueId } from './filters.tsx';
 
@@ -170,16 +170,15 @@ export function Dns() {
   );
 }
 
-/** Choices of a pool, as a text that stays the same while no name changes. */
+/** Choices of a pool, which change only with its names. */
 function usePoolNames(): [string, string][] {
-  const names = useStore((s) => JSON.stringify(s.value<PoolConfig[]>('dns.pool').map((p) => p.name)));
-  return (JSON.parse(names) as string[]).map((name) => [name, name]);
+  const names = useStoreCopy((s) => s.value<PoolConfig[]>('dns.pool').map((p) => p.name));
+  return names.map((name) => [name, name]);
 }
 
 function Upstreams() {
   const pools = useStore((s) => s.value<PoolConfig[]>('dns.pool'));
   const { data } = usePolling<UpstreamStatus[]>('/upstreams', 3);
-  const poolNames = pools.map((p): [string, string] => [p.name, p.name]);
   return (
     <Card
       title="Upstream servers"
@@ -188,18 +187,15 @@ function Upstreams() {
         <button
           type="button"
           onClick={() =>
-            store.set('dns.pool', [
-              ...pools,
-              {
-                name: uniqueId(
-                  'pool',
-                  pools.map((p) => p.name),
-                ),
-                strategy: 'strict',
-                upstreams: ['udp://192.168.1.1'],
-                fallback: null,
-              },
-            ])
+            store.append('dns.pool', {
+              name: uniqueId(
+                'pool',
+                pools.map((p) => p.name),
+              ),
+              strategy: 'strict',
+              upstreams: ['udp://192.168.1.1'],
+              fallback: null,
+            })
           }
         >
           Add pool
@@ -211,16 +207,15 @@ function Upstreams() {
           key={index}
           index={index}
           pool={pool}
-          others={poolNames.filter(([name]) => name !== pool.name)}
+          others={pools.map((p) => p.name).filter((name) => name !== pool.name)}
           status={data?.filter((s) => s.pool === pool.name) ?? []}
           remove={
             pools.length > 1
               ? () => {
-                  const next = pools.filter((p) => p !== pool);
                   // If the first one is in this network, its names would go to the next one.
-                  const question = `Names without a route go to the first pool. That would be “${next[0]?.name}” instead of “${pool.name}”. Remove it?`;
+                  const question = `Names without a route go to the first pool. That would be “${pools[1]?.name}” instead of “${pool.name}”. Remove it?`;
                   if (index === 0 && !window.confirm(question)) return;
-                  store.set('dns.pool', next);
+                  store.removeAt('dns.pool', index);
                 }
               : undefined
           }
@@ -264,16 +259,13 @@ function BlockedAnswers() {
 function Pool(props: {
   index: number;
   pool: PoolConfig;
-  others: [string, string][];
+  others: string[];
   status: UpstreamStatus[];
   remove: (() => void) | undefined;
 }) {
   const path = `dns.pool.${props.index}`;
   const { upstreams, strategy } = props.pool;
-  const setUpstreams = (next: UpstreamConfig[]) => store.set(`${path}.upstreams`, next);
-  const issue = useStore(
-    (s) => s.issues.find((i) => i.path.startsWith(`dns.pool[${props.index}].upstreams`))?.message,
-  );
+  const issue = useStore((s) => s.issueWithin(`${path}.upstreams`));
   const users = useStore((s) => (s.draft ? poolUsers(s.draft, props.index).join('; ') : ''));
   // The pool whose removal was refused. Another one may take its place here.
   const [refused, setRefused] = useState('');
@@ -300,7 +292,7 @@ function Pool(props: {
           path={`${path}.fallback`}
           label="When the pool fails"
           empty="Answer with an error"
-          options={props.others.map(([name]) => [name, `Use pool ${name}`])}
+          options={props.others.map((name) => [name, `Use pool ${name}`])}
         />
       </div>
       <ul class="items">
@@ -310,8 +302,14 @@ function Pool(props: {
             detail={toDetail(upstream)}
             weighted={strategy === 'weighted'}
             status={props.status.find((s) => s.url === toDetail(upstream).url)}
-            change={(next) => setUpstreams(upstreams.map((u, n) => (n === index ? fromDetail(next) : u)))}
-            remove={() => setUpstreams(upstreams.filter((_, n) => n !== index))}
+            // The whole list, so that the errors of all its entries go.
+            change={(next) =>
+              store.set(
+                `${path}.upstreams`,
+                upstreams.map((u, n) => (n === index ? fromDetail(next) : u)),
+              )
+            }
+            remove={() => store.removeAt(`${path}.upstreams`, index)}
           />
         ))}
       </ul>
@@ -323,7 +321,7 @@ function Pool(props: {
           onChange={(e) => {
             const url = e.currentTarget.value;
             e.currentTarget.value = '';
-            setUpstreams([...upstreams, url === 'other' ? 'https://' : url]);
+            store.append(`${path}.upstreams`, url === 'other' ? 'https://' : url);
           }}
         >
           <option value="" disabled>
@@ -436,10 +434,10 @@ function Upstream(props: {
               describedBy={props.weighted ? undefined : `${weightId}-help`}
               onValue={(weight) => props.change({ ...detail, weight })}
             />
-            {!props.weighted && (
-              <p class="help" id={`${weightId}-help`}>
-                Used only by the strategy “Random, by weight”.
-              </p>
+            {noteBelow(
+              'help',
+              `${weightId}-help`,
+              !props.weighted && 'Used only by the strategy “Random, by weight”.',
             )}
           </div>
         </div>
@@ -451,7 +449,6 @@ function Upstream(props: {
 function Routes() {
   const pools = usePoolNames();
   const count = useStore((s) => s.value<RouteConfig[]>('dns.route').length);
-  const routes = () => store.value<RouteConfig[]>('dns.route');
   return (
     <Card
       title="Routes"
@@ -460,10 +457,7 @@ function Routes() {
         <button
           type="button"
           onClick={() =>
-            store.set('dns.route', [
-              ...routes(),
-              { domains: ['lan'], pool: pools[0]?.[0] ?? 'main', fallback: 'none' },
-            ])
+            store.append('dns.route', { domains: ['lan'], pool: pools[0]?.[0] ?? 'main', fallback: 'none' })
           }
         >
           Add route
@@ -486,16 +480,7 @@ function Routes() {
               ]}
             />
           </div>
-          <button
-            type="button"
-            class="danger"
-            onClick={() =>
-              store.set(
-                'dns.route',
-                routes().filter((_, n) => n !== index),
-              )
-            }
-          >
+          <button type="button" class="danger" onClick={() => store.removeAt('dns.route', index)}>
             Remove route
           </button>
         </div>
@@ -506,16 +491,12 @@ function Routes() {
 
 function Records() {
   const count = useStore((s) => s.value<RecordConfig[]>('dns.record').length);
-  const records = () => store.value<RecordConfig[]>('dns.record');
   return (
     <Card
       title="Local records"
       help="Names of your own machines. *.apps.lan covers all subdomains. The value is an address or another name."
       actions={
-        <button
-          type="button"
-          onClick={() => store.set('dns.record', [...records(), { name: '', value: '', ttl: 300 }])}
-        >
+        <button type="button" onClick={() => store.append('dns.record', { name: '', value: '', ttl: 300 })}>
           Add record
         </button>
       }
@@ -527,16 +508,7 @@ function Records() {
             <Text path={`dns.record.${index}.name`} label="Name" placeholder="nas.lan" />
             <Text path={`dns.record.${index}.value`} label="Address or name" placeholder="192.168.1.10" />
             <Num path={`dns.record.${index}.ttl`} label="Remember for" unit="s" />
-            <button
-              type="button"
-              class="danger"
-              onClick={() =>
-                store.set(
-                  'dns.record',
-                  records().filter((_, n) => n !== index),
-                )
-              }
-            >
+            <button type="button" class="danger" onClick={() => store.removeAt('dns.record', index)}>
               Remove
             </button>
           </li>

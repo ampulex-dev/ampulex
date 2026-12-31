@@ -12,7 +12,7 @@ const RANGES: [minutes: number, label: string][] = [
   [1440, '24 hours'],
 ];
 
-export function useStatus() {
+function useStatus() {
   const [status, setStatus] = useState<Status | null>(null);
   const reload = () => get<Status>('/status').then(setStatus);
   // The stream sends a status as soon as it opens. A proxy that holds streams

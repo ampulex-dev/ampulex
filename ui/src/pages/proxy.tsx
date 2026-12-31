@@ -3,9 +3,9 @@ import { call, post } from '../api.ts';
 import type { PageProps } from '../app.tsx';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Toggle } from '../fields.tsx';
-import { bytes, number } from '../format.ts';
+import { bytes, calendarDate, number } from '../format.ts';
 import { usePolling, useStore } from '../store.ts';
-import { Action, Ago, Badge, Card } from '../ui.tsx';
+import { Action, Ago, Badge, Card, Empty } from '../ui.tsx';
 import { LEVELS } from './devices.tsx';
 
 function Pairs({ pairs }: { pairs: PassthroughPair[] }) {
@@ -26,7 +26,6 @@ export function ProxyPage({ capabilities }: PageProps) {
   const redirects = useStore((s) => s.value<boolean>('transparent.enabled'));
   const { data, reload } = usePolling<ProxyStatus>('/proxy', 3);
   const then = (request: Promise<unknown>) => request.then(reload);
-  const date = (unix: number) => new Date(unix * 1000).toLocaleDateString();
   const passedFor = (reason: PassthroughReason) =>
     data?.passthrough.filter((pair) => pair.reason === reason) ?? [];
   const refused = passedFor('certificate-refused');
@@ -127,7 +126,7 @@ export function ProxyPage({ capabilities }: PageProps) {
                 <code class="wrap">{data.ca.fingerprint}</code>
               </dd>
               <dt>Valid until</dt>
-              <dd>{date(data.ca.expires)}</dd>
+              <dd>{calendarDate(data.ca.expires)}</dd>
               <dt>Private key</dt>
               <dd>
                 {capabilities.isolated_ca
@@ -149,7 +148,7 @@ export function ProxyPage({ capabilities }: PageProps) {
             </div>
           </>
         ) : (
-          <p class="empty">Created when the proxy runs for the first time.</p>
+          <Empty>Created when the proxy runs for the first time.</Empty>
         )}
       </Card>
 

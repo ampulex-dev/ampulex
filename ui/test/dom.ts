@@ -26,6 +26,11 @@ export class FakeDaemon {
     this.routes.set(route, handler);
   }
 
+  /** Paths that have nothing to list. */
+  empty(...paths: string[]) {
+    for (const path of paths) this.on(`GET ${path}`, () => []);
+  }
+
   fetch = async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     const path = url.replace('/api/v1', '');
@@ -40,6 +45,9 @@ export class FakeDaemon {
     return { ok: true, status: 200, json: async () => content };
   };
 }
+
+/** A handler whose answer does not come. */
+export const never = () => new Promise<never>(() => {});
 
 export class FakeEventSource {
   static readonly CLOSED = 2;
@@ -151,4 +159,23 @@ export async function type(input: HTMLElement, value: string) {
 export async function click(element: HTMLElement) {
   await act(() => element.click());
   await settle();
+}
+
+/** Types into an input and leaves it, as a browser reports it. */
+export async function retype(input: HTMLElement, ...values: string[]) {
+  await act(() => void input.dispatchEvent(new Event('focus')));
+  for (const value of values) await type(input, value);
+  await act(() => void input.dispatchEvent(new Event('change', { bubbles: true })));
+}
+
+/** Answers what the page asks with `agree`, which may be changed later, and keeps the questions. */
+export function confirms(page: { window: Window }, agree: boolean) {
+  const questions = { asked: [] as string[], agree };
+  Object.assign(page.window, {
+    confirm: (message: string) => {
+      questions.asked.push(message);
+      return questions.agree;
+    },
+  });
+  return questions;
 }

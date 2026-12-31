@@ -1,6 +1,6 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { whileVisible } from './api.ts';
+import { messageOf, whileVisible } from './api.ts';
 import { ago } from './format.ts';
 
 export function Card(props: {
@@ -52,7 +52,7 @@ export function Action(props: {
     try {
       await props.run();
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
+      setError(messageOf(failure));
     } finally {
       setBusy(false);
     }

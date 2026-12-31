@@ -16,7 +16,20 @@ import { Queries } from '../src/pages/queries.tsx';
 import { Settings } from '../src/pages/settings.tsx';
 import { panelAddress, store, usePolling } from '../src/store.ts';
 import { Ago, Meter } from '../src/ui.tsx';
-import { browser, button, click, FakeEventSource, find, Refusal, settle, show, type } from './dom.ts';
+import {
+  browser,
+  button,
+  click,
+  confirms,
+  FakeEventSource,
+  find,
+  never,
+  Refusal,
+  retype,
+  settle,
+  show,
+  type,
+} from './dom.ts';
 
 const page = browser();
 
@@ -72,15 +85,64 @@ beforeEach(() => {
 
 const input = (selector = 'input') => find<HTMLInputElement>(page.root, selector);
 
-/** Types into the first field with this label and leaves it, as a browser reports it. */
-async function retype(label: string, ...values: string[]) {
+/** The control of the first field with this label. */
+function control(label: string) {
   const found = [...page.root.querySelectorAll('label')].find((l) => l.textContent === label);
   const element = page.window.document.getElementById(found?.getAttribute('for') ?? '') as unknown;
-  const box = element as HTMLInputElement;
-  await act(() => void box.dispatchEvent(new Event('focus')));
-  for (const value of values) await type(box, value);
-  await act(() => void box.dispatchEvent(new Event('change', { bubbles: true })));
+  return element as HTMLInputElement;
 }
+
+/** What the settings page asks for besides the configuration. */
+function emptySettings() {
+  page.daemon.on('GET /status', never);
+  page.daemon.empty('/tokens', '/interfaces');
+}
+
+/** A daemon that takes each save, and then has the configuration it had. */
+function acceptsSaves(warnings: () => string[] = () => []) {
+  page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: warnings() }));
+  page.daemon.on('GET /config', () => document_(config(), 'r2'));
+}
+
+/** A daemon with a session for the panel. */
+function loggedIn(csrf = 'c') {
+  page.daemon.on('GET /info', () => ({
+    name: 'Ampulex',
+    version: '1',
+    setup_required: false,
+    authenticated: true,
+    capabilities: {},
+  }));
+  page.daemon.on('GET /session', () => ({ csrf }));
+  page.daemon.on('GET /config', () => document_(config()));
+}
+
+/** Whether closing the page would ask first. */
+function asksBeforeLeaving() {
+  const event = new Event('beforeunload', { cancelable: true });
+  dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+const policy = (name: string, lists: string[] = []) => ({
+  name,
+  blocking: true,
+  lists,
+  block: [],
+  allow: [],
+});
+
+const entry = (id: number, over: Partial<QueryEntry> = {}) =>
+  ({
+    id,
+    time: 0,
+    client: '10.0.0.2',
+    domain: `d${id}.example`,
+    kind: 'A',
+    outcome: 'forwarded',
+    duration_us: 1,
+    ...over,
+  }) as QueryEntry;
 
 describe('number fields', () => {
   test('can be emptied and typed again', async () => {
@@ -109,8 +171,7 @@ describe('number fields', () => {
   });
 
   test('the weight of a server can be emptied', async () => {
-    page.daemon.on('GET /upstreams', () => []);
-    page.daemon.on('GET /interfaces', () => []);
+    page.daemon.empty('/upstreams', '/interfaces');
     await show(page, <Dns />);
     const weight = () => input('.items input[type="number"]');
     await type(weight(), '');
@@ -160,24 +221,11 @@ describe('a field that cannot be read', () => {
 });
 
 test('a new device stays open while its address is typed', async () => {
-  page.daemon.on('GET /devices', () => []);
+  page.daemon.empty('/devices');
   await show(page, <Devices capabilities={{} as never} />);
   await click(button(page.root, 'Add device'));
   await type(find(page.root, 'textarea'), '192.168.1.20');
   expect(find<HTMLDetailsElement>(page.root, 'details').open).toBe(true);
-});
-
-test('what a save could not do is said as such', async () => {
-  page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: ['the port is taken'] }));
-  page.daemon.on('GET /config', () => document_(config(), 'r2'));
-  await show(page, <SaveBar />);
-  await act(() => store.set('server.name', 'x'));
-  await click(button(page.root, 'Save'));
-  expect(page.root.textContent).toContain('Saved, but: the port is taken');
-  await act(() => {
-    store.warnings = ['The password is set, but the memory profile was not saved: disk full'];
-    store.dismiss();
-  });
 });
 
 test('the first setup says that the password is set, though the profile was not saved', async () => {
@@ -195,13 +243,11 @@ test('the first setup says that the password is set, though the profile was not 
   });
   await settle(1000);
   expect(store.warnings).toEqual([`The password is set, but ${warning}`]);
-  store.dismiss();
 });
 
-test('a warning goes with the next save that has none', async () => {
+test('what a save could not do is said as such, until a save that has none', async () => {
   let warnings = ['the port is taken'];
-  page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings }));
-  page.daemon.on('GET /config', () => document_(config(), 'r2'));
+  acceptsSaves(() => warnings);
   await show(page, <SaveBar />);
   await act(() => store.set('server.name', 'x'));
   await click(button(page.root, 'Save'));
@@ -297,16 +343,11 @@ describe('changes that save at once', () => {
 });
 
 describe('the configuration file as text', () => {
-  const asked: string[] = [];
-  let agree = false;
+  let questions: ReturnType<typeof confirms>;
   async function edit() {
-    asked.length = 0;
-    agree = false;
     page.daemon.on('GET /config/raw', () => ({ revision: 'r1', toml: '# old' }));
     page.daemon.on('GET /config', () => document_(config(), 'r2'));
-    page.daemon.on('GET /status', () => new Promise(() => {}));
-    page.daemon.on('GET /tokens', () => []);
-    page.daemon.on('GET /interfaces', () => []);
+    emptySettings();
     await show(
       page,
       <>
@@ -314,12 +355,7 @@ describe('the configuration file as text', () => {
         <SaveBar />
       </>,
     );
-    Object.assign(page.window, {
-      confirm: (message: string) => {
-        asked.push(message);
-        return agree;
-      },
-    });
+    questions = confirms(page, false);
     await click(button(page.root, 'Edit as text'));
   }
   const text = () => find<HTMLTextAreaElement>(page.root, 'textarea.code');
@@ -346,16 +382,26 @@ describe('the configuration file as text', () => {
     await type(text(), '# new');
     await click(button(page.root, 'Close'));
     await click(button(page.root, 'Reload from disk'));
-    expect(asked).toEqual(Array(2).fill('Unsaved changes of the text are lost. Continue?'));
+    expect(questions.asked).toEqual(Array(2).fill('Unsaved changes of the text are lost. Continue?'));
     expect(text().value).toBe('# new');
     expect(page.daemon.requests).not.toContain('POST /config/reload');
-    agree = true;
+    questions.agree = true;
     await click(button(page.root, 'Close'));
     expect(page.root.querySelector('textarea.code')).toBeNull();
     // Nothing to lose, so nothing to ask.
     await click(button(page.root, 'Edit as text'));
     await click(button(page.root, 'Close'));
-    expect(asked).toHaveLength(3);
+    expect(questions.asked).toHaveLength(3);
+  });
+
+  test('asks before it drops unsaved settings', async () => {
+    await edit();
+    await act(() => store.set('server.name', 'x'));
+    await type(text(), '# new');
+    await click(button(page.root, 'Save file'));
+    await click(button(page.root, 'Reload from disk'));
+    expect(questions.asked).toHaveLength(2);
+    expect(page.daemon.requests.filter((r) => r.startsWith('PUT') || r.startsWith('POST'))).toEqual([]);
   });
 
   for (const [name, route, press] of [
@@ -364,7 +410,7 @@ describe('the configuration file as text', () => {
   ] as const) {
     test(`links to the new address when ${name} moves the panel`, async () => {
       await edit();
-      agree = true;
+      questions.agree = true;
       page.daemon.on(route, () => ({
         revision: 'r2',
         warnings: [],
@@ -388,7 +434,9 @@ describe('the configuration file as text', () => {
     await type(text(), '# new');
     await act(() => store.set('server.name', 'not saved'));
     await click(button(page.root, 'Reload from disk'));
-    expect(asked).toEqual(['Unsaved changes of the text and of the settings above are lost. Continue?']);
+    expect(questions.asked).toEqual([
+      'Unsaved changes of the text and of the settings above are lost. Continue?',
+    ]);
     expect([text().value, store.value('server.name')]).toEqual(['# new', 'not saved']);
   });
 
@@ -402,65 +450,49 @@ describe('the configuration file as text', () => {
 });
 
 test('leaving asks first while the text of the file is edited', async () => {
-  page.daemon.on('GET /info', () => ({ name: 'T', version: '1', authenticated: true, capabilities: {} }));
-  page.daemon.on('GET /session', () => ({ csrf: 'c' }));
-  page.daemon.on('GET /config', () => document_(config()));
+  loggedIn();
+  emptySettings();
   page.daemon.on('GET /config/raw', () => ({ revision: 'r1', toml: '# old' }));
-  page.daemon.on('GET /status', () => new Promise(() => {}));
-  page.daemon.on('GET /tokens', () => []);
-  page.daemon.on('GET /interfaces', () => []);
   location.hash = '#settings';
   await show(page, <App />);
-  const leave = () => {
-    const event = new Event('beforeunload', { cancelable: true });
-    dispatchEvent(event);
-    return event.defaultPrevented;
-  };
   await click(button(page.root, 'Edit as text'));
-  expect(leave()).toBe(false);
+  expect(asksBeforeLeaving()).toBe(false);
   await type(find(page.root, 'textarea.code'), '# new');
-  expect(leave()).toBe(true);
+  expect(asksBeforeLeaving()).toBe(true);
 });
 
 describe('lists that policies use', () => {
   const list = (id: string, name: string) =>
     ({ id, name, url: `https://${id}.example/list`, enabled: true, kind: 'block' }) as const;
-  const policy = (name: string, lists: string[]) => ({ name, blocking: true, lists, block: [], allow: [] });
   const policies = () => store.value<{ lists: string[] }[]>('policy').map((p) => p.lists);
-  const asked: string[] = [];
-  let agree = true;
+  let questions: ReturnType<typeof confirms>;
 
   async function filters(...used: string[][]) {
-    asked.length = 0;
-    agree = true;
     const draft = config();
     draft.filter.list = [list('ads', 'Ads'), list('adult', 'Adult')];
     draft.policy = used.map((lists, n) => policy(`p${n}`, lists));
     store.draft = store.saved = draft;
-    page.daemon.on('GET /lists', () => []);
+    page.daemon.empty('/lists');
     await show(page, <Filters />);
-    Object.assign(page.window, {
-      confirm: (message: string) => {
-        asked.push(message);
-        return agree;
-      },
-    });
+    questions = confirms(page, true);
   }
 
   test('a removed list leaves them', async () => {
     await filters(['ads', 'adult'], []);
     await click(button(page.root, 'Remove'));
     expect(policies()).toEqual([['adult'], []]);
-    expect(asked).toEqual([]);
+    expect(questions.asked).toEqual([]);
   });
 
   test('removing the only list of a policy asks first', async () => {
     await filters(['ads']);
-    agree = false;
+    questions.agree = false;
     await click(button(page.root, 'Remove'));
-    expect(asked).toEqual(['This is the only list of: p0. Without it, all lists apply there. Remove it?']);
+    expect(questions.asked).toEqual([
+      'This is the only list of: p0. Without it, all lists apply there. Remove it?',
+    ]);
     expect([policies(), store.value<unknown[]>('filter.list').length]).toEqual([[['ads']], 2]);
-    agree = true;
+    questions.agree = true;
     await click(button(page.root, 'Remove'));
     expect([policies(), store.value<unknown[]>('filter.list').length]).toEqual([[[]], 1]);
   });
@@ -468,13 +500,13 @@ describe('lists that policies use', () => {
   test('a new id reaches them once it is typed', async () => {
     await filters(['ads', 'adult']);
     // On the way it is the id of the other list, which must stay apart.
-    await retype('Id', 'adul', 'adult', 'adult-ads');
+    await retype(control('Id'), 'adul', 'adult', 'adult-ads');
     expect(policies()).toEqual([['adult-ads', 'adult']]);
   });
 
   test('an id of another list takes nothing over', async () => {
     await filters(['ads']);
-    await retype('Id', 'adult');
+    await retype(control('Id'), 'adult');
     expect(policies()).toEqual([['ads']]);
   });
 
@@ -489,16 +521,13 @@ describe('lists that policies use', () => {
 });
 
 describe('policies that devices use', () => {
-  const asked: string[] = [];
-  let agree = true;
+  let questions: ReturnType<typeof confirms>;
 
   async function policies(names: string[], ...used: string[]) {
-    asked.length = 0;
-    agree = true;
     const draft = config();
     // Lists have a “Name” too, which would come first.
     draft.filter.list = [];
-    draft.policy = names.map((name) => ({ name, blocking: true, lists: [], block: [], allow: [] }));
+    draft.policy = names.map((name) => policy(name));
     draft.device = used.map((policy, n) => ({
       id: `d${n}`,
       name: n === 0 ? 'TV' : '',
@@ -507,14 +536,9 @@ describe('policies that devices use', () => {
       level: null,
     }));
     store.draft = store.saved = draft;
-    page.daemon.on('GET /lists', () => []);
+    page.daemon.empty('/lists');
     await show(page, <Filters />);
-    Object.assign(page.window, {
-      confirm: (message: string) => {
-        asked.push(message);
-        return agree;
-      },
-    });
+    questions = confirms(page, true);
   }
   const used = () => store.value<{ policy: string }[]>('device').map((d) => d.policy);
   const count = () => store.value<unknown[]>('policy').length;
@@ -522,23 +546,23 @@ describe('policies that devices use', () => {
   test('a new name reaches them once it is typed', async () => {
     await policies(['kid', 'kids-old'], 'kid', 'kid', 'kids-old');
     // On the way it is the name of the other policy.
-    await retype('Name', 'kids-ol', 'kids-old', 'children');
+    await retype(control('Name'), 'kids-ol', 'kids-old', 'children');
     expect(used()).toEqual(['children', 'children', 'kids-old']);
   });
 
   test('devices on “default” stay there when that policy gets another name', async () => {
     await policies(['default'], 'default');
-    await retype('Name', 'kids');
+    await retype(control('Name'), 'kids');
     expect(used()).toEqual(['default']);
   });
 
   test('removing one in use names the devices and moves them to the default', async () => {
     await policies(['kids'], 'kids', 'kids', 'default');
-    agree = false;
+    questions.agree = false;
     await click(button(page.root, 'Remove policy'));
-    expect(asked).toEqual(['Used by: TV, d1. They move to the policy “default”. Remove it?']);
+    expect(questions.asked).toEqual(['Used by: TV, d1. They move to the policy “default”. Remove it?']);
     expect([used(), count()]).toEqual([['kids', 'kids', 'default'], 1]);
-    agree = true;
+    questions.agree = true;
     await click(button(page.root, 'Remove policy'));
     expect([used(), count()]).toEqual([['default', 'default', 'default'], 0]);
   });
@@ -546,7 +570,7 @@ describe('policies that devices use', () => {
   test('removing the default in use says what applies then', async () => {
     await policies(['default'], 'default');
     await click(button(page.root, 'Remove policy'));
-    expect(asked).toEqual([
+    expect(questions.asked).toEqual([
       'Used by: TV. Without it, the built-in “default” applies every list to them. Remove it?',
     ]);
     expect([used(), count()]).toEqual([['default'], 0]);
@@ -555,7 +579,7 @@ describe('policies that devices use', () => {
   test('removing one that nothing uses asks nothing', async () => {
     await policies(['kids'], 'default');
     await click(button(page.root, 'Remove policy'));
-    expect([asked, count()]).toEqual([[], 0]);
+    expect([questions.asked, count()]).toEqual([[], 0]);
   });
 });
 
@@ -575,8 +599,7 @@ describe('pools that are used', () => {
       { domains: ['corp.example'], pool: 'main', fallback: 'lan' },
     ];
     store.draft = store.saved = draft;
-    page.daemon.on('GET /upstreams', () => []);
-    page.daemon.on('GET /interfaces', () => []);
+    page.daemon.empty('/upstreams', '/interfaces');
     await show(page, <Dns />);
   }
   const references = () => {
@@ -591,10 +614,7 @@ describe('pools that are used', () => {
   /** Renames the second pool. */
   async function rename(...values: string[]) {
     const second = page.root.querySelectorAll('.pool')[1] as HTMLElement;
-    const box = second.querySelector('input') as HTMLInputElement;
-    await act(() => void box.dispatchEvent(new Event('focus')));
-    for (const value of values) await type(box, value);
-    await act(() => void box.dispatchEvent(new Event('change', { bubbles: true })));
+    await retype(find(second, 'input'), ...values);
   }
 
   test('a new name reaches the routes and both kinds of fallback', async () => {
@@ -646,25 +666,18 @@ describe('pools that are used', () => {
   test('the first one is removed only after a question that names the next', async () => {
     await pools();
     await act(() => store.set('dns.route', []));
-    const asked: string[] = [];
-    let agree = false;
-    Object.assign(page.window, {
-      confirm: (message: string) => {
-        asked.push(message);
-        return agree;
-      },
-    });
+    const questions = confirms(page, false);
     await click(remove(0));
     expect(names()).toEqual(['main', 'lan', 'spare']);
-    expect(asked).toEqual([
+    expect(questions.asked).toEqual([
       'Names without a route go to the first pool. That would be “lan” instead of “main”. Remove it?',
     ]);
-    agree = true;
+    questions.agree = true;
     await click(remove(0));
     expect(names()).toEqual(['lan', 'spare']);
     // The others answer only what names them.
     await click(remove(1));
-    expect([names(), asked.length]).toEqual([['lan'], 2]);
+    expect([names(), questions.asked.length]).toEqual([['lan'], 2]);
   });
 });
 
@@ -673,8 +686,7 @@ describe('the answer of a server test', () => {
     const draft = config();
     draft.dns.pool = [{ name: 'main', strategy: 'strict', upstreams }];
     store.draft = store.saved = draft;
-    page.daemon.on('GET /upstreams', () => []);
-    page.daemon.on('GET /interfaces', () => []);
+    page.daemon.empty('/upstreams', '/interfaces');
     await show(page, <Dns />);
     await click(button(page.root, 'Test'));
   }
@@ -706,7 +718,6 @@ describe('the answer of a server test', () => {
 });
 
 test('a conflict offers to load the file again', async () => {
-  let asked = '';
   page.daemon.on('PUT /config', () => new Refusal(409, 'the file was edited; reload it first'));
   page.daemon.on('POST /config/reload', () => ({ revision: 'r2', warnings: [] }));
   page.daemon.on('GET /config', () => document_(config(), 'r2'));
@@ -717,44 +728,15 @@ test('a conflict offers to load the file again', async () => {
   expect([...page.root.querySelectorAll('button')].map((b) => b.textContent)).toEqual([
     'Reload the configuration',
   ]);
-  Object.assign(page.window, {
-    confirm: (message: string) => {
-      asked = message;
-      return true;
-    },
-  });
+  const questions = confirms(page, true);
   await click(button(page.root, 'Reload'));
-  expect(asked).toContain('Unsaved changes are lost');
+  expect(questions.asked).toEqual([expect.stringContaining('Unsaved changes are lost')]);
   expect(page.daemon.requests.slice(1)).toEqual(['POST /config/reload', 'GET /config']);
   expect([store.dirty, store.error, store.conflict]).toEqual([false, '', false]);
 });
 
-test('the configuration file asks before it drops unsaved settings', async () => {
-  const asked: string[] = [];
-  page.daemon.on('GET /config/raw', () => ({ revision: 'r1', toml: '' }));
-  page.daemon.on('GET /status', () => new Promise(() => {}));
-  page.daemon.on('GET /tokens', () => []);
-  page.daemon.on('GET /interfaces', () => []);
-  await show(page, <Settings />);
-  Object.assign(page.window, {
-    confirm: (message: string) => {
-      asked.push(message);
-      return false;
-    },
-  });
-  await click(button(page.root, 'Edit as text'));
-  await act(() => store.set('server.name', 'x'));
-  await type(find(page.root, 'textarea.code'), '# new');
-  await click(button(page.root, 'Save file'));
-  await click(button(page.root, 'Reload from disk'));
-  expect(asked).toHaveLength(2);
-  expect(page.daemon.requests.filter((r) => r.startsWith('PUT') || r.startsWith('POST'))).toEqual([]);
-});
-
 test('password managers see the change of the password as a form', async () => {
-  page.daemon.on('GET /status', () => new Promise(() => {}));
-  page.daemon.on('GET /tokens', () => []);
-  page.daemon.on('GET /interfaces', () => []);
+  emptySettings();
   await show(page, <Settings />);
   const fields = [...page.root.querySelectorAll('form input[type=password]')];
   expect(fields.map((field) => field.getAttribute('autocomplete'))).toEqual([
@@ -762,6 +744,17 @@ test('password managers see the change of the password as a form', async () => {
     'new-password',
   ]);
   expect(button(page.root, 'Change password').getAttribute('type')).toBe('submit');
+});
+
+test('lists of the draft grow, shrink and toggle, and errors inside them go', () => {
+  store.issues = [{ path: 'filter.rules[0]', message: 'not a rule' }];
+  store.append('filter.rules', 'a');
+  expect(store.issues).toEqual([]);
+  store.toggle('filter.rules', 'b');
+  store.removeAt('filter.rules', 0);
+  expect(store.value<string[]>('filter.rules')).toEqual(['b']);
+  store.toggle('filter.rules', 'b');
+  expect(store.value<string[]>('filter.rules')).toEqual([]);
 });
 
 test('controls point at their help and errors', async () => {
@@ -793,7 +786,7 @@ test('errors of single lines appear below their field', async () => {
 });
 
 test('a list stays the same element while its id is typed', async () => {
-  page.daemon.on('GET /lists', () => []);
+  page.daemon.empty('/lists');
   await show(page, <Filters />);
   const item = find(page.root, '.items li');
   await act(() => store.set('filter.list.0.id', 'ads2'));
@@ -851,22 +844,13 @@ describe('saving', () => {
 });
 
 describe('the whole panel', () => {
-  function daemon(authenticated: () => boolean) {
-    page.daemon.on('GET /info', () => ({
-      name: 'Ampulex',
-      version: '1',
-      setup_required: false,
-      authenticated: authenticated(),
-      capabilities: {},
-    }));
-    page.daemon.on('GET /session', () => ({ csrf: 'c' }));
-    page.daemon.on('GET /config', () => document_(config(), 'r2'));
-    page.daemon.on('GET /devices', () => []);
-    page.daemon.on('GET /lists', () => []);
+  function daemon() {
+    loggedIn();
+    page.daemon.empty('/devices', '/lists');
   }
 
   test('a login does not load over unsaved changes', async () => {
-    daemon(() => true);
+    daemon();
     location.hash = '#devices';
     store.set('server.name', 'not saved');
     await show(page, <App />);
@@ -875,21 +859,16 @@ describe('the whole panel', () => {
   });
 
   test('leaving asks first while there are unsaved changes', async () => {
-    daemon(() => true);
+    daemon();
     location.hash = '#devices';
     await show(page, <App />);
-    const leave = () => {
-      const event = new Event('beforeunload', { cancelable: true });
-      dispatchEvent(event);
-      return event.defaultPrevented;
-    };
-    expect(leave()).toBe(false);
+    expect(asksBeforeLeaving()).toBe(false);
     await act(() => store.set('server.name', 'x'));
-    expect(leave()).toBe(true);
+    expect(asksBeforeLeaving()).toBe(true);
   });
 
   test('each page has its title and takes the focus', async () => {
-    daemon(() => true);
+    daemon();
     location.hash = '#devices';
     await show(page, <App />);
     expect(page.window.document.title).toBe('Devices · Ampulex');
@@ -955,15 +934,10 @@ describe('a daemon that does not answer', () => {
 });
 
 describe('sessions', () => {
-  const info = { name: 'Ampulex', version: '1', setup_required: false, capabilities: {} };
   /** A logged-in panel on the settings page. */
   async function settings() {
-    page.daemon.on('GET /info', () => ({ ...info, authenticated: true }));
-    page.daemon.on('GET /session', () => ({ csrf: 'first' }));
-    page.daemon.on('GET /config', () => document_(config()));
-    page.daemon.on('GET /status', () => new Promise(() => {}));
-    page.daemon.on('GET /tokens', () => []);
-    page.daemon.on('GET /interfaces', () => []);
+    loggedIn('first');
+    emptySettings();
     location.hash = '#settings';
     await show(page, <App />);
   }
@@ -1048,17 +1022,12 @@ test('a panel opened while the daemon is down keeps trying', async () => {
 });
 
 describe('the query log', () => {
-  const entry = (id: number, over: Partial<QueryEntry> = {}) =>
-    ({
-      id,
-      time: 0,
-      client: '10.0.0.2',
-      domain: `d${id}.example`,
-      kind: 'A',
-      outcome: 'forwarded',
-      duration_us: 1,
-      ...over,
-    }) as QueryEntry;
+  /** The page with a log that holds `entries`. */
+  async function showLog(...entries: QueryEntry[]) {
+    page.daemon.on('GET /queries', () => ({ entries }));
+    await show(page, <Queries />);
+    await settle(200);
+  }
   const ids = () =>
     [...page.root.querySelectorAll('td.domain')].map((cell) => Number(cell.textContent?.match(/\d+/)?.[0]));
   const stream = () => FakeEventSource.opened.at(-1) as FakeEventSource;
@@ -1135,21 +1104,16 @@ describe('the query log', () => {
   });
 
   test('says that a rule was saved and may take a while', async () => {
-    page.daemon.on('GET /queries', () => ({ entries: [entry(1, { outcome: 'blocked' })] }));
-    page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: [] }));
-    page.daemon.on('GET /config', () => document_(config(), 'r2'));
+    acceptsSaves();
     page.daemon.on('POST /check', () => ({ blocked: false, policy: 'default' }));
-    await show(page, <Queries />);
-    await settle(200);
+    await showLog(entry(1, { outcome: 'blocked' }));
     await click(button(page.root, 'd1.example'));
     await click(button(page.root, 'Always allow'));
     expect(page.root.textContent).toContain('Saved. Devices may remember the old answer for up to 10 s.');
   });
 
   test('says what still decides when a rule changes nothing', async () => {
-    page.daemon.on('GET /queries', () => ({ entries: [entry(1)] }));
-    page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: [] }));
-    page.daemon.on('GET /config', () => document_(config(), 'r2'));
+    acceptsSaves();
     const asked: unknown[] = [];
     let answer: object = {
       blocked: false,
@@ -1160,8 +1124,7 @@ describe('the query log', () => {
       asked.push(body);
       return answer;
     });
-    await show(page, <Queries />);
-    await settle(200);
+    await showLog(entry(1));
     await click(button(page.root, 'd1.example'));
     await click(button(page.root, 'Always block'));
     expect(asked).toEqual([{ domain: 'd1.example', client: '10.0.0.2' }]);
@@ -1179,12 +1142,9 @@ describe('the query log', () => {
     ['IPv6', '2001:db8:1::'],
   ]) {
     test(`does not judge another device for an anonymized ${family} entry`, async () => {
-      page.daemon.on('GET /queries', () => ({ entries: [entry(1, { client: network })] }));
-      page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: [] }));
-      page.daemon.on('GET /config', () => document_(config(), 'r2'));
+      acceptsSaves();
       page.daemon.on('POST /check', () => ({ blocked: true, policy: 'default' }));
-      await show(page, <Queries />);
-      await settle(200);
+      await showLog(entry(1, { client: network as string }));
       await click(button(page.root, 'd1.example'));
       await click(button(page.root, 'Always block'));
       expect(page.daemon.requests).not.toContain('POST /check');
@@ -1195,10 +1155,7 @@ describe('the query log', () => {
   }
 
   test('offers no rule for a name that none can express', async () => {
-    const entries = [entry(1, { domain: 'my printer.lan' }), entry(2, { domain: 'ads.example' })];
-    page.daemon.on('GET /queries', () => ({ entries }));
-    await show(page, <Queries />);
-    await settle(200);
+    await showLog(entry(1, { domain: 'my printer.lan' }), entry(2, { domain: 'ads.example' }));
     await click(button(page.root, 'my printer.lan'));
     expect(page.root.textContent).not.toContain('Always block');
     await click(button(page.root, 'ads.example'));
@@ -1303,8 +1260,7 @@ describe('work that is not needed', () => {
       ttl: 300,
     }));
     store.draft = store.saved = { ...config(), dns: { ...config().dns, record: records } } as Config;
-    page.daemon.on('GET /upstreams', () => []);
-    page.daemon.on('GET /interfaces', () => []);
+    page.daemon.empty('/upstreams', '/interfaces');
     await show(page, <Dns />);
     const name = find(page.root, '.record input');
     // The first one also turns "Use default" and the save bar on.
@@ -1323,8 +1279,7 @@ describe('work that is not needed', () => {
 
   test('the settings ask for the status now and then, and after a save', async () => {
     page.daemon.on('GET /status', () => ({ memory: { limits: [], available: 1, resident: 1 } }));
-    page.daemon.on('GET /interfaces', () => []);
-    page.daemon.on('GET /tokens', () => []);
+    page.daemon.empty('/interfaces', '/tokens');
     const asked = () => page.daemon.requests.filter((r) => r === 'GET /status').length;
     await show(page, <Settings />);
     expect([asked(), FakeEventSource.opened.length]).toEqual([1, 0]);
@@ -1397,32 +1352,20 @@ describe('work that is not needed', () => {
     for (const answer of answers) answer();
     await settle();
     // The stream is older than the filter, which counts all the same.
-    const live = (id: number, domain: string) =>
-      ({ id, domain, time: 0, client: 'c', kind: 'A', outcome: 'forwarded', duration_us: 1 }) as QueryEntry;
     await act(() => {
-      FakeEventSource.opened[0]?.send('query', live(1, 'ads.example'));
-      FakeEventSource.opened[0]?.send('query', live(2, 'other.example'));
+      FakeEventSource.opened[0]?.send('query', entry(1, { domain: 'ads.example' }));
+      FakeEventSource.opened[0]?.send('query', entry(2, { domain: 'other.example' }));
     });
     await settle(500);
     expect(page.root.querySelectorAll('td.domain')).toHaveLength(1);
     // Waiting entries are checked again when they are shown.
-    await act(() => FakeEventSource.opened[0]?.send('query', live(3, 'ads.net')));
+    await act(() => FakeEventSource.opened[0]?.send('query', entry(3, { domain: 'ads.net' })));
     await type(search, 'ads.example');
     await settle(500);
     expect(page.root.textContent).not.toContain('ads.net');
   });
 
   test('new entries render new rows only', async () => {
-    const entry = (id: number) =>
-      ({
-        id,
-        domain: 'a.example',
-        time: 0,
-        client: 'c',
-        kind: 'A',
-        outcome: 'forwarded',
-        duration_us: 1,
-      }) as QueryEntry;
     page.daemon.on('GET /queries', () => ({ entries: [entry(2), entry(1)], next: null }));
     await show(page, <Queries />);
     await settle(200);
@@ -1430,14 +1373,14 @@ describe('work that is not needed', () => {
     const names = await rendered(() => jest.advanceTimersByTime(500));
     expect(names.filter((name) => name === 'Row')).toHaveLength(1);
     // Opening a row renders that row.
-    const opened = await rendered(() => click(button(page.root, 'a.example')));
+    const opened = await rendered(() => click(button(page.root, 'd1.example')));
     expect(opened.filter((name) => name === 'Row')).toHaveLength(1);
   });
 
   test('a logged-in start asks for the session and the configuration at once', async () => {
     page.daemon.on('GET /info', () => ({ name: 'T', authenticated: true, capabilities: {} }));
-    page.daemon.on('GET /session', () => new Promise(() => {}));
-    page.daemon.on('GET /config', () => new Promise(() => {}));
+    page.daemon.on('GET /session', never);
+    page.daemon.on('GET /config', never);
     await show(page, <App />);
     expect(page.daemon.requests).toEqual(['GET /info', 'GET /session', 'GET /config']);
   });
@@ -1464,7 +1407,7 @@ describe('work that is not needed', () => {
   });
 
   test('the overview takes its status from the stream alone', async () => {
-    page.daemon.on('GET /stats', () => new Promise(() => {}));
+    page.daemon.on('GET /stats', never);
     await show(page, <Overview />);
     expect(page.daemon.requests.filter((r) => r.includes('/status'))).toEqual([]);
     expect(FakeEventSource.opened.map((source) => source.url)).toEqual(['/api/v1/events?only=status']);
@@ -1474,7 +1417,7 @@ describe('work that is not needed', () => {
   });
 
   test('the overview asks for the status once when the stream brings none', async () => {
-    page.daemon.on('GET /stats', () => new Promise(() => {}));
+    page.daemon.on('GET /stats', never);
     page.daemon.on('GET /status', () => status);
     await show(page, <Overview />);
     await settle(1000);

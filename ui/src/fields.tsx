@@ -15,9 +15,24 @@ interface Common {
 export const describedBy = (...ids: (string | false | undefined)[]) =>
   ids.filter(Boolean).join(' ') || undefined;
 
-/** The ids of the error and the help that {@link Field} shows below a control. */
-const shownBelow = (id: string, issue: string | undefined, help: ComponentChildren) =>
-  describedBy(issue !== undefined && `${id}-issue`, !!help && `${id}-help`);
+/** The paragraph for an error or a help text below a control, when there is one. */
+export const noteBelow = (kind: 'issue' | 'help', id: string, text: ComponentChildren) =>
+  !!text && (
+    <p class={kind} id={id}>
+      {text}
+    </p>
+  );
+
+/**
+ * What a control of a setting needs: an id, the error of the setting, and for
+ * `aria-describedby` the ids of the error and the help that are shown below it.
+ */
+function useControl({ path, help }: Common) {
+  const id = useId();
+  const issue = useStore((s) => s.issue(path));
+  const below = describedBy(issue !== undefined && `${id}-issue`, !!help && `${id}-help`);
+  return { id, issue, below };
+}
 
 function Field(props: Common & { id: string; wide?: boolean; children: ComponentChildren }) {
   const issue = useStore((s) => s.issue(props.path));
@@ -42,16 +57,8 @@ function Field(props: Common & { id: string; wide?: boolean; children: Component
         )}
       </div>
       {props.children}
-      {issue && (
-        <p class="issue" id={`${props.id}-issue`}>
-          {issue}
-        </p>
-      )}
-      {props.help && (
-        <p class="help" id={`${props.id}-help`}>
-          {props.help}
-        </p>
-      )}
+      {noteBelow('issue', `${props.id}-issue`, issue)}
+      {noteBelow('help', `${props.id}-help`, props.help)}
     </div>
   );
 }
@@ -66,14 +73,13 @@ export function Text(
 ) {
   const before = useRef('');
   const value = useStore((s) => s.value<string | null>(props.path) ?? '');
-  const issue = useStore((s) => s.issue(props.path));
-  const id = useId();
+  const { id, below } = useControl(props);
   return (
     <Field {...props} id={id}>
       <input
         id={id}
         value={value}
-        aria-describedby={shownBelow(id, issue, props.help)}
+        aria-describedby={below}
         placeholder={props.placeholder}
         spellcheck={false}
         autocomplete="off"
@@ -160,19 +166,14 @@ export function NumberInput(props: {
         max={props.max}
         aria-describedby={describedBy(invalid && `${props.id}-number`, props.describedBy)}
       />
-      {invalid && (
-        <p class="issue" id={`${props.id}-number`}>
-          Write a whole number.
-        </p>
-      )}
+      {noteBelow('issue', `${props.id}-number`, invalid && 'Write a whole number.')}
     </>
   );
 }
 
 export function Num(props: Common & { min?: number; max?: number; unit?: string }) {
   const value = useStore((s) => s.value<number>(props.path));
-  const issue = useStore((s) => s.issue(props.path));
-  const id = useId();
+  const { id, below } = useControl(props);
   return (
     <Field {...props} id={id}>
       <div class="with-unit">
@@ -181,7 +182,7 @@ export function Num(props: Common & { min?: number; max?: number; unit?: string 
           value={value}
           min={props.min ?? 0}
           max={props.max}
-          describedBy={shownBelow(id, issue, props.help)}
+          describedBy={below}
           onValue={(value) => store.set(props.path, value)}
         />
         {props.unit && <span>{props.unit}</span>}
@@ -193,8 +194,7 @@ export function Num(props: Common & { min?: number; max?: number; unit?: string 
 /** A byte count. Text that is not a size never reaches the draft. */
 export function Size(props: Common & { used?: number; minimum: string }) {
   const value = useStore((s) => s.value<string>(props.path) ?? '');
-  const issue = useStore((s) => s.issue(props.path));
-  const id = useId();
+  const { id, below } = useControl(props);
   const typed = useTypedText(
     value,
     (text) => (parseBytes(text) === null ? null : text.trim()),
@@ -207,18 +207,10 @@ export function Size(props: Common & { used?: number; minimum: string }) {
       <input
         {...typed}
         id={id}
-        aria-describedby={describedBy(
-          invalid && `${id}-size`,
-          `${id}-limits`,
-          shownBelow(id, issue, props.help),
-        )}
+        aria-describedby={describedBy(invalid && `${id}-size`, `${id}-limits`, below)}
         spellcheck={false}
       />
-      {invalid && (
-        <p class="issue" id={`${id}-size`}>
-          Write a size such as 8MiB.
-        </p>
-      )}
+      {noteBelow('issue', `${id}-size`, invalid && 'Write a size such as 8MiB.')}
       <p class="help" id={`${id}-limits`}>
         {props.used !== undefined && limit > 0 && `${bytes(props.used)} in use now. `}
         Minimum {props.minimum}.
@@ -229,8 +221,7 @@ export function Size(props: Common & { used?: number; minimum: string }) {
 
 export function Toggle(props: Common & { disabled?: boolean }) {
   const value = useStore((s) => s.value<boolean>(props.path));
-  const issue = useStore((s) => s.issue(props.path));
-  const id = useId();
+  const { id, issue, below } = useControl(props);
   return (
     <div class="field toggle">
       <input
@@ -240,21 +231,13 @@ export function Toggle(props: Common & { disabled?: boolean }) {
         aria-checked={value}
         checked={value}
         disabled={props.disabled}
-        aria-describedby={shownBelow(id, issue, props.help)}
+        aria-describedby={below}
         onChange={(e) => store.set(props.path, e.currentTarget.checked)}
       />
       <div>
         <label for={id}>{props.label}</label>
-        {props.help && (
-          <p class="help" id={`${id}-help`}>
-            {props.help}
-          </p>
-        )}
-        {issue && (
-          <p class="issue" id={`${id}-issue`}>
-            {issue}
-          </p>
-        )}
+        {noteBelow('help', `${id}-help`, props.help)}
+        {noteBelow('issue', `${id}-issue`, issue)}
       </div>
     </div>
   );
@@ -262,14 +245,13 @@ export function Toggle(props: Common & { disabled?: boolean }) {
 
 export function Select(props: Common & { options: [value: string, label: string][]; empty?: string }) {
   const value = useStore((s) => s.value<string | null>(props.path) ?? '');
-  const issue = useStore((s) => s.issue(props.path));
-  const id = useId();
+  const { id, below } = useControl(props);
   return (
     <Field {...props} id={id}>
       <select
         id={id}
         value={value}
-        aria-describedby={shownBelow(id, issue, props.help)}
+        aria-describedby={below}
         onChange={(e) => store.set(props.path, e.currentTarget.value === '' ? null : e.currentTarget.value)}
       >
         {props.empty && <option value="">{props.empty}</option>}
@@ -287,10 +269,9 @@ export function Select(props: Common & { options: [value: string, label: string]
 export function Lines(props: Common & { placeholder?: string; rows?: number }) {
   // A removed entry has no lines for a moment.
   const saved = useStore((s) => (s.value<string[] | undefined>(props.path) ?? []).join('\n'));
-  const issue = useStore((s) => s.issue(props.path));
   // Errors of single lines have their own path below this one.
-  const inside = useStore((s) => (s.issue(props.path) === undefined ? s.issueBelow(props.path) : undefined));
-  const id = useId();
+  const inside = useStore((s) => (s.issue(props.path) === undefined ? s.issueWithin(props.path) : undefined));
+  const { id, below } = useControl(props);
   const [text, setText] = useState(saved);
   const parse = (value: string) =>
     value
@@ -308,21 +289,14 @@ export function Lines(props: Common & { placeholder?: string; rows?: number }) {
         placeholder={props.placeholder}
         spellcheck={false}
         value={text}
-        aria-describedby={describedBy(
-          inside !== undefined && `${id}-line`,
-          shownBelow(id, issue, props.help),
-        )}
+        aria-describedby={describedBy(inside !== undefined && `${id}-line`, below)}
         onInput={(e) => {
           setText(e.currentTarget.value);
           store.set(props.path, parse(e.currentTarget.value));
         }}
         onBlur={() => setText(saved)}
       />
-      {inside && (
-        <p class="issue" id={`${id}-line`}>
-          {inside}
-        </p>
-      )}
+      {noteBelow('issue', `${id}-line`, inside)}
     </Field>
   );
 }

@@ -29,8 +29,7 @@ const config = () =>
 
 test('the panel says when encrypted DNS has only a self-signed certificate', async () => {
   Object.assign(store, { saved: config(), draft: config(), defaults: config(), issues: [] });
-  page.daemon.on('GET /upstreams', () => []);
-  page.daemon.on('GET /interfaces', () => []);
+  page.daemon.empty('/upstreams', '/interfaces');
   await show(page, <Dns />);
   const hinted = () => page.root.textContent?.includes('The certificate is self-signed.');
   const set = (path: string, value: unknown) => act(() => store.set(path, value));
