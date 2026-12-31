@@ -181,7 +181,8 @@ api_types! {
     pub struct Reason {
         /// List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,
         /// `dns.rebind_protection` for that setting, whose `rule` is the address,
-        /// `proxy.url_rules` for a rule about URLs, and `proxy.client_certificate` for a connection
+        /// `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection
+        /// that failed because of our certificate, and `proxy.client_certificate` for one
         /// passed through because the site asks for one. No list id has a dot or a colon.
         pub lists: Vec<String>,
         pub rule: String,
@@ -311,6 +312,9 @@ api_types! {
         pub ca: Option<CaStatus>,
         /// Pairs that are not inspected, and why.
         pub passthrough: Vec<PassthroughPair>,
+        /// Pairs that refuse the certificate and are inspected all the same, as the policy
+        /// of the device says. The app gets no connection.
+        pub refused: Vec<PassthroughPair>,
         pub transparent: bool,
     }
 

@@ -27,7 +27,12 @@ are left out by default; add your own under **Never inspect**.
 
 What will not work: apps with built-in certificates, and most Android apps other than browsers, reject the certificate.
 When a device rejects the certificate for a host twice, a few seconds or up to ten minutes apart, Ampulex stops inspecting
-that host for it and lists it in the panel. A server that asks for a client certificate is never inspected, because only the
+that host for it and lists it in the panel. With `refused_certificate = "block"` in the policy of the device, for example
+of a child's tablet, it goes on inspecting instead: the app gets no connection unless it accepts the certificate, and the
+panel lists the host apart. This also counts for hosts that were passed on before. A device without the certificate then
+loses all inspected HTTPS sites, so install it first. The query log has an entry for each refusal, as `failed`, after the
+one of the decision. What is passed on for another reason stays so: hosts that are never inspected, sites that ask for a
+client certificate or have an invalid one, and connections above the limit with `proxy.over_limit`. A server that asks for a client certificate is never inspected, because only the
 device has one. Any site can avoid URL and page rules this way, so the query log records each such connection as passed,
 after the entry of the decision, and the panel lists the host. HTTP/3 is turned off for inspected devices, so browsers use
 HTTP/2.

@@ -320,6 +320,7 @@ function Policies() {
       blocking: true,
       block: [],
       allow: [],
+      refused_certificate: 'pass',
     });
   };
   return (
@@ -418,6 +419,19 @@ function Policy({ index }: { index: number }) {
           </fieldset>
           <Lines path={`${path}.block`} label="Always block" placeholder="games.example.com" />
           <Lines path={`${path}.allow`} label="Always allow" placeholder="school.example.com" />
+          <Select
+            path={`${path}.refused_certificate`}
+            label="Apps that refuse the inspection certificate"
+            options={[
+              ['pass', 'Connect without inspection'],
+              ['block', 'Get no connection'],
+            ]}
+            help={
+              policy.refused_certificate === 'block'
+                ? 'A device without the certificate loses all inspected HTTPS sites. Install it first.'
+                : 'Only for devices with the level “Inspect HTTPS”.'
+            }
+          />
           <Own
             path={`${path}.block_mode`}
             network="dns.block.mode"

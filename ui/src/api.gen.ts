@@ -373,6 +373,8 @@ export interface PolicyConfig {
   lists?: string[] | null;
   log_queries?: LogMode | null;
   name: string;
+  /** What happens to a host once an inspected device refuses the certificate for it. */
+  refused_certificate: RefusedCertificate;
 }
 
 export interface PoolConfig {
@@ -416,6 +418,8 @@ export interface ProxyStatus {
   /** Pairs that are not inspected, and why. */
   passthrough: PassthroughPair[];
   pid: number;
+  /** Pairs that refuse the certificate and are inspected all the same, as the policy of the device says. The app gets no connection. */
+  refused: PassthroughPair[];
   resident: number;
   rules: number;
   running: boolean;
@@ -458,7 +462,7 @@ export interface RawConfig {
 
 /** Why a domain was blocked or allowed, or a connection not inspected. */
 export interface Reason {
-  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, `proxy.url_rules` for a rule about URLs, and `proxy.client_certificate` for a connection passed through because the site asks for one. No list id has a dot or a colon. */
+  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection that failed because of our certificate, and `proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon. */
   lists: string[];
   rule: string;
 }
@@ -469,6 +473,8 @@ export interface RecordConfig {
   /** IP address, or a host name for an alias. */
   value: string;
 }
+
+export type RefusedCertificate = "pass" | "block";
 
 export interface RouteConfig {
   domains: string[];

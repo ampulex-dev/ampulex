@@ -322,6 +322,7 @@ impl FakeCore {
                                 action: action.unwrap_or(Action::Pass),
                                 addresses: vec![LOCALHOST],
                                 lists: choices.lock().unwrap().get(&host).cloned(),
+                                was_refused: host.starts_with("refused."),
                             };
                             answers.send(ToProxy::Decision { id, decision }).unwrap();
                         }
@@ -623,6 +624,24 @@ async fn refused_certificates_are_reported() {
             assert_eq!((client, host.as_str()), (LOCALHOST, "site.example"))
         }
         other => panic!("expected: HandshakeFailed | received: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_certificate_is_reported_after_a_refusal() {
+    let hosts = [("site.example", Action::Inspect), ("refused.example", Action::Inspect)];
+    let mut core = FakeCore::start(&hosts, |_| {}).await;
+    // The first of them has nothing to report.
+    for (host, _) in hosts {
+        let port = origin(Some(AUTHORITY.server(host, false, &[]))).await;
+        let stream = core.tls(core.device_roots(true), host, port, &[]).await.unwrap();
+        assert!(is_ours(&stream), "{host} is inspected");
+    }
+    match core.next_event().await {
+        ToCore::CertificateAccepted { client, host } => {
+            assert_eq!((client, host.as_str()), (LOCALHOST, "refused.example"))
+        }
+        other => panic!("expected: CertificateAccepted | received: {other:?}"),
     }
 }
 

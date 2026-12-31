@@ -144,6 +144,12 @@ pub enum ToCore {
         client: IpAddr,
         host: String,
     },
+    /// The client accepted our certificate, although the decision said that it
+    /// had refused it before.
+    CertificateAccepted {
+        client: IpAddr,
+        host: String,
+    },
     /// The origin of a connection that should be inspected asks for a client
     /// certificate, so the connection is passed through.
     CertificateAsked {
@@ -179,6 +185,9 @@ pub struct Decision {
     /// Whose URL rules apply to an inspected connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lists: Selection,
+    /// The client refused our certificate for this host before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_refused: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

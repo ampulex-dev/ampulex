@@ -4,7 +4,10 @@
 use ampulex_filter::{Compiler, DomainSet, Hit, Rule, Scope, parse_line};
 use ampulex_protocol::{
     api::Reason,
-    config::{BlockMode, Config, DEFAULT_POLICY, Level, ListConfig, ListKind, LogMode, PolicyConfig},
+    config::{
+        BlockMode, Config, DEFAULT_POLICY, Level, ListConfig, ListKind, LogMode, PolicyConfig,
+        RefusedCertificate,
+    },
     net::{Cidr, canonical, parse_mac},
 };
 use std::{collections::HashMap, fmt, net::IpAddr, sync::Arc};
@@ -66,6 +69,8 @@ struct Policy {
     block: DomainSet,
     allow: DomainSet,
     choices: Choices,
+    /// Hosts whose certificate a device refuses are inspected all the same.
+    blocks_refused: bool,
 }
 
 struct Device {
@@ -184,6 +189,7 @@ impl PolicyEngine {
                 block: suffix_set(p.block.iter().map(String::as_str)),
                 allow: suffix_set(p.allow.iter().map(String::as_str)),
                 choices: Choices::new(config, Some(p)),
+                blocks_refused: p.refused_certificate == RefusedCertificate::Block,
             })
             .collect();
         // Index 0 is always the default policy, configured or not.
@@ -199,6 +205,7 @@ impl PolicyEngine {
                     block: DomainSet::default(),
                     allow: DomainSet::default(),
                     choices: Choices::new(config, None),
+                    blocks_refused: false,
                 },
             ),
         }
@@ -261,6 +268,13 @@ impl PolicyEngine {
             policy: configured.map_or(0, |d| d.policy),
             level: configured.and_then(|d| d.level).unwrap_or(self.default_level),
         }
+    }
+
+    /// The device with this id.
+    pub fn client_of(&self, id: &str) -> Option<Client> {
+        let index = self.devices.iter().position(|device| device.id == id)?;
+        let Device { policy, level, .. } = self.devices[index];
+        Some(Client { device: Some(index), policy, level: level.unwrap_or(self.default_level) })
     }
 
     pub fn device_id(&self, client: Client) -> Option<&str> {
@@ -395,8 +409,10 @@ impl PolicyEngine {
             return Action::Block;
         }
         // A policy that blocks nothing has no use for reading traffic either.
-        let is_filtered = self.policies[client.policy].blocking;
-        let is_excluded = failed_before || self.exclusions.lookup(host, 1).is_some();
+        let policy = &self.policies[client.policy];
+        let is_filtered = policy.blocking;
+        let is_excluded =
+            failed_before && !policy.blocks_refused || self.exclusions.lookup(host, 1).is_some();
         if client.level == Level::Inspect && is_filtered && !is_excluded {
             return Action::Inspect;
         }
@@ -595,6 +611,26 @@ mod tests {
         assert_eq!(action("10.0.0.6", "social.com", false), Action::Passthrough);
         assert_eq!(action("192.168.0.2", "news.com", false), Action::Passthrough);
         assert_eq!(action("192.168.0.2", "ads.com", false), Action::Block);
+    }
+
+    #[test]
+    fn a_policy_can_go_on_inspecting_after_a_refusal() {
+        let mut config = config();
+        config.policy[2].refused_certificate = RefusedCertificate::Block;
+        config.device[2].matches.push("fd00::5".into());
+        let engine = PolicyEngine::new(&config);
+        let laptop = engine.client_of("laptop").unwrap();
+        assert_eq!(engine.client_of("nobody"), None);
+        for address in ["10.0.0.5", "fd00::5"] {
+            assert_eq!(engine.identify(ip(address), None), laptop, "{address}");
+        }
+        let action = |host: &str| engine.connection(laptop, Verdict::Default, host.as_bytes(), true);
+        assert_eq!(action("news.com"), Action::Inspect);
+        assert_eq!(action("a.private.example"), Action::Passthrough, "excluded for another reason");
+        config.policy[2].blocking = false;
+        let engine = PolicyEngine::new(&config);
+        let action = engine.connection(laptop, Verdict::Default, b"news.com", true);
+        assert_eq!(action, Action::Passthrough, "a policy that blocks nothing");
     }
 
     #[test]

@@ -300,6 +300,8 @@ config_types! {
         pub block: Vec<String>,
         /// Domains always allowed, with their subdomains.
         pub allow: Vec<String>,
+        /// What happens to a host once an inspected device refuses the certificate for it.
+        pub refused_certificate: RefusedCertificate,
         /// Instead of `dns.block_ipv6`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub block_ipv6: Option<bool>,
@@ -408,6 +410,14 @@ config_enums! {
         #[default]
         Passthrough,
         Refuse,
+    }
+
+    pub enum RefusedCertificate {
+        /// Its connections are no longer inspected, so that the app works.
+        #[default]
+        Pass,
+        /// Inspection goes on, so the app connects only if it accepts the certificate.
+        Block,
     }
 
     #[derive(PartialOrd, Ord)]
@@ -631,6 +641,7 @@ impl Default for PolicyConfig {
             lists: None,
             block: Vec::new(),
             allow: Vec::new(),
+            refused_certificate: RefusedCertificate::Pass,
             block_ipv6: None,
             block_mode: None,
             block_private_relay: None,

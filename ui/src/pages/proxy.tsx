@@ -29,6 +29,7 @@ export function ProxyPage({ capabilities }: PageProps) {
   const passedFor = (reason: PassthroughReason) =>
     data?.passthrough.filter((pair) => pair.reason === reason) ?? [];
   const refused = passedFor('certificate-refused');
+  const blocked = data?.refused ?? [];
   const asking = passedFor('client-certificate');
   return (
     <>
@@ -110,6 +111,16 @@ export function ProxyPage({ capabilities }: PageProps) {
             </p>
             <Pairs pairs={refused} />
             <Action run={() => then(call('DELETE', '/proxy/passthrough'))}>Try inspecting them again</Action>
+          </>
+        )}
+        {blocked.length > 0 && (
+          <>
+            <h3>Refusing the certificate</h3>
+            <p class="help">
+              The policy of these devices goes on inspecting, so these apps get no connection. A host leaves
+              this list once the device accepts the certificate for it.
+            </p>
+            <Pairs pairs={blocked} />
           </>
         )}
         {asking.length > 0 && (

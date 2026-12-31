@@ -157,8 +157,9 @@ async fn upgrade(context: Context, client: OnUpgrade, host: String, port: u16, d
         // This is the type that `explicit` serves.
         let Ok(parts) = upgraded.downcast::<TokioIo<Watched<TcpStream>>>() else { return };
         let stream = Rewind::with_head(parts.read_buf, parts.io.into_inner());
-        let Decision { action, addresses, lists } = decision;
-        let _ = tunnel(&context, stream, &host, port, addresses, Some((action, lists))).await;
+        let mut decision = decision;
+        let addresses = std::mem::take(&mut decision.addresses);
+        let _ = tunnel(&context, stream, &host, port, addresses, Some(decision)).await;
     });
     context.held.clone().run(work).await;
 }
@@ -267,7 +268,7 @@ async fn tunnel(
     host: &str,
     port: u16,
     addresses: Vec<IpAddr>,
-    decided: Option<(Action, Selection)>,
+    decided: Option<Decision>,
 ) -> io::Result<()> {
     let (mut stream, hello) = hello::peek(stream).await?;
     let Some(hello) = hello else {
@@ -276,12 +277,12 @@ async fn tunnel(
     // The name inside TLS is what the client really wants. It may differ from
     // the tunnel's host, so it is checked as well.
     let name = hello.server_name.clone().unwrap_or_else(|| host.to_owned());
-    let (action, lists) = match decided {
+    let Decision { action, lists, was_refused, .. } = match decided {
         Some(decided) if name == host => decided,
         _ => {
             // Without an answer, dropping the stream closes the connection.
             let Some(decision) = context.ask(&name, false, true).await else { return Ok(()) };
-            (decision.action, decision.lists)
+            decision
         }
     };
     match action {
@@ -293,7 +294,10 @@ async fn tunnel(
         Action::Pass => pass(context, stream, &addresses, port).await,
         // Boxed, because every tunnel would have room for its state otherwise,
         // which is many times what the others need.
-        Action::Inspect => Box::pin(inspect(context, stream, &hello, name, (addresses, port), lists)).await,
+        Action::Inspect => {
+            let target = (addresses, port);
+            Box::pin(inspect(context, stream, &hello, name, target, lists, was_refused)).await
+        }
     }
 }
 
@@ -365,6 +369,7 @@ async fn prepare<S: AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>(
     name: String,
     (addresses, port): (Vec<IpAddr>, u16),
     lists: Selection,
+    was_refused: bool,
 ) -> io::Result<Prepared<S>> {
     let shared = &context.shared;
     // Offer the origin only what both the client and this proxy understand.
@@ -407,6 +412,9 @@ async fn prepare<S: AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>(
         }
     };
     context.count(Action::Inspect);
+    if was_refused {
+        shared.link.tell(ToCore::CertificateAccepted { client: context.client, host: name.clone() });
+    }
 
     let authority = authority(&name, port, 443);
     let route = Arc::new(Route {
@@ -432,10 +440,12 @@ async fn inspect(
     name: String,
     (addresses, port): (Vec<IpAddr>, u16),
     lists: Selection,
+    was_refused: bool,
 ) -> io::Result<()> {
     // Boxed on its own, because handshakes need most of the room, and the
     // connection may stay idle for long after them.
-    let prepared = Box::pin(prepare(context, stream, hello, name, (addresses, port), lists)).await?;
+    let prepared =
+        Box::pin(prepare(context, stream, hello, name, (addresses, port), lists, was_refused)).await?;
     let (client, http2, route, origin) = match prepared {
         Prepared::Requests { client, http2, route, origin } => (client, http2, route, origin),
         Prepared::Pass(stream, addresses) => return pass(context, stream, &addresses, port).await,
@@ -602,7 +612,7 @@ mod tests {
     fn idle_connections_keep_no_room_for_handshakes() {
         type Arguments = (&'static Context, Rewind<Watched<TcpStream>>, &'static ClientHello);
         let connection = future_size(|(context, stream, hello): Arguments| {
-            inspect(context, stream, hello, String::new(), (vec![], 0), None)
+            inspect(context, stream, hello, String::new(), (vec![], 0), None, false)
         });
         let request = future_size(|(origin, shared, request): (&'static Origin, &'static Shared, _)| {
             origin.send(shared, request)
@@ -693,7 +703,10 @@ mod tests {
         let asked = timeout(Duration::from_secs(5), question).await;
         let (id, host, secure) = asked.expect("a question to the core | expected: one for blocked.example");
         assert_eq!((host.as_str(), secure), ("blocked.example", true));
-        shared.link.answer(id, Decision { action: Action::Block, addresses: Vec::new(), lists: None });
+        shared.link.answer(
+            id,
+            Decision { action: Action::Block, addresses: Vec::new(), lists: None, was_refused: false },
+        );
         let mut alert = [0; 7];
         tokio::io::AsyncReadExt::read_exact(&mut client, &mut alert).await.unwrap();
         assert_eq!(alert, ACCESS_DENIED, "expected: access denied");

@@ -425,6 +425,7 @@ blocking = true
 lists = ["adguard-dns"]        # without this line: all lists; []: none
 block = ["video.example"]
 allow = ["school.example"]
+refused_certificate = "block"  # default: "pass"
 block_mode = "nxdomain"        # these four: without the line, as for the network
 block_ipv6 = true
 block_private_relay = false
@@ -442,6 +443,9 @@ Four settings of a policy take the place of one for the network, for its devices
 `block_ipv6` of `dns.block_ipv6`, `block_private_relay` of `dns.block_private_relay` and `log_queries` of `log.queries`.
 They count for connections of the proxy, too. Addresses for the mode `address` and the TTL of blocked answers are always
 those in `[dns.block]`. Without blocking (`blocking = false`), the other settings still apply.
+
+`refused_certificate` says what happens to a host once an inspected device refuses Ampulex's certificate for it, see
+[proxy.md](proxy.md#set-up-a-device).
 
 A policy named `default` applies to every device without one. Networks are valid in `match`, but not for `inspect`. A device
 matched by MAC address is recognized on a new address within about a second of its first query there. Until then

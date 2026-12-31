@@ -1546,6 +1546,11 @@
           "name": {
             "default": "",
             "type": "string"
+          },
+          "refused_certificate": {
+            "$ref": "#/components/schemas/RefusedCertificate",
+            "default": "pass",
+            "description": "What happens to a host once an inspected device refuses the certificate for it."
           }
         },
         "type": "object"
@@ -1710,6 +1715,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "refused": {
+            "description": "Pairs that refuse the certificate and are inspected all the same, as the policy\nof the device says. The app gets no connection.",
+            "items": {
+              "$ref": "#/components/schemas/PassthroughPair"
+            },
+            "type": "array"
+          },
           "resident": {
             "format": "int64",
             "minimum": 0,
@@ -1744,6 +1756,7 @@
           "rules",
           "scriptlets",
           "passthrough",
+          "refused",
           "transparent"
         ],
         "type": "object"
@@ -1869,7 +1882,7 @@
         "description": "Why a domain was blocked or allowed, or a connection not inspected.",
         "properties": {
           "lists": {
-            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address,\n`proxy.url_rules` for a rule about URLs, and `proxy.client_certificate` for a connection\npassed through because the site asks for one. No list id has a dot or a colon.",
+            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address,\n`proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection\nthat failed because of our certificate, and `proxy.client_certificate` for one\npassed through because the site asks for one. No list id has a dot or a colon.",
             "items": {
               "type": "string"
             },
@@ -1906,6 +1919,13 @@
           "value"
         ],
         "type": "object"
+      },
+      "RefusedCertificate": {
+        "enum": [
+          "pass",
+          "block"
+        ],
+        "type": "string"
       },
       "RouteConfig": {
         "additionalProperties": false,

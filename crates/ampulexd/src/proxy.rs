@@ -10,7 +10,7 @@ use crate::{
 use ampulex_dns::Resolver;
 use ampulex_platform::firewall::{DeviceRule, EXPIRY_SECONDS, Plan};
 use ampulex_platform::lock;
-use ampulex_policy::Action as PolicyAction;
+use ampulex_policy::{Action as PolicyAction, Verdict};
 use ampulex_protocol::{
     api::{Outcome, PassthroughPair, PassthroughReason, ProxyStatus, Reason},
     config::{Config, Level},
@@ -280,6 +280,10 @@ struct Passthrough {
     /// and those whose origin asks for a client certificate, which is only for
     /// the panel: each connection to such a host asks again.
     pairs: Vec<PassthroughPair>,
+    /// Those that refuse our certificate and are inspected all the same, as the
+    /// policy says. Only for the panel, so that an app that tries again and
+    /// again does not wear out the disk.
+    refused: Vec<PassthroughPair>,
     failures: HashMap<(String, String), (u32, u64)>,
 }
 
@@ -297,7 +301,7 @@ impl PassthroughFile {
     fn open(path: PathBuf) -> Arc<Self> {
         let pairs =
             std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let current = Mutex::new(Passthrough { pairs, failures: HashMap::new() });
+        let current = Mutex::new(Passthrough { pairs, ..Passthrough::default() });
         Arc::new(Self { path, current, writing: Mutex::default(), is_write_due: AtomicBool::new(false) })
     }
 
@@ -349,7 +353,7 @@ impl Passthrough {
 
     /// Lists a pair, in place of what was known about it.
     fn add(&mut self, pair: PassthroughPair) {
-        self.pairs.retain(|p| p.host != pair.host || p.device != pair.device);
+        self.forget(&pair.device, &pair.host);
         // Each reason has its own limit: any site can ask for a certificate,
         // and must not push out the pairs that have to stay uninspected.
         let same_reason = |p: &PassthroughPair| p.reason == pair.reason;
@@ -361,15 +365,46 @@ impl Passthrough {
         self.pairs.push(pair);
     }
 
+    /// Drops what is known about a pair.
+    fn forget(&mut self, device: &str, host: &str) {
+        let is_other = |p: &PassthroughPair| p.host != host || p.device != device;
+        self.pairs.retain(is_other);
+        self.refused.retain(is_other);
+    }
+
+    /// Whether the client refused our certificate for the host and is inspected
+    /// all the same, if its policy says so.
+    fn was_refused(&self, device: &str, host: &str) -> bool {
+        self.contains(device, host) || self.refused.iter().any(|p| p.host == host && p.device == device)
+    }
+
+    /// Notes a failed handshake of a pair that stays inspected.
+    fn failed_inspected(&mut self, device: String, host: String, now: u64) {
+        if self.was_refused(&device, &host) || !self.is_refusal(&device, &host, now) {
+            return;
+        }
+        if self.refused.len() >= MAX_PAIRS {
+            self.refused.remove(0);
+        }
+        let reason = PassthroughReason::CertificateRefused;
+        self.refused.push(PassthroughPair { device, host, since: now, reason });
+    }
+
     /// Counts a failed handshake. Returns whether this added a pair.
     fn failed(&mut self, device: String, host: String, now: u64) -> bool {
-        if self.contains(&device, &host) {
+        if self.contains(&device, &host) || !self.is_refusal(&device, &host, now) {
             return false;
         }
+        self.add(PassthroughPair { device, host, since: now, reason: PassthroughReason::CertificateRefused });
+        true
+    }
+
+    /// Counts a failed handshake. Returns whether there were enough of them.
+    fn is_refusal(&mut self, device: &str, host: &str, now: u64) -> bool {
         if self.failures.len() >= MAX_PAIRS {
             self.failures.clear();
         }
-        let (count, since) = self.failures.entry((device.clone(), host.clone())).or_insert((0, now));
+        let (count, since) = self.failures.entry((device.to_owned(), host.to_owned())).or_insert((0, now));
         if now.saturating_sub(*since) > FAILURE_WINDOW {
             (*count, *since) = (0, now);
         }
@@ -381,8 +416,7 @@ impl Passthrough {
         if *count < FAILURES {
             return false;
         }
-        self.failures.remove(&(device.clone(), host.clone()));
-        self.add(PassthroughPair { device, host, since: now, reason: PassthroughReason::CertificateRefused });
+        self.failures.remove(&(device.to_owned(), host.to_owned()));
         true
     }
 }
@@ -550,7 +584,29 @@ impl ProxyModule {
         };
     }
 
+    /// Whether a host stays inspected for a device that refuses our certificate.
+    fn stays_inspected(&self, device: &str, host: &str) -> bool {
+        let filter = self.resolver.filter();
+        let who = filter.policy.client_of(device);
+        let who = who.or_else(|| device.parse().ok().map(|address| self.resolver.identify(address)));
+        who.is_some_and(|who| {
+            let action = filter.policy.connection(who, Verdict::Default, host.as_bytes(), true);
+            action == PolicyAction::Inspect
+        })
+    }
+
     pub fn status(&self) -> ProxyStatus {
+        let (pairs, refused) = {
+            let current = lock(&self.pairs.current);
+            (current.pairs.clone(), current.refused.clone())
+        };
+        // A policy that changed since counts for the older pairs, too.
+        let is_inspected = |pair: &PassthroughPair| {
+            pair.reason == PassthroughReason::CertificateRefused
+                && self.stays_inspected(&pair.device, &pair.host)
+        };
+        let (mut inspected, passthrough): (Vec<_>, _) = pairs.into_iter().partition(is_inspected);
+        inspected.extend(refused.into_iter().filter(is_inspected));
         let state = lock(&self.state);
         let report = &state.report;
         let mut error = state.error.clone();
@@ -573,7 +629,8 @@ impl ProxyModule {
             rules: report.rules,
             scriptlets: report.scriptlets,
             ca: report.ca.clone(),
-            passthrough: lock(&self.pairs.current).pairs.clone(),
+            passthrough,
+            refused: inspected,
             transparent: state.redirecting && self.launcher.redirect_result() == Some(Ok(())),
         }
     }
@@ -818,8 +875,27 @@ impl ProxyModule {
                 let device = self.device(client);
                 // As `decide` looks it up.
                 let host = ampulex_policy::normalize_host(&host);
-                let is_new = lock(&self.pairs.current).failed(device, host, unix_seconds());
-                if is_new {
+                if self.stays_inspected(&device, &host) {
+                    lock(&self.pairs.current).failed_inspected(device, host.clone(), unix_seconds());
+                } else if lock(&self.pairs.current).failed(device, host.clone(), unix_seconds()) {
+                    self.pairs.save();
+                }
+                // The entry of the decision says `inspected`; this one says what
+                // happened instead.
+                let reason = Some(Reason {
+                    lists: vec!["proxy.refused_certificate".into()],
+                    rule: "the device did not accept the certificate".into(),
+                });
+                self.log(client, host, ProxyKind::Tls, Outcome::Failed, 0, reason, None);
+            }
+            ToCore::CertificateAccepted { client, host } => {
+                let device = self.device(client);
+                let host = ampulex_policy::normalize_host(&host);
+                let mut current = lock(&self.pairs.current);
+                let is_saved = current.contains(&device, &host);
+                current.forget(&device, &host);
+                drop(current);
+                if is_saved {
                     self.pairs.save();
                 }
             }
@@ -872,7 +948,11 @@ impl ProxyModule {
         let filter = self.resolver.filter();
         let who = self.resolver.identify(client);
         let mut verdict = self.resolver.decide_host(&filter, who, &host);
-        let failed_before = lock(&self.pairs.current).contains(&self.device(client), &host);
+        let (failed_before, was_refused) = {
+            let device = self.device(client);
+            let current = lock(&self.pairs.current);
+            (current.contains(&device, &host), current.was_refused(&device, &host))
+        };
         let is_off = !filter.enabled || self.resolver.paused_seconds() > 0;
         let mut action = if resolve && verdict.is_blocked() {
             // The proxy resolves names for its clients, so it must not be a
@@ -908,7 +988,7 @@ impl ProxyModule {
         let duration = started.elapsed().as_micros() as u32;
         let kind = if secure { ProxyKind::Tls } else { ProxyKind::Http };
         self.log(client, host, kind, outcome, duration, reason, None);
-        Decision { action, addresses, lists }
+        Decision { action, addresses, lists, was_refused: was_refused && action == Action::Inspect }
     }
 
     #[expect(clippy::too_many_arguments, reason = "one call per field of the entry reads best")]
@@ -1200,7 +1280,8 @@ async fn accept(listener: &TcpListener, token: &str) -> (OwnedReadHalf, tokio::n
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ampulex_protocol::config::DeviceConfig;
+    use ampulex_protocol::config::{DeviceConfig, PolicyConfig, RefusedCertificate};
+    use serde_json::json;
 
     fn device(matches: &[&str], level: Option<Level>) -> DeviceConfig {
         let matches = matches.iter().map(ToString::to_string).collect();
@@ -2022,6 +2103,123 @@ mod tests {
         let listed: Vec<_> = module.status().passthrough.into_iter().map(|p| p.host).collect();
         assert_eq!(listed, ["pinned.example"], "hosts that are not inspected");
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// A device in both families with a policy that says what a refusal does.
+    fn refusing_config(what: RefusedCertificate) -> Config {
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        config.policy =
+            vec![PolicyConfig { name: "kids".into(), refused_certificate: what, ..Default::default() }];
+        config.device = vec![DeviceConfig {
+            id: "tablet".into(),
+            matches: vec!["192.168.1.9".into(), "fd00::9".into()],
+            policy: "kids".into(),
+            level: Some(Level::Inspect),
+            ..Default::default()
+        }];
+        config
+    }
+
+    /// Hosts that connect without inspection, and those that get no connection.
+    fn listed(module: &ProxyModule) -> (Vec<String>, Vec<String>) {
+        let hosts = |pairs: Vec<PassthroughPair>| pairs.into_iter().map(|p| p.host).collect();
+        let status = module.status();
+        (hosts(status.passthrough), hosts(status.refused))
+    }
+
+    #[tokio::test]
+    async fn the_policy_decides_what_a_refused_certificate_does() {
+        for (what, client) in [
+            (RefusedCertificate::Pass, "192.168.1.9"),
+            (RefusedCertificate::Pass, "fd00::9"),
+            (RefusedCertificate::Block, "192.168.1.9"),
+            (RefusedCertificate::Block, "fd00::9"),
+        ] {
+            let case = format!("{what:?} for {client}");
+            let directory = std::env::temp_dir().join(format!(
+                "ampulexd-refused-{what:?}-{}-{}",
+                client.replace([':', '.'], "-"),
+                std::process::id()
+            ));
+            let module = module_with(&directory, &refusing_config(what));
+            let client: IpAddr = client.parse().unwrap();
+            let (outgoing, _sent) = mpsc::channel(1);
+            let decide = async || {
+                let decision = module.decide(client, "pinned.example", false, true, true).await;
+                (decision.action, decision.was_refused)
+            };
+            assert_eq!(decide().await, (Action::Inspect, false), "{case}: before");
+            // The first refusal was some time ago.
+            let before = unix_seconds() - SAME_ATTEMPT - 1;
+            lock(&module.pairs.current).is_refusal("tablet", "pinned.example", before);
+            module.handle(ToCore::HandshakeFailed { client, host: "Pinned.example".into() }, &outgoing);
+
+            let entry =
+                module.journal.queries(&ampulex_api::QueryFilter { limit: 1, ..Default::default() }).entries;
+            let reason = entry[0].reason.as_ref().map(|reason| reason.lists.join(","));
+            assert_eq!(
+                (entry[0].outcome, reason.as_deref()),
+                (Outcome::Failed, Some("proxy.refused_certificate")),
+                "{case}"
+            );
+            let host = vec!["pinned.example".to_owned()];
+            if what == RefusedCertificate::Pass {
+                assert_eq!(decide().await, (Action::Pass, false), "{case}");
+                assert_eq!(listed(&module), (host, vec![]), "{case}");
+            } else {
+                assert_eq!(decide().await, (Action::Inspect, true), "{case}");
+                assert_eq!(listed(&module), (vec![], host), "{case}");
+                // The certificate was installed.
+                module
+                    .handle(ToCore::CertificateAccepted { client, host: "pinned.example".into() }, &outgoing);
+                assert_eq!(decide().await, (Action::Inspect, false), "{case}: accepted");
+                assert_eq!(listed(&module), (vec![], vec![]), "{case}: accepted");
+            }
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    #[tokio::test]
+    async fn pairs_from_before_follow_the_policy() {
+        let directory = std::env::temp_dir().join(format!("ampulexd-saved-pairs-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut config = refusing_config(RefusedCertificate::Block);
+        config.proxy.exclude = vec!["excluded.example".into()];
+        let pair = |device: &str, host: &str| json!({ "device": device, "host": host, "since": 1, "reason": "certificate-refused" });
+        // The phone is no device of the configuration, so its address stands for it.
+        let saved = json!([
+            pair("tablet", "pinned.example"),
+            pair("tablet", "excluded.example"),
+            pair("192.168.1.8", "pinned.example"),
+            pair("removed", "pinned.example"),
+        ]);
+        std::fs::write(directory.join("passthrough.json"), saved.to_string()).unwrap();
+        let module = module_with(&directory, &config);
+        let tablet = IpAddr::from([192, 168, 1, 9]);
+        let decision = module.decide(tablet, "pinned.example", false, true, true).await;
+        assert_eq!((decision.action, decision.was_refused), (Action::Inspect, true));
+        let decision = module.decide(tablet, "excluded.example", false, true, true).await;
+        assert_eq!((decision.action, decision.was_refused), (Action::Pass, false));
+        let status = module.status();
+        let refused: Vec<_> = status.refused.iter().map(|p| (&*p.device, &*p.host)).collect();
+        assert_eq!(refused, [("tablet", "pinned.example")]);
+        assert_eq!(status.passthrough.len(), 3, "{:?}", status.passthrough);
+        module.clear_passthrough();
+        assert_eq!(listed(&module), (vec![], vec![]));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn pairs_that_stay_inspected_are_limited() {
+        let mut pairs = Passthrough::default();
+        for n in 0..MAX_PAIRS + 5 {
+            for now in [0, SAME_ATTEMPT, 2 * SAME_ATTEMPT] {
+                pairs.failed_inspected("tablet".into(), format!("{n}.example"), now);
+            }
+        }
+        assert_eq!((pairs.refused.len(), pairs.pairs.len()), (MAX_PAIRS, 0));
+        assert_eq!(pairs.refused[0].host, "5.example", "the oldest leave first");
     }
 
     #[tokio::test]
