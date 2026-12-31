@@ -8,7 +8,14 @@ import { ticks } from '../src/chart.tsx';
 import { ago, bytes, duration, milliseconds, parseBytes, percent, queries } from '../src/format.ts';
 import { fromDetail, toDetail } from '../src/pages/dns.tsx';
 import { uniqueId } from '../src/pages/filters.tsx';
-import { isBlockedUpstream, isRebinding, passes, withArrivals, withRule } from '../src/pages/queries.tsx';
+import {
+  isAnonymized,
+  isBlockedUpstream,
+  isRebinding,
+  passes,
+  withArrivals,
+  withRule,
+} from '../src/pages/queries.tsx';
 import { getPath, normalizePath, setPath } from '../src/store.ts';
 
 const root = join(import.meta.dir, '../..');
@@ -143,6 +150,16 @@ test('a refused private address is told from a blocked name', () => {
     true,
     false,
   ]);
+});
+
+test('an entry with only the network of its client is told apart', () => {
+  const entry = (client: string, device?: string) => ({ client, device }) as QueryEntry;
+  // What the daemon writes for a /24 and a /48.
+  for (const client of ['10.0.0.0', '127.0.0.0', '2001:db8:1::', '2001:db8::', '::'])
+    expect([client, isAnonymized(entry(client))]).toEqual([client, true]);
+  for (const client of ['10.0.0.2', '2001:db8:1::2', '::1', 'fd00:1:2:3::', 'fd00:1:2:3:4:5::'])
+    expect([client, isAnonymized(entry(client))]).toEqual([client, false]);
+  expect(isAnonymized(entry('10.0.0.0', 'tv'))).toBe(false);
 });
 
 test('ids are unique and never reserved', () => {

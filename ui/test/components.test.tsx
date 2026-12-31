@@ -1141,6 +1141,26 @@ describe('the query log', () => {
     expect(note()).toContain('filtering is off or paused, or policy guests blocks nothing.');
   });
 
+  for (const [family, network] of [
+    ['IPv4', '10.0.0.0'],
+    ['IPv6', '2001:db8:1::'],
+  ]) {
+    test(`does not judge another device for an anonymized ${family} entry`, async () => {
+      page.daemon.on('GET /queries', () => ({ entries: [entry(1, { client: network })] }));
+      page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: [] }));
+      page.daemon.on('GET /config', () => document_(config(), 'r2'));
+      page.daemon.on('POST /check', () => ({ blocked: true, policy: 'default' }));
+      await show(page, <Queries />);
+      await settle(200);
+      await click(button(page.root, 'd1.example'));
+      await click(button(page.root, 'Always block'));
+      expect(page.daemon.requests).not.toContain('POST /check');
+      expect(find(page.root, 'tr.details [role="status"]').textContent).toBe(
+        'Saved. The log hides which device this was, so it cannot tell whether the rule changes anything there. “Check a domain” can, with the address of the device.',
+      );
+    });
+  }
+
   test('offers no rule for a name that none can express', async () => {
     const entries = [entry(1, { domain: 'my printer.lan' }), entry(2, { domain: 'ads.example' })];
     page.daemon.on('GET /queries', () => ({ entries }));
