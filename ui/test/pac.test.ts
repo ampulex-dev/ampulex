@@ -31,6 +31,8 @@ describe('the automatic proxy configuration', () => {
     ['git.apps.example.org', 'DIRECT'],
     ['a.b.apps.example.org', 'DIRECT'],
     ['192.168.1.2', 'DIRECT'],
+    ['10.1.2.3', 'DIRECT'],
+    ['172.31.0.1', 'DIRECT'],
     ['router', 'DIRECT'],
     // Only what the records and local names say.
     ['example.com', 'PROXY'],
@@ -41,6 +43,11 @@ describe('the automatic proxy configuration', () => {
     ['a.contest', 'PROXY'],
     ['constructor.example.com', 'PROXY'],
     ['x.constructor', 'PROXY'],
+    // Public names that begin like private addresses.
+    ['10.ads.example', 'PROXY'],
+    ['127.example.com', 'PROXY'],
+    ['192.168.ads.example', 'PROXY'],
+    ['172.16.0.1.example.com', 'PROXY'],
   ] as const) {
     test(`${host} goes ${expected}`, () => {
       expect(findProxy(host)).toBe(expected);

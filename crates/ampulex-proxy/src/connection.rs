@@ -561,7 +561,7 @@ async fn plain_request(
         });
     }
     // Origins expect a path, not the absolute URL that proxies get.
-    let path = request.uri().path_and_query().map_or("/", |p| p.as_str()).to_owned();
+    let path = exchange::origin_form(request.uri());
     if let Ok(uri) = path.parse() {
         *request.uri_mut() = uri;
     }

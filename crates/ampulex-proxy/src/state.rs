@@ -61,6 +61,7 @@ pub struct Shared {
     pub connections: AtomicU32,
     pub per_client: Mutex<HashMap<IpAddr, u32>>,
     pub failures: ArcSwap<Vec<String>>,
+    pub page_addresses: crate::enroll::PageAddresses,
 }
 
 pub fn origin_sessions() -> Arc<OriginSessions> {
@@ -150,6 +151,7 @@ impl Shared {
             connections: Default::default(),
             per_client: Default::default(),
             failures: Default::default(),
+            page_addresses: Default::default(),
         })
     }
 

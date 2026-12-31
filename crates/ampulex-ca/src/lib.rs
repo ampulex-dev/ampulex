@@ -406,30 +406,43 @@ impl Authority {
     pub fn leaf(&self, host: &str) -> Result<Arc<CertifiedKey>, CaError> {
         // Certificates hold names without the dot that ends an absolute one.
         let host = host.strip_suffix('.').unwrap_or(host);
+        self.cached(host, &[host.to_owned()])
+    }
+
+    /// A certificate for several addresses, for a client that names no host:
+    /// any of them may be the one that it used.
+    pub fn address_leaf(&self, addresses: &[IpAddr]) -> Result<Arc<CertifiedKey>, CaError> {
+        let hosts: Vec<_> = addresses.iter().map(ToString::to_string).collect();
+        // No host has a space, so this is no other leaf's key.
+        self.cached(&hosts.join(" "), &hosts)
+    }
+
+    fn cached(&self, key: &str, hosts: &[String]) -> Result<Arc<CertifiedKey>, CaError> {
         let now = OffsetDateTime::now_utc();
         let mut leaves = self.leaves.lock().unwrap_or_else(PoisonError::into_inner);
         // One made while the clock was ahead is not valid yet.
         let is_current = |leaf: &&Leaf| leaf.starts <= now && leaf.expires - now > DAY;
-        if let Some(leaf) = leaves.get(host).filter(is_current) {
+        if let Some(leaf) = leaves.get(key).filter(is_current) {
             return Ok(leaf.certified.clone());
         }
-        let leaf = self.issue(host, now)?;
+        let leaf = self.issue(hosts, now)?;
         if leaves.len() >= MAX_LEAVES {
             leaves.clear();
         }
         let certified = leaf.certified.clone();
-        leaves.insert(host.to_owned(), leaf);
+        leaves.insert(key.to_owned(), leaf);
         Ok(certified)
     }
 
-    fn issue(&self, host: &str, now: OffsetDateTime) -> Result<Leaf, CaError> {
+    fn issue(&self, hosts: &[String], now: OffsetDateTime) -> Result<Leaf, CaError> {
         // rcgen recognizes IP addresses by itself; names are checked here
         // because they come from the network.
-        if host.parse::<IpAddr>().is_err() && !is_host(host) {
+        let is_valid = |host: &String| host.parse::<IpAddr>().is_ok() || is_host(host);
+        if let Some(host) = hosts.iter().find(|host| !is_valid(host)) {
             return Err(format!("invalid host: {host:?} | expected: a name or an IP address"));
         }
-        let mut params = CertificateParams::new(vec![host.to_owned()]).map_err(failed("a certificate"))?;
-        if host.len() <= 64 {
+        let mut params = CertificateParams::new(hosts.to_vec()).map_err(failed("a certificate"))?;
+        if let Some(host) = hosts.first().filter(|host| host.len() <= 64) {
             params.distinguished_name.push(DnType::CommonName, host);
         }
         let (starts, expires) = (now - DAY, (now + LEAF_LIFETIME).min(self.intermediate_expires));
@@ -494,6 +507,21 @@ mod tests {
         let verifier = WebPkiServerVerifier::builder_with_provider(roots.into(), provider).build().unwrap();
         let name = ServerName::try_from(host.to_owned()).unwrap();
         verifier.verify_server_cert(&leaf.cert[0], &leaf.cert[1..], &name, &[], UnixTime::now()).map(drop)
+    }
+
+    #[test]
+    fn one_leaf_can_hold_several_addresses() {
+        let directory = TestDirectory::new("addresses");
+        let authority = Authority::open(&directory.0, "Home").unwrap();
+        let addresses: Vec<IpAddr> =
+            ["172.17.0.2", "192.168.1.2", "fd00::2"].map(|a| a.parse().unwrap()).into();
+        let leaf = authority.address_leaf(&addresses).unwrap();
+        for host in ["172.17.0.2", "192.168.1.2", "fd00::2"] {
+            verify(authority.root_der(), &leaf, host).unwrap_or_else(|e| panic!("{host}: {e}"));
+        }
+        assert!(verify(authority.root_der(), &leaf, "192.168.1.3").is_err());
+        assert!(Arc::ptr_eq(&leaf, &authority.address_leaf(&addresses).unwrap()), "cached");
+        assert!(!Arc::ptr_eq(&leaf, &authority.address_leaf(&addresses[..2]).unwrap()), "other addresses");
     }
 
     #[test]
@@ -868,7 +896,8 @@ mod tests {
         let directory = TestDirectory::new("early-leaf");
         let authority = Authority::open(&directory.0, "Home").unwrap();
         // As a handshake left it while the clock was 20 days ahead.
-        let early = authority.issue("example.com", OffsetDateTime::now_utc() + DAY * 20).unwrap();
+        let early =
+            authority.issue(&["example.com".to_owned()], OffsetDateTime::now_utc() + DAY * 20).unwrap();
         authority.leaves.lock().unwrap().insert("example.com".into(), early);
         verify(authority.root_der(), &authority.leaf("example.com").unwrap(), "example.com")
             .unwrap_or_else(|e| panic!("{e} | expected: a leaf that is valid now"));
