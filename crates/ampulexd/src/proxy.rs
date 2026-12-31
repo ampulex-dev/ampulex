@@ -183,6 +183,8 @@ impl Launcher {
     }
 
     async fn stop(&self) {
+        // The answer was about the rules of the process that ends.
+        self.forget_redirect();
         match self {
             Self::Supervised { requests, .. } => {
                 let _ = requests.send(Request::StopRedirect).await;
@@ -237,6 +239,8 @@ impl Launcher {
 struct Wanted {
     settings: Settings,
     redirect: Option<Plan>,
+    /// Networks of the interfaces in the plan.
+    redirected: Vec<Cidr>,
 }
 
 #[derive(Default)]
@@ -475,7 +479,11 @@ fn wanted(config: &Config, addresses: &[InterfaceAddress], can_redirect: bool) -
         local_names: config.dns.local_names.clone(),
         record_names: config.dns.record.iter().map(|record| record.name.clone()).collect(),
     };
-    Some(Wanted { settings, redirect })
+    let is_redirected =
+        |a: &&InterfaceAddress| redirect.as_ref().is_some_and(|plan| plan.interfaces.contains(&a.interface));
+    let redirected =
+        crate::services::on_link(&addresses.iter().filter(is_redirected).cloned().collect::<Vec<_>>());
+    Some(Wanted { settings, redirect, redirected })
 }
 
 /// Every address of this machine, each once.
@@ -529,6 +537,7 @@ impl ProxyModule {
             current.settings.on_link = new.settings.on_link;
             current.settings.own_addresses = new.settings.own_addresses;
             current.redirect = new.redirect;
+            current.redirected = new.redirected;
             *current != before
         });
     }
@@ -657,6 +666,7 @@ impl ProxyModule {
                 }
                 *state = State { error, ..State::default() };
             }
+            self.resolver.set_redirected(&[]);
             if is_wanted {
                 retry = if was_healthy { FIRST_RETRY } else { (retry * 2).min(MAX_RETRY) };
                 let _ = timeout(retry, changes.wait_for(Option::is_none)).await;
@@ -720,11 +730,11 @@ impl ProxyModule {
                             let mut state = lock(&self.state);
                             (state.report, state.connected, state.error) = (*report, true, None);
                         }
-                        self.renew_redirect(current.redirect.as_ref());
+                        self.renew_redirect(Some(&current));
                     }
                     Some(ToCore::Alive) => {
                         last_report = tokio::time::Instant::now();
-                        self.renew_redirect(current.redirect.as_ref());
+                        self.renew_redirect(Some(&current));
                     }
                     Some(ToCore::Fatal(error)) => return Err(format!("the proxy cannot work: {error}")),
                     Some(ToCore::SendRules { generation: wanted, set }) => {
@@ -752,7 +762,7 @@ impl ProxyModule {
                     } else if new.redirect != current.redirect && lock(&self.state).redirecting {
                         // A network that appeared is open until the rules name
                         // it, so the next report is too long to wait.
-                        self.renew_redirect(new.redirect.as_ref());
+                        self.renew_redirect(Some(&new));
                     }
                     current = new;
                 }
@@ -783,7 +793,11 @@ impl ProxyModule {
     }
 
     /// Renews the redirection, or remembers that it expired.
-    fn renew_redirect(&self, plan: Option<&Plan>) {
+    fn renew_redirect(&self, wanted: Option<&Wanted>) {
+        // The rules count once the supervisor confirmed them.
+        let works = self.launcher.redirect_result() == Some(Ok(()));
+        self.resolver.set_redirected(wanted.filter(|_| works).map_or(&[], |wanted| &wanted.redirected));
+        let plan = wanted.and_then(|wanted| wanted.redirect.as_ref());
         match plan {
             Some(plan) => self.launcher.redirect(Some(plan)),
             None => self.launcher.forget_redirect(),
@@ -1200,6 +1214,9 @@ mod tests {
         assert_eq!(launcher.redirect_result(), Some(Ok(())));
         launcher.forget_redirect();
         assert_eq!(launcher.redirect_result(), None, "after the rules expired");
+        *lock(&redirect) = Some(Ok(()));
+        launcher.stop().await;
+        assert_eq!(launcher.redirect_result(), None, "for the next process");
     }
 
     /// The next request to the supervisor, and when it came.
@@ -1238,7 +1255,14 @@ mod tests {
             redirect: redirect.clone(),
         };
         let module = ProxyModule::new(launcher, resolver, journal, &directory);
-        module.configure(&config, &[]);
+        let address = |interface: &str, address: &str| InterfaceAddress {
+            interface: interface.into(),
+            address: address.parse().unwrap(),
+            prefix: 24,
+            index: 3,
+            up: true,
+        };
+        module.configure(&config, &[address("br-lan", "192.168.1.1"), address("br-guest", "192.168.2.1")]);
         let lists = Arc::new(Lists::open(directory.join("lists"), true).unwrap());
         let settings = Arc::new(config);
         let running = tokio::spawn(module.clone().run(lists, move || settings.clone()));
@@ -1328,10 +1352,15 @@ mod tests {
         let report = Report { pid: std::process::id(), rules: 3, ..Report::default() };
         ipc::write(&mut proxy, &ToCore::Status(Box::new(report))).await.unwrap();
         assert!(matches!(next_request(&mut received).await.0, Request::Redirect(_)));
+        let clients: [IpAddr; 2] = ["192.168.1.7".parse().unwrap(), "192.168.2.7".parse().unwrap()];
+        // What DNS knows of it decides whether answers mention HTTP/3.
+        let redirected = || clients.map(|client| module.resolver.is_redirected(client));
+        assert_eq!(redirected(), [false, false], "not confirmed yet");
         *lock(&answer) = Some(Ok(()));
         ipc::write(&mut proxy, &ToCore::Alive).await.unwrap();
         let (renewal, renewed) = next_request(&mut received).await;
         assert!(matches!(renewal, Request::Redirect(_)), "expected: Redirect | received: {renewal:?}");
+        assert_eq!(redirected(), [true, false], "only the interface in the settings");
         let status = module.status();
         assert_eq!((status.running, status.rules, status.transparent), (true, 3, true), "the report stays");
 
@@ -1340,6 +1369,7 @@ mod tests {
         tokio::time::pause();
         sleep(STALE + Duration::from_millis(500)).await;
         assert!(!module.status().transparent, "the panel says that the redirection still works");
+        assert_eq!(redirected(), [false, false], "nothing is rejected any more");
         let (request, ended) = next_request(&mut received).await;
         assert!(matches!(request, Request::StopRedirect), "expected: StopRedirect | received: {request:?}");
         let silence = (ended - renewed).as_secs_f32();
