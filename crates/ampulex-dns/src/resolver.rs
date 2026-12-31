@@ -1158,7 +1158,7 @@ impl Resolver {
             }
             wire::personalize(out, request, query, age, *limit);
             if is_denied {
-                out[3] &= 0xf0;
+                wire::set_response_code(out, code);
             }
         }
         self.report(filter, asked, outcome, code, upstream, verdict, &query.name);
@@ -1260,7 +1260,7 @@ impl Resolver {
             Found::Answers(answers) => answers,
         };
         for message in answers.iter().flatten() {
-            let code = message.get(3).map_or(rcode::SERVFAIL, |flags| flags & 0x0f);
+            let code = wire::response_code(message);
             let refused = self.refusal(&settings, filter, who, verdict, &name, true, code, message);
             if let Some((verdict, matched)) = refused {
                 return Err((verdict, matched.as_str().into()));

@@ -60,6 +60,26 @@ pub(crate) fn framed(message: &[u8]) -> Vec<u8> {
     frame
 }
 
+/// Whether the header says that this is an answer, not a query.
+pub(crate) fn is_response(message: &[u8]) -> bool {
+    message.get(2).is_some_and(|flags| flags & 0x80 != 0)
+}
+
+/// Whether the sender left records out (the TC flag).
+pub(crate) fn is_truncated(message: &[u8]) -> bool {
+    message.get(2).is_some_and(|flags| flags & 0x02 != 0)
+}
+
+/// The response code in the header; SERVFAIL when the message ends before it.
+pub fn response_code(message: &[u8]) -> u8 {
+    message.get(3).map_or(rcode::SERVFAIL, |flags| flags & 0x0f)
+}
+
+/// Replaces the response code of a message with a whole header.
+pub(crate) fn set_response_code(message: &mut [u8], code: u8) {
+    message[3] = message[3] & 0xf0 | code;
+}
+
 pub fn type_name(qtype: u16) -> String {
     let name = match qtype {
         qtype::A => "A",
@@ -526,8 +546,7 @@ impl Answer {
         if message.len() < HEADER {
             return Err(WireError::Truncated);
         }
-        let flags = u16_at(message, 2)?;
-        if flags & 0x8000 == 0 || u16_at(message, 4)? != 1 {
+        if !is_response(message) || u16_at(message, 4)? != 1 {
             return Err(WireError::Mismatch);
         }
         let (name, at) = Name::read(message, HEADER)?;
@@ -538,7 +557,7 @@ impl Answer {
             return Err(WireError::Mismatch);
         }
         let mut out = message.to_vec();
-        let code = (flags & 0xf) as u8;
+        let code = response_code(message);
         let mut answered = false;
         let mut negative = None;
         let (mut ttl, mut has_cname, mut bogus) = (u32::MAX, false, false);
@@ -588,7 +607,7 @@ impl Answer {
             rcode::NOERROR | rcode::NXDOMAIN => negative.unwrap_or(0).min(limits.negative).min(ttl),
             _ => 0,
         };
-        Ok(Self { message: out.into(), code, ttl, has_cname, truncated: flags & 0x0200 != 0, bogus })
+        Ok(Self { message: out.into(), code, ttl, has_cname, truncated: is_truncated(message), bogus })
     }
 
     pub fn addresses(&self) -> Vec<IpAddr> {
@@ -758,7 +777,7 @@ pub fn pad(reply: &mut Vec<u8>) {
 /// Seconds a reply stays good, for caches that only see the message around it:
 /// its smallest TTL. 0 for errors and replies without records.
 pub fn freshness(reply: &[u8]) -> u32 {
-    if reply.len() < HEADER || !matches!(reply[3] & 0x0f, rcode::NOERROR | rcode::NXDOMAIN) {
+    if reply.len() < HEADER || !matches!(response_code(reply), rcode::NOERROR | rcode::NXDOMAIN) {
         return 0;
     }
     let Ok(records) = Records::new(reply) else { return 0 };
@@ -843,7 +862,7 @@ pub fn write_local(
 /// Error reply for a message that could not be parsed; `None` when even that
 /// would be unsafe, for example for another server's answer.
 pub fn write_format_error(out: &mut Vec<u8>, request: &[u8], error: WireError) -> Option<()> {
-    if request.len() < HEADER || request[2] & 0x80 != 0 {
+    if request.len() < HEADER || is_response(request) {
         return None;
     }
     let code = if error == WireError::Unsupported { rcode::NOTIMP } else { rcode::FORMERR };

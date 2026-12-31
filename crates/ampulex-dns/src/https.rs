@@ -276,7 +276,7 @@ async fn answer(connection: &Connection, request: Request<Incoming>) -> Result<V
         Step::Reply => {}
         // Only the rate limit drops a query. Anything else gets no reply over
         // plain DNS because it is not a query.
-        Step::Silent if message[2] & 0x80 == 0 => return Err(StatusCode::TOO_MANY_REQUESTS),
+        Step::Silent if !wire::is_response(&message) => return Err(StatusCode::TOO_MANY_REQUESTS),
         Step::Silent => return Err(StatusCode::BAD_REQUEST),
         Step::Wait(pending) => connection.resolver.finish(pending, &mut reply).await,
     }
