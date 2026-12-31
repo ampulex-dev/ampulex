@@ -188,7 +188,7 @@ impl Shared {
                 root_offline: authority.root_is_offline(),
             }),
             ca_pem: authority.root_pem(),
-            failures: self.failures.load().iter().cloned().chain(authority.problem()).collect(),
+            failures: self.failures.load().iter().cloned().chain(self.authority.problem()).collect(),
         }
     }
 }

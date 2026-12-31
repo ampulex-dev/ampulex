@@ -44,7 +44,7 @@ intermediate. When the root key is offline, the proxy does not start, and the pa
 holds for a lost root certificate: Ampulex does not create a new root in its place.
 
 A certificate made while the server's clock was ahead is not valid until that time comes. Ampulex replaces such an
-intermediate itself. It never replaces the root, because devices trust it: the panel says that the root is not valid, and
+intermediate or leaf itself. It never replaces the root, because devices trust it: the panel says that the root is not valid, and
 you decide whether to replace the CA.
 
 - **Keep the root key offline.** The root signs only the intermediate, so inspection works without it:

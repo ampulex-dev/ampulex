@@ -8,7 +8,7 @@ use ampulex_platform::files::{create_private_directory, write_private};
 use aws_lc_rs::digest;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SerialNumber,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SerialNumber,
 };
 use rustls::{
     crypto::aws_lc_rs::sign::any_ecdsa_type,
@@ -24,6 +24,7 @@ use std::{
     time::Duration,
 };
 use time::OffsetDateTime;
+use x509_parser::{prelude::FromDer, x509::SubjectPublicKeyInfo};
 
 const DAY: Duration = Duration::from_secs(86_400);
 const ROOT_LIFETIME: Duration = Duration::from_secs(10 * 365 * 86_400);
@@ -46,6 +47,7 @@ pub type CaError = String;
 
 struct Leaf {
     certified: Arc<CertifiedKey>,
+    starts: OffsetDateTime,
     expires: OffsetDateTime,
 }
 
@@ -112,6 +114,16 @@ fn is_signed_by(certificate: &[u8], root: &[u8]) -> bool {
     })
 }
 
+/// Whether this key signed the certificate.
+fn is_signed_with(certificate: &[u8], key: &KeyPair) -> bool {
+    let public = key.subject_public_key_info();
+    let public = SubjectPublicKeyInfo::from_der(&public).ok();
+    let parsed = x509_parser::parse_x509_certificate(certificate).ok();
+    parsed
+        .zip(public)
+        .is_some_and(|((_, certificate), (_, public))| certificate.verify_signature(Some(&public)).is_ok())
+}
+
 /// The intermediate certificate and its key, if they belong to each other and
 /// to the root.
 fn read_intermediate(
@@ -134,7 +146,11 @@ fn read_intermediate(
         return Err(format!("{INTERMEDIATE_KEY} is not the key of {INTERMEDIATE_CERT}. {}", restore()));
     }
     if !is_signed_by(&certificate, root) {
-        return Err(format!("{INTERMEDIATE_CERT} belongs to another root certificate. {}", restore()));
+        return Err(format!(
+            "{INTERMEDIATE_CERT} belongs to another root certificate than {ROOT_CERT}. If your devices trust \
+             another one than this, restore that as {ROOT_CERT}. If they trust this one: {}",
+            restore()
+        ));
     }
     Ok((certificate, validity, key))
 }
@@ -237,6 +253,14 @@ impl Authority {
         // An export of an earlier CA would give an intermediate that no device
         // accepts.
         if !certifies(root, &root_key) {
+            // The key and the intermediate fit, so the third file is the wrong one.
+            let intermediate = read_certificate(&directory.join(INTERMEDIATE_CERT));
+            if intermediate.is_ok_and(|(certificate, _)| is_signed_with(&certificate, &root_key)) {
+                return Err(format!(
+                    "{ROOT_CERT} belongs to another CA than {ROOT_KEY} and {INTERMEDIATE_CERT}. Restore the \
+                     {ROOT_CERT} of this CA"
+                ));
+            }
             return Err(format!(
                 "{ROOT_KEY} is not the key of {ROOT_CERT}. Put back the key that was exported from this CA"
             ));
@@ -322,11 +346,15 @@ impl Authority {
         self.intermediate_expires.unix_timestamp()
     }
 
-    /// Whether reopening would create a new intermediate certificate.
-    pub fn needs_renewal(&self) -> bool {
+    fn is_outdated(&self) -> bool {
         let intermediate = (self.intermediate_starts, self.intermediate_expires);
         let root = (self.root_starts, self.root_expires);
-        is_outdated(intermediate, root, OffsetDateTime::now_utc()) && !self.root_is_offline()
+        is_outdated(intermediate, root, OffsetDateTime::now_utc())
+    }
+
+    /// Whether reopening would create a new intermediate certificate.
+    pub fn needs_renewal(&self) -> bool {
+        self.is_outdated() && !self.root_is_offline()
     }
 
     /// What is wrong with the authority that only the user can put right. The
@@ -355,7 +383,8 @@ impl Authority {
                  new one"
             ))
         } else {
-            self.renewal_error.as_ref().map(|error| {
+            // With a clock that is right again, a new one may not be due at all.
+            self.renewal_error.as_ref().filter(|_| self.is_outdated()).map(|error| {
                 let date = self.intermediate_expires.date();
                 format!("The intermediate certificate of the CA ends on {date} and was not renewed: {error}")
             })
@@ -379,7 +408,9 @@ impl Authority {
         let host = host.strip_suffix('.').unwrap_or(host);
         let now = OffsetDateTime::now_utc();
         let mut leaves = self.leaves.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(leaf) = leaves.get(host).filter(|l| l.expires - now > DAY) {
+        // One made while the clock was ahead is not valid yet.
+        let is_current = |leaf: &&Leaf| leaf.starts <= now && leaf.expires - now > DAY;
+        if let Some(leaf) = leaves.get(host).filter(is_current) {
             return Ok(leaf.certified.clone());
         }
         let leaf = self.issue(host, now)?;
@@ -401,8 +432,8 @@ impl Authority {
         if host.len() <= 64 {
             params.distinguished_name.push(DnType::CommonName, host);
         }
-        let expires = (now + LEAF_LIFETIME).min(self.intermediate_expires);
-        (params.not_before, params.not_after) = (now - DAY, expires);
+        let (starts, expires) = (now - DAY, (now + LEAF_LIFETIME).min(self.intermediate_expires));
+        (params.not_before, params.not_after) = (starts, expires);
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
@@ -411,7 +442,7 @@ impl Authority {
         params.serial_number = Some(random_serial()?);
         let certificate = params.signed_by(&self.leaf_key, &self.issuer).map_err(failed("a certificate"))?;
         let chain = vec![certificate.der().clone(), self.intermediate.clone()];
-        Ok(Leaf { certified: Arc::new(CertifiedKey::new(chain, self.leaf_signer.clone())), expires })
+        Ok(Leaf { certified: Arc::new(CertifiedKey::new(chain, self.leaf_signer.clone())), starts, expires })
     }
 }
 
@@ -815,6 +846,49 @@ mod tests {
                 (problem, expected) => problem.is_none() && expected.is_none(),
             };
             assert!(is_expected, "ends {ends}: {problem:?} | expected: {expected:?} and {ROOT_KEY}");
+        }
+    }
+
+    /// A clock that is right again ends a renewal that only seemed due.
+    #[test]
+    fn a_failed_renewal_is_a_problem_only_while_it_is_due() {
+        let directory = TestDirectory::new("no-longer-due");
+        let mut authority = Authority::open(&directory.0, "Home").unwrap();
+        authority.renewal_error = Some("the disk is full".into());
+        let now = OffsetDateTime::now_utc();
+        for (ends, expected) in [(now + RENEW_BEFORE - DAY, true), (now + RENEW_BEFORE + DAY, false)] {
+            authority.intermediate_expires = ends;
+            let problem = authority.problem();
+            assert_eq!(problem.is_some(), expected, "ends {ends}: {problem:?}");
+        }
+    }
+
+    #[test]
+    fn a_leaf_from_the_future_is_made_again() {
+        let directory = TestDirectory::new("early-leaf");
+        let authority = Authority::open(&directory.0, "Home").unwrap();
+        // As a handshake left it while the clock was 20 days ahead.
+        let early = authority.issue("example.com", OffsetDateTime::now_utc() + DAY * 20).unwrap();
+        authority.leaves.lock().unwrap().insert("example.com".into(), early);
+        verify(authority.root_der(), &authority.leaf("example.com").unwrap(), "example.com")
+            .unwrap_or_else(|e| panic!("{e} | expected: a leaf that is valid now"));
+    }
+
+    /// An older root certificate, put back beside files that fit each other.
+    #[test]
+    fn a_wrong_root_certificate_is_named_as_the_wrong_file() {
+        let (directory, stranger) = (TestDirectory::new("wrong-root"), TestDirectory::new("wrong-root-from"));
+        Authority::open(&directory.0, "Home").unwrap();
+        Authority::open(&stranger.0, "Home").unwrap();
+        fs::copy(stranger.0.join(ROOT_CERT), directory.0.join(ROOT_CERT)).unwrap();
+        for (is_offline, expected) in
+            [(false, "Restore the root-cert.pem of this CA"), (true, "restore that as root-cert.pem")]
+        {
+            if is_offline {
+                fs::remove_file(directory.0.join(ROOT_KEY)).unwrap();
+            }
+            let error = Authority::open(&directory.0, "Home").err().unwrap_or_default();
+            assert!(error.contains(expected), "offline: {is_offline}: {error:?} | expected: {expected:?}");
         }
     }
 
