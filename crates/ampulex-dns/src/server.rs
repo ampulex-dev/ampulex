@@ -3,8 +3,8 @@
 
 use crate::{
     limiter,
-    resolver::{Resolver, Step},
-    wire::{self, HEADER, framed},
+    resolver::{Channel, Resolver, Step},
+    wire::{HEADER, framed},
 };
 use ampulex_platform::{
     listen,
@@ -131,7 +131,7 @@ pub fn serve_udp(resolver: Arc<Resolver>, address: SocketAddr) -> io::Result<Joi
         loop {
             next_batch(&*socket, &mut batch).await;
             for (peer, request) in batch.iter() {
-                match resolver.begin(request, peer.address.ip(), true, &mut out) {
+                match resolver.begin(request, peer.address.ip(), Channel::Udp, &mut out) {
                     Step::Reply => {
                         let _ = socket.try_reply(peer, &out);
                     }
@@ -219,17 +219,16 @@ where
 async fn serve_stream(resolver: Arc<Resolver>, stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     let (reader, writer) = stream.into_split();
-    serve_halves(resolver, reader, writer, peer.ip(), false).await
+    serve_halves(resolver, reader, writer, peer.ip(), Channel::Plain).await
 }
 
-/// Answers the queries of one stream. `encrypted` says that others cannot read
-/// it, so that the size of an answer is all they can learn from it.
+/// Answers the queries of one stream.
 pub(crate) async fn serve_halves(
     resolver: Arc<Resolver>,
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
     client: IpAddr,
-    encrypted: bool,
+    channel: Channel,
 ) -> io::Result<()> {
     let (replies, mut queue) = mpsc::channel::<Vec<u8>>(TCP_PIPELINE);
     let write = async move {
@@ -259,23 +258,14 @@ pub(crate) async fn serve_halves(
             timeout(TCP_IDLE, reader.read_exact(&mut request)).await??;
             // Reserving first bounds both answers and tasks of this client.
             let Ok(permit) = replies.clone().reserve_owned().await else { return Ok(()) };
-            let padded = encrypted && wire::wants_padding(&request);
-            match resolver.begin(&request, client, false, &mut out) {
-                Step::Reply => {
-                    if padded {
-                        wire::pad(&mut out);
-                    }
-                    drop(permit.send(framed(&out)));
-                }
+            match resolver.begin(&request, client, channel, &mut out) {
+                Step::Reply => drop(permit.send(framed(&out))),
                 Step::Silent => return Ok(()),
                 Step::Wait(pending) => {
                     let resolver = resolver.clone();
                     tokio::spawn(async move {
                         let mut out = Vec::new();
                         resolver.finish(pending, &mut out).await;
-                        if padded {
-                            wire::pad(&mut out);
-                        }
                         permit.send(framed(&out));
                     });
                 }
@@ -369,7 +359,8 @@ pub(crate) mod tests {
         let started = Instant::now();
         let resolver = resolver("127.0.0.1:9".parse().unwrap());
         let served =
-            serve_halves(resolver, reader, LostConnection, IpAddr::from([127, 0, 0, 1]), false).await;
+            serve_halves(resolver, reader, LostConnection, IpAddr::from([127, 0, 0, 1]), Channel::Plain)
+                .await;
         assert_eq!(served.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
         assert_eq!(started.elapsed(), Duration::ZERO, "time from the lost answer to the end of reading");
     }
@@ -381,8 +372,13 @@ pub(crate) mod tests {
         // Programs that intercept local connections close a half-closed one, so no real socket.
         let (mut client, server) = duplex(1 << 10);
         let (reader, writer) = split(server);
-        let server =
-            tokio::spawn(serve_halves(resolver, reader, writer, IpAddr::from([127, 0, 0, 1]), false));
+        let server = tokio::spawn(serve_halves(
+            resolver,
+            reader,
+            writer,
+            IpAddr::from([127, 0, 0, 1]),
+            Channel::Plain,
+        ));
 
         client.write_all(&framed_query("example.com")).await.unwrap();
         client.write_all(&framed_query("example.org")).await.unwrap();
@@ -434,7 +430,7 @@ pub(crate) mod tests {
         let resolver = resolver("127.0.0.1:9".parse().unwrap());
         let (mut client, server) = duplex(1 << 12);
         let (reader, writer) = split(server);
-        tokio::spawn(serve_halves(resolver, reader, writer, IpAddr::from([127, 0, 0, 1]), false));
+        tokio::spawn(serve_halves(resolver, reader, writer, IpAddr::from([127, 0, 0, 1]), Channel::Plain));
         let query = Query::new("nas.lan".parse().unwrap(), qtype::A).encode(7, true);
         client.write_all(&framed(&query)).await.unwrap();
         let length = client.read_u16().await.unwrap();
@@ -455,7 +451,7 @@ pub(crate) mod tests {
         // its query.
         assert!(admitted(client, true));
         let query = Query::new("nas.lan".parse().unwrap(), qtype::A).encode(7, false);
-        assert!(matches!(resolver.begin(&query, client, false, &mut Vec::new()), Step::Reply));
+        assert!(matches!(resolver.begin(&query, client, Channel::Plain, &mut Vec::new()), Step::Reply));
         assert!(!admitted(client, true), "expected: no handshake without a token");
         assert!(admitted(client, false), "plain TCP pays with its queries");
         for exempt in [IpAddr::from([192, 168, 1, 7]), IpAddr::from([127, 0, 0, 1])] {

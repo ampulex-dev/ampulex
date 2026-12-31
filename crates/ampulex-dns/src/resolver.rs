@@ -413,6 +413,8 @@ pub struct Pending {
     stale: Option<Landed>,
     /// The answer belongs to this local record and gets its name.
     alias: bool,
+    /// The reply is padded.
+    padded: bool,
     settings: Arc<Settings>,
     filter: Arc<Filter>,
     _waiting: Waiting,
@@ -438,6 +440,19 @@ impl Drop for Waiting {
     fn drop(&mut self) {
         self.0.waiting.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// How a query came in, which decides how large its reply may be and whether it
+/// is padded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// In datagrams: the reply has to fit what the client takes.
+    Udp,
+    /// On a stream that others can read.
+    Plain,
+    /// On a stream that others cannot read, so that the size of a reply is all
+    /// they can learn from it. It is padded for a client that pads.
+    Encrypted,
 }
 
 pub enum Step {
@@ -716,9 +731,21 @@ impl Resolver {
         self: &Arc<Self>,
         request: &[u8],
         client: IpAddr,
-        over_udp: bool,
+        channel: Channel,
         out: &mut Vec<u8>,
     ) -> Step {
+        let mut step = self.start(request, client, channel, out);
+        if channel == Channel::Encrypted && wire::wants_padding(request) {
+            match &mut step {
+                Step::Reply => wire::pad(out),
+                Step::Wait(pending) => pending.padded = true,
+                Step::Silent => {}
+            }
+        }
+        step
+    }
+
+    fn start(self: &Arc<Self>, request: &[u8], client: IpAddr, channel: Channel, out: &mut Vec<u8>) -> Step {
         let started = Instant::now();
         let client = canonical(client);
         let settings = self.settings.load();
@@ -735,7 +762,7 @@ impl Resolver {
                 return if reply.is_some() { Step::Reply } else { Step::Silent };
             }
         };
-        let limit = if over_udp { query.udp_limit() } else { MAX_MESSAGE };
+        let limit = if channel == Channel::Udp { query.udp_limit() } else { MAX_MESSAGE };
         if !allowed || query.qclass != 1 {
             self.observer.refused();
             wire::write_local(out, request, &query, rcode::REFUSED, LocalData::Empty, 0, limit);
@@ -908,6 +935,8 @@ impl Resolver {
             flight: Some(flight),
             stale,
             alias: alias.is_some(),
+            // `begin` knows the channel.
+            padded: false,
             settings: settings.clone(),
             filter: filter.clone(),
             _waiting: Waiting::new(self),
@@ -1007,6 +1036,13 @@ impl Resolver {
 
     /// Waits for the upstream answer and writes the reply.
     pub async fn finish(&self, mut pending: Box<Pending>, out: &mut Vec<u8>) {
+        self.complete(&mut pending, out).await;
+        if pending.padded {
+            wire::pad(out);
+        }
+    }
+
+    async fn complete(&self, pending: &mut Pending, out: &mut Vec<u8>) {
         let result = match pending.flight.take() {
             Some(flight) => {
                 // A slow flight continues in the background for the next client,
@@ -1025,7 +1061,7 @@ impl Resolver {
             }
             None => None,
         };
-        let Pending { settings, filter, .. } = &*pending;
+        let Pending { settings, filter, .. } = pending;
         let asked = Asked {
             request: &pending.request,
             query: &pending.query,
@@ -1434,7 +1470,8 @@ mod tests {
                 ..Query::new(name.parse().unwrap(), qtype)
             };
             let mut out = Vec::new();
-            match self.resolver.begin(&query.encode(9, false), client.parse().unwrap(), true, &mut out) {
+            let request = query.encode(9, false);
+            match self.resolver.begin(&request, client.parse().unwrap(), Channel::Udp, &mut out) {
                 Step::Reply => {}
                 Step::Silent => return None,
                 Step::Wait(pending) => self.resolver.finish(pending, &mut out).await,
@@ -1948,9 +1985,8 @@ mod tests {
         bench.ask("example.com", qtype::A).await;
         tokio::time::sleep(Duration::from_secs(400)).await;
         bench.main.set(Behavior::Silent);
-        let resolver = bench.resolver.clone();
         let query = Query::new("other.com".parse().unwrap(), qtype::A);
-        let first = resolver.begin(&query.encode(1, false), CLIENT.parse().unwrap(), true, &mut Vec::new());
+        let first = bench.start(&query.encode(1, false));
         assert!(matches!(first, Step::Wait(_)), "the only query that may wait");
         let answer = bench.ask("example.com", qtype::A).await;
         assert_eq!((answer.addresses().len(), answer.ttl), (1, STALE_TTL));
@@ -2525,19 +2561,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn only_replies_on_an_encrypted_stream_are_padded() {
+        let bench = bench(|_| {});
+        for (name, channel, is_padded) in [
+            ("one.com", Channel::Encrypted, true),
+            ("two.com", Channel::Plain, false),
+            ("three.com", Channel::Udp, false),
+        ] {
+            let request = Query::new(name.parse().unwrap(), qtype::A).encode(7, true);
+            // Only the first one waits for the upstream.
+            for attempt in ["forwarded", "cached"] {
+                let mut out = Vec::new();
+                match bench.resolver.begin(&request, CLIENT.parse().unwrap(), channel, &mut out) {
+                    Step::Wait(pending) => bench.resolver.finish(pending, &mut out).await,
+                    Step::Reply => {}
+                    Step::Silent => panic!("{name}: no reply"),
+                }
+                assert_eq!(out.len() == 468, is_padded, "{attempt} reply for {name}: {} bytes", out.len());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn inflight_limit_is_enforced() {
         let bench = bench(|c| c.limits.inflight = 64);
         bench.main.set(Behavior::Silent);
         let mut waiting = Vec::new();
-        let mut out = Vec::new();
         for n in 0..64 {
             let query = Query::new(format!("host{n}.example").parse().unwrap(), qtype::A);
-            let step = bench.resolver.begin(&query.encode(1, false), CLIENT.parse().unwrap(), true, &mut out);
+            let step = bench.start(&query.encode(1, false));
             assert!(matches!(step, Step::Wait(_)), "query {n}");
             waiting.push(step);
         }
         let query = Query::new("one.more.example".parse().unwrap(), qtype::A);
-        let step = bench.resolver.begin(&query.encode(1, false), CLIENT.parse().unwrap(), true, &mut out);
+        let step = bench.start(&query.encode(1, false));
         assert!(matches!(step, Step::Reply));
         assert_eq!(bench.last_outcome(), Outcome::Refused);
         drop(waiting);
@@ -2546,7 +2603,7 @@ mod tests {
 
         // Many clients that wait for one name count one by one.
         let query = Query::new("slow.example".parse().unwrap(), qtype::A).encode(1, false);
-        let mut ask = || bench.resolver.begin(&query, CLIENT.parse().unwrap(), true, &mut out);
+        let ask = || bench.start(&query);
         let waiting: Vec<_> = (0..64).map(|_| ask()).collect();
         assert!(waiting.iter().all(|step| matches!(step, Step::Wait(_))));
         assert!(matches!(ask(), Step::Reply));
@@ -2559,11 +2616,7 @@ mod tests {
         let bench = bench(|_| ());
         bench.main.set(Behavior::Silent);
         let query = Query::new("slow.example".parse().unwrap(), qtype::A).encode(1, false);
-        let ask = |count| -> Vec<_> {
-            let mut out = Vec::new();
-            let mut ask = || bench.resolver.begin(&query, CLIENT.parse().unwrap(), true, &mut out);
-            (0..count).map(|_| ask()).collect()
-        };
+        let ask = |count| -> Vec<_> { (0..count).map(|_| bench.start(&query)).collect() };
         drop(ask(BURST - 1));
         assert!(!bench.resolver.take_burst(), "{} queries waited | expected: no burst", BURST - 1);
         let waiting = ask(BURST);
@@ -2594,12 +2647,15 @@ mod tests {
     }
 
     impl Bench {
+        /// Sends a request over UDP and leaves what it takes to answer it.
+        fn start(&self, request: &[u8]) -> Step {
+            self.resolver.begin(request, CLIENT.parse().unwrap(), Channel::Udp, &mut Vec::new())
+        }
+
         /// Starts a query that must wait. Returns it with its request.
         fn begin(&self, name: &str) -> (Query, Box<Pending>) {
             let query = Query::new(name.parse().unwrap(), qtype::A);
-            let step =
-                self.resolver.begin(&query.encode(9, false), CLIENT.parse().unwrap(), true, &mut Vec::new());
-            match step {
+            match self.start(&query.encode(9, false)) {
                 Step::Wait(pending) => (query, pending),
                 _ => panic!("{name}: answered at once | expected: waits for the upstream"),
             }

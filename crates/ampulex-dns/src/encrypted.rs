@@ -2,7 +2,7 @@
 //! and, in builds with `https`, DNS over HTTPS (RFC 8484).
 
 use crate::{
-    resolver::Resolver,
+    resolver::{Channel, Resolver},
     server::{TCP_IDLE, TcpSlots, accept, serve_halves},
 };
 use arc_swap::ArcSwapOption;
@@ -104,7 +104,7 @@ async fn serve_dot(
 ) -> io::Result<()> {
     let Some(server) = server else { return Ok(()) };
     let (reader, mut writer) = tokio::io::split(handshake(server, stream).await?);
-    let served = serve_halves(resolver, reader, &mut writer, client, true).await;
+    let served = serve_halves(resolver, reader, &mut writer, client, Channel::Encrypted).await;
     // Says that nothing was cut off.
     let _ = timeout(TCP_IDLE, writer.shutdown()).await;
     served
