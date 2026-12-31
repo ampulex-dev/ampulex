@@ -6,6 +6,7 @@ use lol_html::{
     send::{HtmlRewriter, Settings},
 };
 use std::{
+    fmt::Write as _,
     io::Write as _,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -41,6 +42,7 @@ impl Injection {
             for selector in &self.hide {
                 // `<` never occurs in a valid selector, but could close the element.
                 if !selector.contains(['<', '{', '}']) && is_balanced(selector) {
+                    let selector = ascii(selector, css_escape);
                     html += &format!("{selector}{{display:none!important}}\n");
                 }
             }
@@ -55,7 +57,7 @@ impl Injection {
                 script += &format!("({GENERIC})({:?});\n", self.generic_url);
             }
             // `</script` and `<!--` inside strings would end or confuse the element.
-            let script = script.replace("</", "<\\/").replace("<!--", "<\\!--");
+            let script = ascii(&script, js_escape).replace("</", "<\\/").replace("<!--", "<\\!--");
             html += &format!(
                 "<script nonce=\"{}\">{script}document.currentScript?.remove();</script>",
                 self.nonce
@@ -88,6 +90,41 @@ fn is_balanced(selector: &str) -> bool {
         }
     }
     quote.is_none() && closers.is_empty()
+}
+
+/// Writes characters outside ASCII as escapes, which mean the same in strings
+/// and names. A page can declare another character set than the one that it is
+/// taken for, in a `<meta charset>`.
+fn ascii(code: &str, escape: fn(char, &mut String)) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                // The escape takes the place of the one before the character.
+                Some(next) if !next.is_ascii() => escape(next, &mut out),
+                next => {
+                    out.push('\\');
+                    out.extend(next);
+                }
+            },
+            c if c.is_ascii() => out.push(c),
+            c => escape(c, &mut out),
+        }
+    }
+    out
+}
+
+/// The space ends the number, so that a digit after it is not part of it.
+fn css_escape(c: char, out: &mut String) {
+    let _ = write!(out, "\\{:x} ", u32::from(c));
+}
+
+/// Two units for a character beyond the basic plane, as JavaScript counts.
+fn js_escape(c: char, out: &mut String) {
+    for unit in c.encode_utf16(&mut [0; 2]) {
+        let _ = write!(out, "\\u{unit:04x}");
+    }
 }
 
 /// An attribute value as a browser reads it, or `None` if it has a reference
@@ -519,6 +556,28 @@ mod tests {
         let hide = open.iter().chain([&".after"]).map(|s| s.to_string()).collect();
         let html = Injection { hide, nonce: "N".into(), ..Injection::default() }.html();
         assert_eq!(html, "<style nonce=\"N\">.after{display:none!important}\n</style>");
+    }
+
+    /// A `<meta charset>` can give the page another character set than the one
+    /// that it is taken for.
+    #[test]
+    fn what_is_injected_is_ascii() {
+        let injection = Injection {
+            nonce: "N".into(),
+            hide: vec!["[title=\"Реклама\"]".into(), ".\\é😀 p".into()],
+            script: "run('Ре\\é😀', '\\\\é')".into(),
+            generic_url: "https://a.example/é".into(),
+        };
+        let html = injection.html();
+        assert!(html.is_ascii(), "{html}");
+        for expected in [
+            "[title=\"\\420 \\435 \\43a \\43b \\430 \\43c \\430 \"]{",
+            ".\\e9 \\1f600  p{",
+            "run('\\u0420\\u0435\\u00e9\\ud83d\\ude00', '\\\\\\u00e9')",
+            "(\"https://a.example/\\u00e9\");",
+        ] {
+            assert!(html.contains(expected), "{expected:?} is missing: {html}");
+        }
     }
 
     const POLICY: &str = "<meta http-equiv=Content-Security-Policy content=\"connect-src 'none'\">";
