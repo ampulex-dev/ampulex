@@ -58,6 +58,16 @@ wait_for_service() {
     done
     echo no
 }
+# How often the log says so. The log service of a busy machine can take more than
+# the 10 seconds that logread gives it, so an answer without the line is no proof.
+reloads() {
+    for _ in $(seq 1 6); do
+        count=$(inside 'logread | grep -c "configuration reloaded"') || true
+        [ "${count:-0}" = 0 ] || break
+        sleep 1
+    done
+    echo "${count:-0}"
+}
 changed() { if [ "$1" = "$2" ]; then echo same; else echo new; fi; }
 
 check "it serves after boot" yes "$(wait_for_service)"
@@ -75,7 +85,7 @@ first=$(pid)
 inside '/etc/init.d/ampulexd start'; sleep 2
 check "starting it again changes nothing" same "$(changed "$first" "$(pid)")"
 inside 'echo "# changed" >> /etc/ampulex/ampulex.toml; /etc/init.d/ampulexd reload'; sleep 2
-check "new settings need no restart" "same 1" "$(changed "$first" "$(pid)") $(inside 'logread | grep -c "configuration reloaded"')"
+check "new settings need no restart" "same 1" "$(changed "$first" "$(pid)") $(reloads)"
 inside 'cp /usr/bin/ampulexd /tmp/new; echo >> /tmp/new; mv /tmp/new /usr/bin/ampulexd; /etc/init.d/ampulexd start'; sleep 3
 second=$(pid)
 check "an upgrade starts the new program" "new yes" "$(changed "$first" "$second") $(wait_for_service)"
