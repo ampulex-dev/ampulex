@@ -1,6 +1,9 @@
 //! DNS over HTTPS (RFC 8484) on one shared HTTP/2 connection.
 
-use super::{Connector, IDLE, MAX_SILENCE, TransportError};
+use super::{
+    Connector, IDLE, TransportError,
+    silence::{Owed, Silence},
+};
 use crate::wire::{HEADER, MAX_MESSAGE, Query};
 use ampulex_protocol::config::UpstreamUrl;
 use bytes::Bytes;
@@ -8,79 +11,40 @@ use h2::client::SendRequest;
 use std::{
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::Mutex,
-    time::Instant,
 };
 
 const MESSAGE_TYPE: &str = "application/dns-message";
 
 struct Activity {
-    start: Instant,
-    /// Milliseconds from `start` to the last query.
+    silence: Silence,
+    /// Milliseconds since the connection began to the last query.
     last: AtomicU64,
     closed: AtomicBool,
-    /// Queries that wait for the response to begin.
-    unanswered: AtomicU32,
-    /// Milliseconds from `start`, plus 1, to the oldest query since the last
-    /// answer; 0 when nothing is owed. Queries that were given up count too,
-    /// because they tell the same about the connection.
-    silent_since: AtomicU64,
-}
-
-/// One query from when it is sent until its response begins. Dropping it also
-/// covers a query that was cancelled.
-struct Owed<'a>(&'a Activity);
-
-impl Owed<'_> {
-    fn answered(self) {
-        let others = self.0.unanswered.load(Ordering::Relaxed) > 1;
-        let since = if others { self.0.now() + 1 } else { 0 };
-        self.0.silent_since.store(since, Ordering::Relaxed);
-    }
-}
-
-impl Drop for Owed<'_> {
-    fn drop(&mut self) {
-        self.0.unanswered.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 impl Activity {
     fn new() -> Self {
-        Self {
-            start: Instant::now(),
-            last: AtomicU64::new(0),
-            closed: AtomicBool::new(false),
-            unanswered: AtomicU32::new(0),
-            silent_since: AtomicU64::new(0),
-        }
-    }
-    fn now(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64
+        Self { silence: Silence::default(), last: AtomicU64::new(0), closed: AtomicBool::new(false) }
     }
     fn send(&self) -> Owed<'_> {
-        let now = self.now();
-        self.last.store(now, Ordering::Relaxed);
-        self.unanswered.fetch_add(1, Ordering::Relaxed);
-        // Keeps the older time when one is already owed.
-        let _ = self.silent_since.compare_exchange(0, now + 1, Ordering::Relaxed, Ordering::Relaxed);
-        Owed(self)
+        self.last.store(self.silence.millis(), Ordering::Relaxed);
+        self.silence.send()
     }
     /// Whether the connection may get new queries: it has not closed, and it
-    /// has not left queries without any answer for [`MAX_SILENCE`].
+    /// has not left queries without any answer for too long.
     fn is_usable(&self) -> bool {
-        let since = self.silent_since.load(Ordering::Relaxed);
-        let silence = Duration::from_millis((self.now() + 1).saturating_sub(since));
-        !self.closed.load(Ordering::Acquire) && (since == 0 || silence < MAX_SILENCE)
+        !self.closed.load(Ordering::Acquire) && !self.silence.is_silent()
     }
     fn idle(&self) -> Duration {
-        self.start.elapsed().saturating_sub(Duration::from_millis(self.last.load(Ordering::Relaxed)))
+        let idle = self.silence.millis().saturating_sub(self.last.load(Ordering::Relaxed));
+        Duration::from_millis(idle)
     }
 }
 
@@ -217,6 +181,7 @@ pub async fn exchange(
                 connection.activity.closed.store(true, Ordering::Release);
                 return Err(error);
             }
+            // Also a reset stream: the others on the connection go on.
             Err(Failure::Response(error)) => return Err(error),
             Ok(answer) => return Ok(answer),
         }
@@ -236,14 +201,23 @@ async fn request(
     query: &Query,
     owed: Owed<'_>,
 ) -> Result<Vec<u8>, Failure> {
-    let broken = |e: h2::Error| Failure::Connection(TransportError::new("HTTP/2", e));
+    // A reset ends one stream, for example for a name that the server cannot
+    // handle, and says nothing about the connection.
+    let broken = |e: h2::Error| {
+        let error = TransportError::new("HTTP/2", &e);
+        if e.is_reset() { Failure::Response(error) } else { Failure::Connection(error) }
+    };
     let body = query.encode(0, true);
     let request = shared.request(connector, body.len()).map_err(Failure::Response)?;
     let mut sender = sender.ready().await.map_err(broken)?;
     let (response, mut stream) = sender.send_request(request, false).map_err(broken)?;
     stream.send_data(body.into(), true).map_err(broken)?;
-    let response = response.await.map_err(broken)?;
-    owed.answered();
+    let response = response.await;
+    // A reset is an answer too.
+    if response.as_ref().err().is_none_or(h2::Error::is_reset) {
+        owed.answered();
+    }
+    let response = response.map_err(broken)?;
     if response.status() != http::StatusCode::OK {
         return Err(Failure::Response(TransportError(format!("HTTP status {}", response.status().as_u16()))));
     }
@@ -266,7 +240,7 @@ async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::Resources;
+    use crate::transport::{MAX_SILENCE, Resources};
 
     /// A connection to a server that never answers.
     async fn silent_connection(current: &Arc<Current>) -> Connection {
@@ -358,6 +332,35 @@ mod tests {
         };
         let (slow, ()) = tokio::join!(ask(&shared, Duration::from_secs(15)), answered);
         assert!(!slow, "the first query is never answered");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_stream_leaves_the_connection_to_the_others() {
+        let shared = Shared::default();
+        let (near, far) = tokio::io::duplex(1 << 16);
+        // Resets the first request and answers the others.
+        tokio::spawn(async move {
+            let mut server = h2::server::handshake(far).await.unwrap();
+            let mut number = 0;
+            while let Some(Ok((_, mut respond))) = server.accept().await {
+                if number == 0 {
+                    respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                } else {
+                    let mut body = respond.send_response(http::Response::new(()), false).unwrap();
+                    body.send_data(Bytes::from_static(&[0; HEADER]), true).unwrap();
+                }
+                number += 1;
+            }
+        });
+        let connection = start(near, Arc::downgrade(&shared.current)).await.unwrap();
+        *shared.current.lock().await = Some(connection);
+        let patience = Duration::from_secs(1);
+        assert!(!ask(&shared, patience).await, "a reset request has no answer");
+        assert!(shared.is_open(), "closed after one reset stream | expected: an open connection");
+        // The reset counts as a sign of life, also after a pause.
+        tokio::time::sleep(MAX_SILENCE * 2).await;
+        assert!(shared.is_open(), "silent after a reset | expected: an open connection");
+        assert!(ask(&shared, patience).await, "no answer on the connection that had a reset");
     }
 
     #[tokio::test(start_paused = true)]

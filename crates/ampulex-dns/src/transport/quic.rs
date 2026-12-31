@@ -1,6 +1,10 @@
 //! DNS over QUIC (RFC 9250): one stream per query.
 
-use super::{CONNECT_TIMEOUT, Connector, IDLE, TransportError, connect::staggered};
+use super::{
+    CONNECT_TIMEOUT, Connector, IDLE, TransportError,
+    connect::staggered,
+    silence::{Owed, Silence},
+};
 use crate::wire::{HEADER, MAX_MESSAGE, Query, framed};
 use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::RootCertStore;
@@ -10,7 +14,8 @@ use std::{
 };
 use tokio::{sync::Mutex, time::timeout};
 
-type Current = Mutex<Option<(Endpoint, Connection)>>;
+/// An endpoint, its connection, and what that connection still owes.
+type Current = Mutex<Option<(Endpoint, Connection, Arc<Silence>)>>;
 
 #[derive(Default)]
 pub struct Shared {
@@ -21,9 +26,14 @@ pub struct Shared {
 impl Shared {
     /// No while someone else connects, too: that takes just as long.
     pub fn is_open(&self) -> bool {
-        let is_open = |(_, c): &(Endpoint, Connection)| c.close_reason().is_none();
-        self.current.try_lock().is_ok_and(|current| current.as_ref().is_some_and(is_open))
+        self.current.try_lock().is_ok_and(|current| current.as_ref().is_some_and(is_usable))
     }
+}
+
+/// Whether a connection may get new queries: it has not closed, and it has not
+/// left queries without any answer for too long.
+fn is_usable((_, connection, silence): &(Endpoint, Connection, Arc<Silence>)) -> bool {
+    connection.close_reason().is_none() && !silence.is_silent()
 }
 
 pub fn client_config(roots: Arc<RootCertStore>) -> ClientConfig {
@@ -77,7 +87,7 @@ async fn drop_when_closed(endpoint: Endpoint, current: Weak<Current>) {
     endpoint.wait_idle().await;
     if let Some(current) = current.upgrade() {
         // Another query may have replaced it already.
-        current.lock().await.take_if(|(_, connection)| connection.close_reason().is_some());
+        current.lock().await.take_if(|(_, connection, _)| connection.close_reason().is_some());
     }
 }
 
@@ -87,19 +97,20 @@ pub async fn exchange(
     query: &Query,
 ) -> Result<Vec<u8>, TransportError> {
     for _ in 0..2 {
-        let (connection, reused) = {
+        let (connection, silence, reused) = {
             let mut current = shared.current.lock().await;
-            match current.as_ref().filter(|(_, c)| c.close_reason().is_none()) {
-                Some((_, connection)) => (connection.clone(), true),
+            match current.as_ref().filter(|current| is_usable(current)) {
+                Some((_, connection, silence)) => (connection.clone(), silence.clone(), true),
                 None => {
                     let (endpoint, connection) = Box::pin(connector.measured(connect(connector))).await?;
                     tokio::spawn(drop_when_closed(endpoint.clone(), Arc::downgrade(&shared.current)));
-                    *current = Some((endpoint, connection.clone()));
-                    (connection, false)
+                    let silence = Arc::new(Silence::default());
+                    *current = Some((endpoint, connection.clone(), silence.clone()));
+                    (connection, silence, false)
                 }
             }
         };
-        match request(&connection, query).await {
+        match request(&connection, query, silence.send()).await {
             Err(_) if reused && connection.close_reason().is_some() => {}
             result => return result,
         }
@@ -107,13 +118,16 @@ pub async fn exchange(
     Err(TransportError("connection closed".into()))
 }
 
-async fn request(connection: &Connection, query: &Query) -> Result<Vec<u8>, TransportError> {
+async fn request(connection: &Connection, query: &Query, owed: Owed<'_>) -> Result<Vec<u8>, TransportError> {
     let (mut send, mut receive) = connection.open_bi().await.map_err(|e| TransportError::new("QUIC", e))?;
     // The stream identifies the query, so its id must be 0.
     let frame = framed(&query.encode(0, true));
     send.write_all(&frame).await.map_err(|e| TransportError::new("QUIC", e))?;
     let _ = send.finish();
-    let answer = receive.read_to_end(MAX_MESSAGE + 2).await.map_err(|e| TransportError::new("QUIC", e))?;
+    let answer = receive.read_to_end(MAX_MESSAGE + 2).await;
+    // Also an error is news from the server, or the connection is closed anyway.
+    owed.answered();
+    let answer = answer.map_err(|e| TransportError::new("QUIC", e))?;
     match answer.split_first_chunk::<2>() {
         Some((length, body))
             if usize::from(u16::from_be_bytes(*length)) == body.len() && body.len() >= HEADER =>
@@ -127,6 +141,7 @@ async fn request(connection: &Connection, query: &Query) -> Result<Vec<u8>, Tran
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::MAX_SILENCE;
     use std::time::Duration;
 
     /// A server that accepts every connection, and its address.
@@ -152,6 +167,40 @@ mod tests {
         let accept = async { server.accept().await.unwrap().await.unwrap() };
         let (near, far) = tokio::join!(connect(connector), accept);
         (near.unwrap(), far)
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_stopped_answering_is_replaced() {
+        let certified = rcgen::generate_simple_self_signed(vec!["dns.test".to_owned()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certified.cert.der().clone()).unwrap();
+        let resources = super::super::Resources::new(vec![], roots);
+        let (server, address) = fake_server(&certified);
+        // The first connection stays open and never answers, like a path that
+        // loses what the server sends. The next one answers.
+        tokio::spawn(async move {
+            let _lost = server.accept().await.unwrap().await.unwrap();
+            let connection = server.accept().await.unwrap().await.unwrap();
+            while let Ok((mut send, mut receive)) = connection.accept_bi().await {
+                receive.read_to_end(MAX_MESSAGE).await.unwrap();
+                send.write_all(&framed(&[0; HEADER])).await.unwrap();
+                send.finish().unwrap();
+            }
+        });
+        let url = format!("quic://dns.test:{}", address.port()).parse().unwrap();
+        let connector = Connector::new(url, vec![address.ip()], &resources);
+        let shared = Shared::default();
+        let query = Query::new("example.com".parse().unwrap(), crate::wire::qtype::A);
+        let ask = |patience| timeout(patience, exchange(&connector, &shared, &query));
+
+        assert!(ask(Duration::from_secs(1)).await.is_err(), "the first connection never answers");
+        assert!(shared.is_open(), "too early to tell");
+        tokio::time::pause();
+        tokio::time::advance(MAX_SILENCE).await;
+        tokio::time::resume();
+        assert!(!shared.is_open(), "still in use after {MAX_SILENCE:?} without an answer");
+        let answer = ask(Duration::from_secs(5)).await;
+        assert!(matches!(&answer, Ok(Ok(raw)) if raw.len() == HEADER), "{answer:?} | expected: an answer");
     }
 
     #[tokio::test]
@@ -189,7 +238,7 @@ mod tests {
 
         let ((endpoint, connection), far) = connected(&server, &connector).await;
         let watcher = tokio::spawn(drop_when_closed(endpoint.clone(), Arc::downgrade(&current)));
-        *current.lock().await = Some((endpoint, connection));
+        *current.lock().await = Some((endpoint, connection, Arc::default()));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(current.lock().await.is_some(), "dropped while it was open");
         far.close(0u8.into(), b"");
@@ -198,16 +247,16 @@ mod tests {
 
         let ((endpoint, _old), far) = connected(&server, &connector).await;
         let watcher = tokio::spawn(drop_when_closed(endpoint, Arc::downgrade(&current)));
-        let (successor, _far) = connected(&server, &connector).await;
-        *current.lock().await = Some(successor);
+        let ((endpoint, successor), _far) = connected(&server, &connector).await;
+        *current.lock().await = Some((endpoint, successor, Arc::default()));
         far.close(0u8.into(), b"");
         timeout(PATIENCE, watcher).await.expect("the old connection closes").unwrap();
         assert!(current.lock().await.is_some(), "the end of the old connection dropped the new one");
 
         // The upstream is removed from the settings.
-        let (endpoint, connection) = current.lock().await.take().unwrap();
+        let (endpoint, connection, silence) = current.lock().await.take().unwrap();
         let watcher = tokio::spawn(drop_when_closed(endpoint.clone(), Arc::downgrade(&current)));
-        *current.lock().await = Some((endpoint, connection));
+        *current.lock().await = Some((endpoint, connection, silence));
         drop(current);
         timeout(PATIENCE, watcher).await.expect("a removed upstream closes its connection").unwrap();
     }

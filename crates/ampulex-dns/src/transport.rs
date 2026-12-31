@@ -5,6 +5,7 @@ mod connect;
 mod https;
 #[cfg(feature = "quic")]
 mod quic;
+mod silence;
 mod stream;
 mod udp;
 
