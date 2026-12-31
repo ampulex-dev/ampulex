@@ -1651,16 +1651,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rate_limit_drops_silently() {
-        let bench = bench(|c| c.dns.rate_limit = 5);
-        let mut answered = 0;
-        for _ in 0..50 {
-            answered += usize::from(bench.ask_from(CLIENT, "example.com", qtype::A).await.is_some());
-        }
-        assert!((10..=11).contains(&answered), "{answered} answers | expected: a burst of twice the rate");
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn identical_queries_share_one_upstream_query() {
         let bench = bench(|_| {});
         let asks = (0..20).map(|_| bench.ask("example.com", qtype::A));

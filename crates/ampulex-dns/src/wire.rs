@@ -1300,26 +1300,17 @@ mod tests {
     }
 
     #[test]
-    fn validation_errors_are_recognized() {
-        let query = query("bogus.example", qtype::A);
-        let mut raw = response(&query, rcode::SERVFAIL, &[], &[]);
-        assert!(!Answer::parse(&raw, &query, LIMITS).unwrap().bogus);
-        let length_at = raw.len() - 2;
-        raw[length_at..].copy_from_slice(&[0, 6]);
-        raw.extend_from_slice(&[0, 15, 0, 2, 0, 6]);
-        assert!(Answer::parse(&raw, &query, LIMITS).unwrap().bogus);
-    }
-
-    #[test]
     fn validation_errors_count_only_with_servfail() {
         let query = query("example.com", qtype::A);
-        for code in [rcode::NOERROR, rcode::NXDOMAIN] {
-            // Resolvers add them to answers they did not validate, as asked.
+        let is_bogus = |raw: &[u8]| Answer::parse(raw, &query, LIMITS).unwrap().bogus;
+        // Resolvers also add them to answers they did not validate, as asked.
+        for (code, expected) in [(rcode::SERVFAIL, true), (rcode::NOERROR, false), (rcode::NXDOMAIN, false)] {
             let mut raw = response(&query, code, &[], &[]);
+            assert!(!is_bogus(&raw), "{} without an error", code_name(code));
             let length_at = raw.len() - 2;
             raw[length_at..].copy_from_slice(&[0, 6]);
             raw.extend_from_slice(&[0, 15, 0, 2, 0, 6]);
-            assert!(!Answer::parse(&raw, &query, LIMITS).unwrap().bogus, "{}", code_name(code));
+            assert_eq!(is_bogus(&raw), expected, "{}", code_name(code));
         }
     }
 
