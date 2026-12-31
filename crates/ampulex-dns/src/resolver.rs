@@ -17,6 +17,7 @@ use ampulex_protocol::{
 use arc_swap::ArcSwap;
 use std::{
     borrow::Borrow,
+    cell::LazyCell,
     collections::{HashMap, HashSet},
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -1185,22 +1186,27 @@ impl Resolver {
                 return blocked;
             }
         }
+        // Where the answer leads, read only if one of the checks below asks.
+        let servers = LazyCell::new(|| {
+            let mut servers = wire::addresses(message);
+            servers.extend(wire::address_hints(message));
+            servers
+        });
         // Many names of one operation can share a server.
         if verdict == Verdict::Default && code == rcode::NOERROR && filter.rules.has_address_rules() {
-            let servers = wire::addresses(message).into_iter().chain(wire::address_hints(message));
-            let blocked = servers.map(|server| (server, self.decide_address(filter, who, server)));
-            if let Some((server, verdict)) = blocked.into_iter().find(|(_, verdict)| verdict.is_blocked()) {
+            let mut blocked =
+                servers.iter().map(|&server| (server, self.decide_address(filter, who, server)));
+            if let Some((server, verdict)) = blocked.find(|(_, verdict)| verdict.is_blocked()) {
                 let matched = server.to_canonical().to_string().parse().unwrap_or(*name);
                 return Some((verdict, matched));
             }
         }
         // Neither an exception to blocking nor a pause is about this, so they
         // do not matter here.
-        if settings.is_public_only(name.as_str()) {
-            let mut servers = wire::addresses(message).into_iter().chain(wire::address_hints(message));
-            if let Some(server) = servers.find(|server| is_internal(*server)) {
-                return Some((Verdict::Rebinding(server), *name));
-            }
+        if settings.is_public_only(name.as_str())
+            && let Some(&server) = servers.iter().find(|server| is_internal(**server))
+        {
+            return Some((Verdict::Rebinding(server), *name));
         }
         None
     }
