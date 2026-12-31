@@ -110,8 +110,6 @@ struct Settings {
     stale_first_for: u32,
     prefetch: bool,
     block_ipv6: bool,
-    /// Whether the router rejects HTTP/3 of devices above level `dns`.
-    rejects_http3: bool,
     keep_browsers_local: bool,
     block_private_relay: bool,
     rebind_protection: bool,
@@ -153,7 +151,6 @@ impl Settings {
             stale_first_for: if dns.cache.stale_first { dns.cache.stale_first_for } else { 0 },
             prefetch: dns.cache.prefetch,
             block_ipv6: dns.block_ipv6,
-            rejects_http3: config.transparent.enabled,
             keep_browsers_local: dns.keep_browsers_local,
             block_private_relay: dns.block_private_relay,
             rebind_protection: dns.rebind_protection,
@@ -482,6 +479,7 @@ pub struct Resolver {
     settings: ArcSwap<Settings>,
     /// Networks attached to this machine.
     on_link: ArcSwap<Vec<Cidr>>,
+    redirected: ArcSwap<Vec<Cidr>>,
     filter: ArcSwap<Filter>,
     neighbors: ArcSwap<HashMap<IpAddr, [u8; 6]>>,
     neighbor_missed: Notify,
@@ -527,6 +525,7 @@ impl Resolver {
         Arc::new(Self {
             settings: ArcSwap::from_pointee(Settings::new(config, upstreams)),
             on_link: ArcSwap::default(),
+            redirected: ArcSwap::default(),
             filter: ArcSwap::from_pointee(filter),
             neighbors: ArcSwap::default(),
             neighbor_missed: Notify::new(),
@@ -605,6 +604,19 @@ impl Resolver {
     /// Networks attached to this machine, for the `onlink` access rule.
     pub fn set_on_link(&self, on_link: Vec<Cidr>) {
         self.on_link.store(Arc::new(on_link));
+    }
+
+    /// Networks in which the firewall redirects connections of devices above
+    /// level `dns` to the proxy and rejects their HTTP/3.
+    pub fn set_redirected(&self, networks: &[Cidr]) {
+        if **self.redirected.load() != networks {
+            self.redirected.store(Arc::new(networks.to_vec()));
+        }
+    }
+
+    /// Whether a client is in such a network.
+    pub fn is_redirected(&self, client: IpAddr) -> bool {
+        self.redirected.load().iter().any(|network| network.contains(client))
     }
 
     /// Whether a client gets answers at all.
@@ -842,7 +854,11 @@ impl Resolver {
             return local(rcode::NOERROR, LocalData::Empty, LOCAL_TTL);
         }
 
-        let verdict = self.decide(filter, asked.who, name.as_bytes());
+        let mut verdict = self.decide(filter, asked.who, name.as_bytes());
+        if alias.is_some() && verdict.is_blocked() {
+            // As in `decide_host`: the user said where the name leads.
+            verdict = Verdict::Default;
+        }
         if verdict.is_blocked() {
             let code = write_blocked(settings, out, request, query, limit);
             self.report(filter, &asked, Outcome::Blocked, code, None, verdict, &query.name);
@@ -1146,7 +1162,7 @@ impl Resolver {
                     // They are addresses like those of an AAAA answer.
                     ipv6_hints: settings.block_ipv6,
                     // Firefox would try it first and wait 50 ms for nothing.
-                    http3: is_proxied && settings.rejects_http3,
+                    http3: is_proxied && self.is_redirected(asked.client),
                 };
                 if unwanted != wire::Unwanted::default()
                     && let Some(stripped) = wire::strip_parameters(out, unwanted)
@@ -2118,6 +2134,16 @@ mod tests {
         }
     }
 
+    /// The page that checks a name and the proxy say the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_that_leads_to_an_upstream_name_wins_over_a_block() {
+        let bench = bench(|c| c.dns.record = vec![record("own.ads.com", "www.example.com")]);
+        assert_eq!(bench.address("own.ads.com").await, "10.0.0.1");
+        assert_eq!(bench.address("other.ads.com").await, "0.0.0.0");
+        let (filter, who) = (bench.resolver.filter(), bench.resolver.identify(CLIENT.parse().unwrap()));
+        assert_eq!(bench.resolver.decide_host(&filter, who, "own.ads.com"), Verdict::Default);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn records_hide_only_addresses() {
         let bench = bench(|c| {
@@ -2229,14 +2255,14 @@ mod tests {
         // alpn=h3,h2 and alpn=h2.
         const BOTH: &[u8] = &[0, 1, 0, 0, 1, 0, 6, 2, b'h', b'3', 2, b'h', b'2'];
         const HTTP2: &[u8] = &[0, 1, 0, 0, 1, 0, 3, 2, b'h', b'2'];
-        for (transparent, level, expected) in [
-            (true, Level::Connection, HTTP2),
-            (true, Level::Inspect, HTTP2),
-            (true, Level::Dns, BOTH),
-            (false, Level::Connection, BOTH),
+        for (network, level, expected) in [
+            ("192.168.1.0/24", Level::Connection, HTTP2),
+            ("192.168.1.0/24", Level::Inspect, HTTP2),
+            ("192.168.1.0/24", Level::Dns, BOTH),
+            ("192.168.2.0/24", Level::Connection, BOTH),
         ] {
             let bench = bench(|c| {
-                (c.proxy.enabled, c.transparent.enabled) = (true, transparent);
+                c.proxy.enabled = true;
                 c.device = vec![DeviceConfig {
                     id: "pc".into(),
                     matches: vec![CLIENT.into()],
@@ -2244,13 +2270,14 @@ mod tests {
                     ..DeviceConfig::default()
                 }];
             });
+            bench.resolver.set_redirected(&[network.parse().unwrap()]);
             bench.main.set(Behavior::Records(&[(qtype::HTTPS, BOTH)]));
             // The second answer comes from the cache.
             for attempt in ["first", "second"] {
                 let message = bench.ask("example.com", qtype::HTTPS).await.message;
                 let record = wire::Records::new(&message).unwrap().next().unwrap().unwrap();
                 let received = &message[record.data..record.end];
-                assert_eq!(received, expected, "{attempt}, transparent: {transparent}, {level:?}");
+                assert_eq!(received, expected, "{attempt}, redirected: {network}, {level:?}");
             }
         }
     }
