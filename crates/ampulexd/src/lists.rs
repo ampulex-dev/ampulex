@@ -1744,6 +1744,21 @@ mod tests {
         assert!(blocks(&set, "c.com"), "the list was not downloaded after it was enabled and requested");
     }
 
+    /// A set that lacks an expression cannot be kept, so the next one reads all
+    /// lists again. Their text has to stay, or they would be downloaded over and
+    /// over.
+    #[tokio::test]
+    async fn on_a_ram_disk_a_dropped_expression_costs_no_endless_downloads() {
+        let texts = ["/(.?){400}a[.]com/\n", "/(.?){400}b[.]com/\n", "/(.?){400}c[.]com/\n"];
+        let mut fixture = Fixture::new("memory-dropped", &texts);
+        assert_eq!(fixture.turn_in_memory(10).await, ["list0", "list1", "list2"]);
+        // The text of the first two went before the third one came.
+        assert_eq!(fixture.turn_in_memory(20).await, ["list0", "list1"]);
+        let again = fixture.turn_in_memory(30).await;
+        assert!(again.is_empty(), "{again:?} downloaded again | expected: nothing, as nothing changed");
+        assert_eq!(fixture.texts(), 3);
+    }
+
     #[tokio::test]
     async fn disabling_a_list_recompiles_without_it() {
         let mut fixture = Fixture::new("disable", &["||a.com^\n", "||b.com^\n"]);
