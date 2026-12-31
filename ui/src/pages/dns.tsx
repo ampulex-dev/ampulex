@@ -215,11 +215,13 @@ function Upstreams() {
           status={data?.filter((s) => s.pool === pool.name) ?? []}
           remove={
             pools.length > 1
-              ? () =>
-                  store.set(
-                    'dns.pool',
-                    pools.filter((p) => p !== pool),
-                  )
+              ? () => {
+                  const next = pools.filter((p) => p !== pool);
+                  // If the first one is in this network, its names would go to the next one.
+                  const question = `Names without a route go to the first pool. That would be “${next[0]?.name}” instead of “${pool.name}”. Remove it?`;
+                  if (index === 0 && !window.confirm(question)) return;
+                  store.set('dns.pool', next);
+                }
               : undefined
           }
         />
