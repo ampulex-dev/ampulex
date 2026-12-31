@@ -62,24 +62,51 @@ mod imp {
         let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
         let machine = line.split_whitespace().next()?.parse::<u64>().ok()? * 1024;
         let groups = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        let group = groups.lines().find_map(|l| l.strip_prefix("0::/")).unwrap_or_default();
-        Some(left_by_limits(Path::new("/sys/fs/cgroup"), group).map_or(machine, |left| left.min(machine)))
+        Some(left_by_limits(Path::new("/sys/fs/cgroup"), &groups).map_or(machine, |left| left.min(machine)))
     }
 
-    /// What the limits of a control group (version 2) and of those above it
-    /// leave; `None` without a limit. Never 0, which would mean "unknown".
-    pub(super) fn left_by_limits(root: &Path, group: &str) -> Option<u64> {
+    /// Files with the limit, the use and the statistics of a control group, and
+    /// the fields for pages of files. Those of version 1 without `total_` leave
+    /// out the groups below.
+    struct Files(&'static str, &'static str, [&'static str; 2]);
+    const VERSION_1: Files = Files(
+        "memory.limit_in_bytes",
+        "memory.usage_in_bytes",
+        ["total_active_file ", "total_inactive_file "],
+    );
+    const VERSION_2: Files = Files("memory.max", "memory.current", ["active_file ", "inactive_file "]);
+
+    /// What the limits of the control groups in `groups`, which has the format
+    /// of `/proc/self/cgroup`, and of those above them leave; `None` without a
+    /// limit. Never 0, which would mean "unknown".
+    pub(super) fn left_by_limits(root: &Path, groups: &str) -> Option<u64> {
+        // Systems with both versions have the limits in version 1.
+        let left = groups.lines().filter_map(|line| {
+            let mut parts = line.splitn(3, ':').skip(1);
+            let (controllers, group) = (parts.next()?, parts.next()?.trim_start_matches('/'));
+            if controllers.is_empty() {
+                left_in(root, group, &VERSION_2)
+            } else if controllers.split(',').any(|controller| controller == "memory") {
+                left_in(&root.join("memory"), group, &VERSION_1)
+            } else {
+                None
+            }
+        });
+        left.min()
+    }
+
+    fn left_in(root: &Path, group: &str, Files(limit, used, file_pages): &Files) -> Option<u64> {
         let number = |path: &Path| fs::read_to_string(path).ok()?.trim().parse::<u64>().ok();
         let group = root.join(group);
         let groups = group.ancestors().take_while(|directory| directory.starts_with(root));
         let left = groups.filter_map(|directory| {
-            // Without a limit it says "max".
-            let limit = number(&directory.join("memory.max"))?;
-            let used = number(&directory.join("memory.current"))?;
+            // Without a limit it says "max", or a number beyond any memory.
+            let limit = number(&directory.join(limit))?;
+            let used = number(&directory.join(used))?;
             // Pages of files count as used, but the kernel drops them first.
             // Files on a RAM disk are not among them.
             let stat = fs::read_to_string(directory.join("memory.stat")).unwrap_or_default();
-            let files = ["active_file ", "inactive_file "].iter().filter_map(|field| {
+            let files = file_pages.iter().filter_map(|field| {
                 stat.lines().find_map(|line| line.strip_prefix(field))?.parse::<u64>().ok()
             });
             Some(limit.saturating_sub(used.saturating_sub(files.sum())))
@@ -180,7 +207,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let service = root.join("system.slice/ampulexd.service");
         fs::create_dir_all(&service).unwrap();
-        let left = || left_by_limits(&root, "system.slice/ampulexd.service");
+        let left = || left_by_limits(&root, "0::/system.slice/ampulexd.service\n");
         assert_eq!(left(), None, "no group says anything");
 
         fs::write(service.join("memory.max"), "max\n").unwrap();
@@ -196,11 +223,21 @@ mod tests {
         // A container sees its own group as the root.
         fs::write(root.join("memory.max"), format!("{}\n", 8 * MIB)).unwrap();
         fs::write(root.join("memory.current"), format!("{}\n", 5 * MIB)).unwrap();
-        assert_eq!(left_by_limits(&root, ""), Some(3 * MIB));
+        assert_eq!(left_by_limits(&root, "0::/\n"), Some(3 * MIB));
         assert_eq!(left(), Some(3 * MIB), "a tighter limit above the group");
 
         fs::write(root.join("memory.current"), format!("{}\n", 9 * MIB)).unwrap();
         assert_eq!(left(), Some(1), "0 would mean that the system did not say");
+
+        // Version 1: a container sees the path of the host, but its own files.
+        let memory = root.join("memory");
+        fs::create_dir_all(&memory).unwrap();
+        fs::write(memory.join("memory.limit_in_bytes"), format!("{}\n", 128 * MIB)).unwrap();
+        fs::write(memory.join("memory.usage_in_bytes"), format!("{}\n", 40 * MIB)).unwrap();
+        let stat = format!("active_file 0\ntotal_active_file {MIB}\ntotal_inactive_file {MIB}\n");
+        fs::write(memory.join("memory.stat"), stat).unwrap();
+        let groups = "5:cpu,cpuacct:/docker/ab\n4:memory:/docker/ab\n";
+        assert_eq!(left_by_limits(&root, groups), Some(90 * MIB));
         fs::remove_dir_all(&root).unwrap();
     }
 }
