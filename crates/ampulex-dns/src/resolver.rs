@@ -567,10 +567,6 @@ impl Resolver {
         self.neighbors.store(Arc::new(table));
     }
 
-    pub fn neighbors(&self) -> Arc<HashMap<IpAddr, [u8; 6]>> {
-        self.neighbors.load_full()
-    }
-
     /// Returns when a client was not in the neighbor table although a device
     /// is matched by MAC address, as with a new address of one.
     pub async fn neighbor_missed(&self) {
