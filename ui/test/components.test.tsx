@@ -72,6 +72,16 @@ beforeEach(() => {
 
 const input = (selector = 'input') => find<HTMLInputElement>(page.root, selector);
 
+/** Types into the first field with this label and leaves it, as a browser reports it. */
+async function retype(label: string, ...values: string[]) {
+  const found = [...page.root.querySelectorAll('label')].find((l) => l.textContent === label);
+  const element = page.window.document.getElementById(found?.getAttribute('for') ?? '') as unknown;
+  const box = element as HTMLInputElement;
+  await act(() => void box.dispatchEvent(new Event('focus')));
+  for (const value of values) await type(box, value);
+  await act(() => void box.dispatchEvent(new Event('change', { bubbles: true })));
+}
+
 describe('number fields', () => {
   test('can be emptied and typed again', async () => {
     await show(page, <Num path="dns.port" label="Port" min={1} />);
@@ -403,16 +413,6 @@ describe('lists that policies use', () => {
     });
   }
 
-  /** Types an id character by character and leaves the field, as a browser reports it. */
-  async function retype(...values: string[]) {
-    const field = [...page.root.querySelectorAll('.items > li label')].find((l) => l.textContent === 'Id');
-    const id = page.window.document.getElementById(field?.getAttribute('for') ?? '') as unknown;
-    const box = id as HTMLInputElement;
-    await act(() => void box.dispatchEvent(new Event('focus')));
-    for (const value of values) await type(box, value);
-    await act(() => void box.dispatchEvent(new Event('change', { bubbles: true })));
-  }
-
   test('a removed list leaves them', async () => {
     await filters(['ads', 'adult'], []);
     await click(button(page.root, 'Remove'));
@@ -434,13 +434,13 @@ describe('lists that policies use', () => {
   test('a new id reaches them once it is typed', async () => {
     await filters(['ads', 'adult']);
     // On the way it is the id of the other list, which must stay apart.
-    await retype('adul', 'adult', 'adult-ads');
+    await retype('Id', 'adul', 'adult', 'adult-ads');
     expect(policies()).toEqual([['adult-ads', 'adult']]);
   });
 
   test('an id of another list takes nothing over', async () => {
     await filters(['ads']);
-    await retype('adult');
+    await retype('Id', 'adult');
     expect(policies()).toEqual([['ads']]);
   });
 
@@ -451,6 +451,162 @@ describe('lists that policies use', () => {
     await click(chip);
     expect(policies()).toEqual([['ads']]);
     expect(page.root.textContent).not.toContain('no such list');
+  });
+});
+
+describe('policies that devices use', () => {
+  const asked: string[] = [];
+  let agree = true;
+
+  async function policies(names: string[], ...used: string[]) {
+    asked.length = 0;
+    agree = true;
+    const draft = config();
+    // Lists have a “Name” too, which would come first.
+    draft.filter.list = [];
+    draft.policy = names.map((name) => ({ name, blocking: true, lists: [], block: [], allow: [] }));
+    draft.device = used.map((policy, n) => ({
+      id: `d${n}`,
+      name: n === 0 ? 'TV' : '',
+      match: [`10.0.0.${n}`],
+      policy,
+      level: null,
+    }));
+    store.draft = store.saved = draft;
+    page.daemon.on('GET /lists', () => []);
+    await show(page, <Filters />);
+    Object.assign(page.window, {
+      confirm: (message: string) => {
+        asked.push(message);
+        return agree;
+      },
+    });
+  }
+  const used = () => store.value<{ policy: string }[]>('device').map((d) => d.policy);
+  const count = () => store.value<unknown[]>('policy').length;
+
+  test('a new name reaches them once it is typed', async () => {
+    await policies(['kid', 'kids-old'], 'kid', 'kid', 'kids-old');
+    // On the way it is the name of the other policy.
+    await retype('Name', 'kids-ol', 'kids-old', 'children');
+    expect(used()).toEqual(['children', 'children', 'kids-old']);
+  });
+
+  test('devices on “default” stay there when that policy gets another name', async () => {
+    await policies(['default'], 'default');
+    await retype('Name', 'kids');
+    expect(used()).toEqual(['default']);
+  });
+
+  test('removing one in use names the devices and moves them to the default', async () => {
+    await policies(['kids'], 'kids', 'kids', 'default');
+    agree = false;
+    await click(button(page.root, 'Remove policy'));
+    expect(asked).toEqual(['Used by: TV, d1. They move to the policy “default”. Remove it?']);
+    expect([used(), count()]).toEqual([['kids', 'kids', 'default'], 1]);
+    agree = true;
+    await click(button(page.root, 'Remove policy'));
+    expect([used(), count()]).toEqual([['default', 'default', 'default'], 0]);
+  });
+
+  test('removing the default in use says what applies then', async () => {
+    await policies(['default'], 'default');
+    await click(button(page.root, 'Remove policy'));
+    expect(asked).toEqual([
+      'Used by: TV. Without it, the built-in “default” applies every list to them. Remove it?',
+    ]);
+    expect([used(), count()]).toEqual([['default'], 0]);
+  });
+
+  test('removing one that nothing uses asks nothing', async () => {
+    await policies(['kids'], 'default');
+    await click(button(page.root, 'Remove policy'));
+    expect([asked, count()]).toEqual([[], 0]);
+  });
+});
+
+describe('pools that are used', () => {
+  const pool = (name: string, fallback: string | null = null) => ({
+    name,
+    strategy: 'strict' as const,
+    upstreams: ['udp://9.9.9.9'],
+    fallback,
+  });
+
+  async function pools() {
+    const draft = config();
+    draft.dns.pool = [pool('main', 'lan'), pool('lan'), pool('spare')];
+    draft.dns.route = [
+      { domains: ['home.arpa', 'lan'], pool: 'lan', fallback: 'none' },
+      { domains: ['corp.example'], pool: 'main', fallback: 'lan' },
+    ];
+    store.draft = store.saved = draft;
+    page.daemon.on('GET /upstreams', () => []);
+    page.daemon.on('GET /interfaces', () => []);
+    await show(page, <Dns />);
+  }
+  const references = () => {
+    const { pool, route } = store.draft?.dns ?? { pool: [], route: [] };
+    return [pool.map((p) => p.fallback), route.map((r) => [r.pool, r.fallback])];
+  };
+  /** The button of the pool at `index`. */
+  const remove = (index: number) =>
+    button(page.root.querySelectorAll('.pool')[index] as HTMLElement, 'Remove pool');
+  const names = () => store.value<{ name: string }[]>('dns.pool').map((p) => p.name);
+
+  /** Renames the second pool. */
+  async function rename(...values: string[]) {
+    const second = page.root.querySelectorAll('.pool')[1] as HTMLElement;
+    const box = second.querySelector('input') as HTMLInputElement;
+    await act(() => void box.dispatchEvent(new Event('focus')));
+    for (const value of values) await type(box, value);
+    await act(() => void box.dispatchEvent(new Event('change', { bubbles: true })));
+  }
+
+  test('a new name reaches the routes and both kinds of fallback', async () => {
+    await pools();
+    // On the way it is the name of another pool.
+    await rename('spar', 'spare', 'home');
+    expect(references()).toEqual([
+      ['home', null, null],
+      [
+        ['home', 'none'],
+        ['main', 'home'],
+      ],
+    ]);
+  });
+
+  test('the reserved name takes nothing over', async () => {
+    await pools();
+    const before = references();
+    await rename('none');
+    await rename('lan2');
+    expect(references()).toEqual(before);
+  });
+
+  test('one in use is not removed, and what uses it is named', async () => {
+    await pools();
+    const before = references();
+    await click(remove(1));
+    expect(names()).toEqual(['main', 'lan', 'spare']);
+    expect(references()).toEqual(before);
+    expect(find(page.root, '.pool [role="alert"]').textContent).toBe(
+      'Not removed. Still used by: the route for home.arpa, lan; the route for corp.example; the fallback of pool main.',
+    );
+    // Freed, it goes.
+    await act(() => {
+      store.set('dns.route', []);
+      store.set('dns.pool.0.fallback', null);
+    });
+    expect(page.root.querySelector('.pool [role="alert"]')).toBeNull();
+    await click(remove(1));
+    expect(names()).toEqual(['main', 'spare']);
+  });
+
+  test('one that nothing uses is removed', async () => {
+    await pools();
+    await click(remove(2));
+    expect(names()).toEqual(['main', 'lan']);
   });
 });
 
