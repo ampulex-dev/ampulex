@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::time::Instant;
 
-/// What a connection with many streams owes an answer.
+/// What a connection with many queries in flight owes an answer.
 pub struct Silence {
     start: Instant,
     /// Queries that wait for the response to begin.
@@ -31,9 +31,7 @@ pub struct Owed<'a>(&'a Silence);
 
 impl Owed<'_> {
     pub fn answered(self) {
-        let others = self.0.unanswered.load(Ordering::Relaxed) > 1;
-        let since = if others { self.0.millis() + 1 } else { 0 };
-        self.0.since.store(since, Ordering::Relaxed);
+        self.0.heard(self.0.unanswered.load(Ordering::Relaxed) > 1);
     }
 }
 
@@ -49,11 +47,20 @@ impl Silence {
         self.start.elapsed().as_millis() as u64
     }
     pub fn send(&self) -> Owed<'_> {
-        let now = self.millis();
         self.unanswered.fetch_add(1, Ordering::Relaxed);
-        // Keeps the older time when one is already owed.
-        let _ = self.since.compare_exchange(0, now + 1, Ordering::Relaxed, Ordering::Relaxed);
+        self.asked();
         Owed(self)
+    }
+    /// A query left. A connection that lists its queries itself calls this, and
+    /// [`Self::heard`] for each answer, in place of [`Self::send`].
+    pub fn asked(&self) {
+        // Keeps the older time when one is already owed.
+        let _ = self.since.compare_exchange(0, self.millis() + 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    /// An answer came. With `others`, more queries wait for theirs.
+    pub fn heard(&self, others: bool) {
+        let since = if others { self.millis() + 1 } else { 0 };
+        self.since.store(since, Ordering::Relaxed);
     }
     /// Whether queries were left without any answer for [`MAX_SILENCE`].
     pub fn is_silent(&self) -> bool {

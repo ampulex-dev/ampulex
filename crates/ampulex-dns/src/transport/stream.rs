@@ -1,6 +1,6 @@
 //! DNS over TCP and TLS, with many queries sharing one connection.
 
-use super::{Connector, IDLE, MAX_SILENCE, TransportError, reuse_or_open};
+use super::{Connector, IDLE, TransportError, reuse_or_open, silence::Silence};
 use crate::wire::{HEADER, Query, framed};
 use std::{
     collections::HashMap,
@@ -9,16 +9,14 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{Mutex as AsyncMutex, mpsc, oneshot},
-    time::{Instant, timeout},
+    time::timeout,
 };
 
 /// What an open connection waits for.
 #[derive(Default)]
 struct Unanswered {
     queries: HashMap<u16, oneshot::Sender<Vec<u8>>>,
-    /// When the oldest query since the last answer was sent. Queries that were
-    /// given up count too, because they tell the same about the connection.
-    silent_since: Option<Instant>,
+    silence: Silence,
 }
 
 /// `None` when the connection is closed.
@@ -97,7 +95,8 @@ impl Connection {
                     let sender =
                         shared.lock().unwrap_or_else(PoisonError::into_inner).as_mut().and_then(|waiting| {
                             let sender = waiting.queries.remove(&id);
-                            waiting.silent_since = (!waiting.queries.is_empty()).then(Instant::now);
+                            // Also the answer to a query that was given up.
+                            waiting.silence.heard(!waiting.queries.is_empty());
                             sender
                         });
                     if let Some(sender) = sender {
@@ -114,8 +113,7 @@ impl Connection {
 
     fn is_open(&self) -> bool {
         let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_silent = |since: Instant| since.elapsed() >= MAX_SILENCE;
-        !self.outgoing.is_closed() && waiting.as_ref().is_some_and(|w| !w.silent_since.is_some_and(is_silent))
+        !self.outgoing.is_closed() && waiting.as_ref().is_some_and(|w| !w.silence.is_silent())
     }
 
     async fn exchange(&self, query: &Query, padded: bool) -> Result<Vec<u8>, TransportError> {
@@ -132,7 +130,7 @@ impl Connection {
                 id = id.wrapping_add(1);
             }
             waiting.queries.insert(id, sender);
-            waiting.silent_since.get_or_insert_with(Instant::now);
+            waiting.silence.asked();
             id
         };
         let mut pending = Pending { waiting: &self.waiting, id, answer: receiver };
@@ -183,7 +181,7 @@ pub async fn exchange_once(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::qtype;
+    use crate::{transport::MAX_SILENCE, wire::qtype};
     use tokio::time::{Duration, sleep};
 
     /// Sends a query and gives up after `patience`, as the resolver does.
@@ -246,6 +244,21 @@ mod tests {
         assert!(given_up.is_err());
         let entries = waiting.lock().unwrap().as_ref().map(|w| w.queries.len());
         assert_eq!(entries, Some(1), "expected: only the entry of the second query");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_to_a_query_that_was_given_up_ends_the_silence() {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(near);
+        tokio::spawn(async move {
+            let query = read_frame(&mut far).await.unwrap();
+            sleep(MAX_SILENCE / 2).await;
+            far.write_all(&framed(&query)).await.unwrap();
+            while read_frame(&mut far).await.is_ok() {}
+        });
+        assert!(!ask(&connection, Duration::from_secs(1)).await, "given up before the answer");
+        sleep(MAX_SILENCE * 2).await;
+        assert!(connection.is_open(), "silent since a query that got its answer late");
     }
 
     #[tokio::test(start_paused = true)]
