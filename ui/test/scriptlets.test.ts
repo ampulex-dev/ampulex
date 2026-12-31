@@ -2,7 +2,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createContext, runInContext } from 'node:vm';
 
-const directory = new URL('../../crates/tipiti-rewrite/src/scriptlets/', import.meta.url);
+const directory = new URL('../../crates/ampulex-rewrite/src/scriptlets/', import.meta.url);
 
 /** Stands in for a page: a global object with what the scriptlets use. */
 async function fakePage(name: string, ...args: string[]) {
@@ -29,7 +29,7 @@ describe('properties of functions', () => {
       page.run(before);
       page.install();
       page.run(after);
-      expect(() => page.run(path)).toThrow('tipiti-');
+      expect(() => page.run(path)).toThrow('ampulex-');
     });
   }
 
@@ -47,7 +47,7 @@ describe('properties of functions', () => {
     const page = await fakePage('abort-on-property-write', 'lib.ads');
     page.run('window.lib = function () {};');
     page.install();
-    expect(() => page.run('lib.ads = 1')).toThrow('tipiti-');
+    expect(() => page.run('lib.ads = 1')).toThrow('ampulex-');
   });
 });
 
@@ -66,5 +66,5 @@ test('abort-current-script keeps an accessor that the object inherits', async ()
   page.run("jar = 'c=3'");
   expect(page.run('document.cookie')).toBe('c=3');
   page.run("document.currentScript = { textContent: 'advert()' }");
-  expect(() => page.run('document.cookie')).toThrow('tipiti-');
+  expect(() => page.run('document.cookie')).toThrow('ampulex-');
 });

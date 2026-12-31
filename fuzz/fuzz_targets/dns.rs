@@ -2,7 +2,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tipiti_dns::wire::{self, Age, Answer, LocalData, Query, TtlLimits, WireError};
+use ampulex_dns::wire::{self, Age, Answer, LocalData, Query, TtlLimits, WireError};
 
 fuzz_target!(|input: (&[u8], &[u8], u16)| {
     let (request, answer, limit) = input;

@@ -36,13 +36,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
-      - run: cargo clippy -p tipitid --no-default-features --all-targets --locked
+      - run: cargo clippy -p ampulexd --no-default-features --all-targets --locked
       - name: The API description matches the Rust types
         run: |
-          cargo run -q -p tipiti-protocol --example openapi --features openapi > openapi.json
-          diff openapi.json crates/tipiti-protocol/openapi.json
-      - name: The permissive protocol crate uses no other Tipiti crate
-        run: '! cargo tree -p tipiti-protocol --all-features -e normal | grep -E "tipiti-(policy|filter|dns|ca|proxy|rewrite|platform|api)|tipitid"'
+          cargo run -q -p ampulex-protocol --example openapi --features openapi > openapi.json
+          diff openapi.json crates/ampulex-protocol/openapi.json
+      - name: The permissive protocol crate uses no other Ampulex crate
+        run: '! cargo tree -p ampulex-protocol --all-features -e normal | grep -E "ampulex-(policy|filter|dns|ca|proxy|rewrite|platform|api)|ampulexd"'
 
   test:
     strategy:
@@ -59,19 +59,19 @@ jobs:
       - run: cargo test --workspace --locked
       - name: Tests of the build for routers
         if: matrix.os == 'ubuntu-24.04-arm'
-        run: cargo test -p tipitid --no-default-features --locked
+        run: cargo test -p ampulexd --no-default-features --locked
       # With the programs that the tests above have built.
       - name: Tests that need root
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get install -y -q nftables iproute2
           tests=$(cargo test --workspace --locked --no-run --message-format=json |
-            jq -r 'select(.profile.test and .target.name == "tipiti_platform") | .executable')
-          sudo "${tests:?expected: the tests of tipiti-platform}"
+            jq -r 'select(.profile.test and .target.name == "ampulex_platform") | .executable')
+          sudo "${tests:?expected: the tests of ampulex-platform}"
           sudo unshare -n "$tests" --ignored
       - name: Transparent mode and privilege separation
         if: matrix.os == 'ubuntu-latest'
-        run: sudo crates/tipitid/tests/gateway.sh target/debug/tipitid
+        run: sudo crates/ampulexd/tests/gateway.sh target/debug/ampulexd
       # Users may have either of the two PowerShells.
       - name: The service of Windows, with Windows PowerShell 5.1
         if: matrix.os == 'windows-latest'
@@ -103,19 +103,19 @@ jobs:
           machine=$(uname -m)
           sudo apt-get install -y -q musl-tools
           rustup target add "$machine-unknown-linux-musl"
-          cargo build --release --locked -p tipitid -p tipiti-dns --bins --example load &
+          cargo build --release --locked -p ampulexd -p ampulex-dns --bins --example load &
           env "CC_${machine}_unknown_linux_musl=musl-gcc" AWS_LC_SYS_NO_JITTER_ENTROPY=1 \
-            cargo build --release --locked -p tipitid --no-default-features --target "$machine-unknown-linux-musl" --target-dir target/minimal
+            cargo build --release --locked -p ampulexd --no-default-features --target "$machine-unknown-linux-musl" --target-dir target/minimal
           wait $!
-          mv "target/minimal/$machine-unknown-linux-musl/release/tipitid" minimal-tipitid
+          mv "target/minimal/$machine-unknown-linux-musl/release/ampulexd" minimal-ampulexd
       - name: The relocations of the build for routers are packed
-        run: packaging/test-relocations.sh minimal-tipitid
+        run: packaging/test-relocations.sh minimal-ampulexd
       # The test of the service mostly waits, so it runs beside the budgets.
       - name: Budgets, and the OpenWrt service boots, upgrades, reloads and recovers
         run: |
           packaging/pack-panel.sh ui/dist panel.tar.gz
-          packaging/openwrt/test-service.sh minimal-tipitid panel.tar.gz > service.txt 2>&1 &
-          bench/budgets.sh target/release/tipitid minimal-tipitid target/release/examples/load
+          packaging/openwrt/test-service.sh minimal-ampulexd panel.tar.gz > service.txt 2>&1 &
+          bench/budgets.sh target/release/ampulexd minimal-ampulexd target/release/examples/load
           wait $! || { cat service.txt; exit 1; }
           cat service.txt
 
@@ -124,6 +124,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: docker build -f packaging/Dockerfile -t tipiti .
+      - run: docker build -f packaging/Dockerfile -t ampulex .
       - name: The container answers and separates its processes
-        run: packaging/test-image.sh tipiti
+        run: packaging/test-image.sh ampulex

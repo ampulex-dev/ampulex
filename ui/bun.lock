@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "tipiti-panel",
+      "name": "ampulex-panel",
       "dependencies": {
         "preact": "^11.3.0",
       },

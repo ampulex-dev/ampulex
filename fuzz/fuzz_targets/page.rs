@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tipiti_rewrite::{Encoding, Injection, PageRewriter, charset, csp};
+use ampulex_rewrite::{Encoding, Injection, PageRewriter, charset, csp};
 
 const INJECTED: &[u8] = b"<style nonce=\"abc\">.ad{display:none!important}\n</style>";
 

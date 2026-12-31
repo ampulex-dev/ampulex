@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks the resource budgets on Linux. Fails when one is exceeded.
 #
-#   bench/budgets.sh <standard tipitid> <minimal tipitid> [load generator]
+#   bench/budgets.sh <standard ampulexd> <minimal ampulexd> [load generator]
 #
 # The three scenarios are those of the plan: minimal and standard with 500,000
 # domains, and standard with every feature on.
@@ -49,7 +49,7 @@ run() { # <name> <program> <extra configuration> [offset of its ports]
     dns_port=$((5453 + ${4:-0})) panel_port=$((8053 + ${4:-0}))
     directory=$work/$1
     mkdir "$directory"
-    cat > "$directory/tipiti.toml" <<TOML
+    cat > "$directory/ampulex.toml" <<TOML
 [dns]
 bind = ["127.0.0.1"]
 port = $dns_port
@@ -64,7 +64,7 @@ id = "bench"
 url = "$work/list.txt"
 $3
 TOML
-    "$2" --config "$directory/tipiti.toml" --data "$directory/data" 2> "$directory/log" &
+    "$2" --config "$directory/ampulex.toml" --data "$directory/data" 2> "$directory/log" &
     daemon=$!
     daemons="$daemons $daemon"
     for _ in $(seq 1 150); do
@@ -91,8 +91,8 @@ budget "standard: program size" "$(megabytes "$standard")" 30 MB
 startup() { # <program>: CPU time of the first two seconds without lists, in ms
     directory=$work/startup
     mkdir "$directory"
-    printf '[dns]\nbind = ["127.0.0.1"]\nport = 5453\n[panel]\nbind = ["127.0.0.1"]\n[filter]\nlist = []\n' > "$directory/tipiti.toml"
-    "$1" --config "$directory/tipiti.toml" --data "$directory/data" 2> "$directory/log" &
+    printf '[dns]\nbind = ["127.0.0.1"]\nport = 5453\n[panel]\nbind = ["127.0.0.1"]\n[filter]\nlist = []\n' > "$directory/ampulex.toml"
+    "$1" --config "$directory/ampulex.toml" --data "$directory/data" 2> "$directory/log" &
     daemon=$!
     daemons=$daemon
     sleep 2

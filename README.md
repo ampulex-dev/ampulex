@@ -1,6 +1,6 @@
-# Tipiti
+# Ampulex
 
-A small, self-hosted filter for a whole network. Tipiti answers DNS queries, blocks ads and trackers with ordinary filter
+A small, self-hosted filter for a whole network. Ampulex answers DNS queries, blocks ads and trackers with ordinary filter
 lists, and has a control panel for every setting. An optional proxy filters connections and, on devices you choose,
 inspects HTTPS to block single URLs, hide page elements and run scriptlets.
 
@@ -10,14 +10,14 @@ almost every measurement.
 
 ## Start
 
-The [releases](https://github.com/tipiti-dev/tipiti/releases) have programs for Linux on x86-64 and ARM64 and for Windows.
-Until the first one is published, [build Tipiti yourself](#build).
+The [releases](https://github.com/ampulex-dev/ampulex/releases) have programs for Linux on x86-64 and ARM64 and for Windows.
+Until the first one is published, [build Ampulex yourself](#build).
 
 **Linux with systemd**: extract the archive, then in its directory:
 
 ```sh
 sudo ./install.sh
-sudo journalctl -u tipitid | grep setup
+sudo journalctl -u ampulexd | grep setup
 ```
 
 If the machine has a firewall, let the network reach DNS and the panel. With firewalld, as on Fedora:
@@ -30,10 +30,10 @@ sudo firewall-cmd --reload
 **Docker**
 
 ```sh
-docker run -d --name tipiti --restart unless-stopped \
+docker run -d --name ampulex --restart unless-stopped \
   -p 53:53/udp -p 53:53/tcp -p 8053:8053 -p 8080-8082:8080-8082 \
-  -v tipiti-config:/etc/tipiti -v tipiti-data:/var/lib ghcr.io/tipiti-dev/tipiti
-docker logs tipiti
+  -v ampulex-config:/etc/ampulex -v ampulex-data:/var/lib ghcr.io/ampulex-dev/ampulex
+docker logs ampulex
 ```
 
 If port 53 is already in use, as on Ubuntu and Fedora, where systemd-resolved listens on 127.0.0.53, publish it on the
@@ -45,12 +45,12 @@ address of the server only: `-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp`.
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-To only try it, run `tipitid.exe` in a terminal. Configuration and data are in `C:\ProgramData\Tipiti`.
+To only try it, run `ampulexd.exe` in a terminal. Configuration and data are in `C:\ProgramData\Ampulex`.
 
-**OpenWrt**: the package in [`packaging/openwrt`](packaging/openwrt/tipiti) contains DNS, lists, API and command line, and
-`tipiti-panel` adds the panel. By default dnsmasq keeps port 53. For policies per device, [give Tipiti that port](docs/configuration.md#openwrt).
+**OpenWrt**: the package in [`packaging/openwrt`](packaging/openwrt/ampulex) contains DNS, lists, API and command line, and
+`ampulex-panel` adds the panel. By default dnsmasq keeps port 53. For policies per device, [give Ampulex that port](docs/configuration.md#openwrt).
 
-To check a download, `gh attestation verify <file> --repo tipiti-dev/tipiti` shows that this repository built it.
+To check a download, `gh attestation verify <file> --repo ampulex-dev/ampulex` shows that this repository built it.
 
 The daemon prints an address with a one-time token. Open it, choose a password, and point your router's DHCP settings or a
 device at the server's address. The panel's certificate is self-signed, so browsers warn once.
@@ -67,7 +67,7 @@ device at the server's address. The panel's certificate is self-signed, so brows
 - **Limits** for every cache, log and queue, with current use beside each one in the panel.
 - **Proxy**, off by default: an explicit proxy with automatic configuration, or transparent on a Linux router. A page for
   devices to install the certificate comes with it. See [docs/proxy.md](docs/proxy.md).
-- **API** with an [OpenAPI description](crates/tipiti-protocol/openapi.json), and the `tipiti` command. Live logs and
+- **API** with an [OpenAPI description](crates/ampulex-protocol/openapi.json), and the `ampulex` command. Live logs and
   statistics need no extra service.
 
 | Level | Filters by | Needs on the device |
@@ -76,7 +76,7 @@ device at the server's address. The panel's certificate is self-signed, so brows
 | `connection` | Server name of proxied connections | Proxy setting, or a router in transparent mode |
 | `inspect` | URL, page elements, scriptlets | The same, and the certificate of this server |
 
-The configuration is one TOML file, by default `/etc/tipiti/tipiti.toml`. The panel edits the same file and keeps your
+The configuration is one TOML file, by default `/etc/ampulex/ampulex.toml`. The panel edits the same file and keeps your
 comments. [docs/configuration.md](docs/configuration.md) lists every setting.
 
 ## Build
@@ -85,13 +85,13 @@ Needs Rust and, for the panel, [Bun](https://bun.sh).
 
 ```sh
 cd ui && bun install && bun run build && cd ..
-cargo build --release -p tipitid -p tipiti-cli
+cargo build --release -p ampulexd -p ampulex-cli
 ```
 
 The installers take the directory with the programs: `sudo packaging/systemd/install.sh target/release`, or
-`packaging\windows\install.ps1 target\release`. The image is `docker build -f packaging/Dockerfile -t tipiti .`
+`packaging\windows\install.ps1 target\release`. The image is `docker build -f packaging/Dockerfile -t ampulex .`
 
-`cargo build --release -p tipitid --no-default-features` leaves out the proxy, the panel and QUIC.
+`cargo build --release -p ampulexd --no-default-features` leaves out the proxy, the panel and QUIC.
 With `AWS_LC_SYS_NO_JITTER_ENTROPY=1` in the environment, as in the OpenWrt package, that build also starts with a tenth of
 the CPU time, see "Randomness" in the [design decisions](docs/decisions.md).
 
@@ -105,10 +105,10 @@ the CPU time, see "Randomness" in the [design decisions](docs/decisions.md).
 
 ## The name
 
-A *tipiti* is a long woven press that squeezes the poisonous juice out of grated cassava and leaves what is good to eat. It
-is a technology of Indigenous peoples of the Amazon, who invented it and still make and use it. This project borrows the
-name with respect and claims no part in that knowledge.
+*Ampulex* is a genus of wasps that hunt cockroaches. The best known, the emerald cockroach wasp (*Ampulex compressa*), finds
+them where they hide, stings them so that they stop running, and leads them away by an antenna. It is small, works alone and
+leaves everyone else in the house in peace, which is what this program tries to do with ads and trackers.
 
 ## License
 
-[GPL-3.0](LICENSE). The `tipiti-protocol` crate, which describes the API, is MIT or Apache-2.0.
+[GPL-3.0](LICENSE). The `ampulex-protocol` crate, which describes the API, is MIT or Apache-2.0.

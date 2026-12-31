@@ -114,7 +114,7 @@ export function App() {
         >
           Log out
         </button>
-        <p class="version">Tipiti {info.version}</p>
+        <p class="version">Ampulex {info.version}</p>
       </nav>
       <main>
         <div role="status">{down && <p class="card issue">The server cannot be reached.</p>}</div>
@@ -243,12 +243,12 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
     <main class="gate">
       <form onSubmit={submit}>
         <img src="/icon.svg" alt="" width="48" height="48" />
-        <h1>{setup ? 'Welcome to Tipiti' : info.name}</h1>
+        <h1>{setup ? 'Welcome to Ampulex' : info.name}</h1>
         {setup && (
           <>
             <p class="help">
               The daemon printed a setup token when it started. On Linux, find it with{' '}
-              <code>journalctl -u tipitid</code> or <code>docker logs</code>.
+              <code>journalctl -u ampulexd</code> or <code>docker logs</code>.
             </p>
             <label>
               Setup token

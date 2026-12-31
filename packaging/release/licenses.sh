@@ -9,7 +9,7 @@ rule="==========================================================================
 here=$(dirname "$0")
 mkdir -p "$1"
 packages=$1/packages.txt
-cargo about generate --locked --fail -c "$here/about.toml" -m "$here/../../crates/tipitid/Cargo.toml" \
+cargo about generate --locked --fail -c "$here/about.toml" -m "$here/../../crates/ampulexd/Cargo.toml" \
     "$here/licenses.hbs" -o "$packages"
 {
     printf '\n%s\nMIT License, in the panel\n  preact https://github.com/preactjs/preact\n%s\n\n' "$rule" "$rule"

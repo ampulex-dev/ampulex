@@ -22,7 +22,7 @@ const page = browser();
 
 const config = () =>
   ({
-    server: { name: 'tipiti' },
+    server: { name: 'ampulex' },
     panel: { enabled: true, port: 8053, tls: 'auto', hosts: [], bind: ['lan'], allow: [] },
     dns: {
       port: 53,
@@ -169,7 +169,7 @@ test('what a save could not do is said as such', async () => {
 });
 
 test('the first setup says that the password is set, though the profile was not saved', async () => {
-  page.daemon.on('GET /info', () => ({ name: 'Tipiti', setup_required: true, authenticated: false }));
+  page.daemon.on('GET /info', () => ({ name: 'Ampulex', setup_required: true, authenticated: false }));
   const warning = 'the memory profile was not saved: disk full';
   page.daemon.on('POST /setup', () => ({ csrf: 'c', warning }));
   await show(page, <App />);
@@ -334,7 +334,7 @@ describe('saving', () => {
 describe('the whole panel', () => {
   function daemon(authenticated: () => boolean) {
     page.daemon.on('GET /info', () => ({
-      name: 'Tipiti',
+      name: 'Ampulex',
       version: '1',
       setup_required: false,
       authenticated: authenticated(),
@@ -373,12 +373,12 @@ describe('the whole panel', () => {
     daemon(() => true);
     location.hash = '#devices';
     await show(page, <App />);
-    expect(page.window.document.title).toBe('Devices · Tipiti');
+    expect(page.window.document.title).toBe('Devices · Ampulex');
     expect(page.window.document.activeElement).toBe(page.window.document.body);
     location.hash = '#filters';
     await act(() => void dispatchEvent(new Event('hashchange')));
     await settle();
-    expect(page.window.document.title).toBe('Filters · Tipiti');
+    expect(page.window.document.title).toBe('Filters · Ampulex');
     expect(page.window.document.activeElement?.textContent).toBe('Filters');
   });
 });

@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tipiti_filter::{Compiler, Scope, parse_line};
+use ampulex_filter::{Compiler, Scope, parse_line};
 
 fn parse(line: &str) -> (bool, Vec<String>) {
     let mut rules = Vec::new();

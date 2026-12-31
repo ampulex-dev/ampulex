@@ -6,11 +6,11 @@ show medians of three rounds.
 
 ## DNS
 
-Tipiti (fa5229f), AdGuard Home 1.0.3, Pi-hole FTL 6.9.1 and Blocky 0.39.0, with the AdGuard DNS filter, an upstream that
+Ampulex (fa5229f), AdGuard Home 1.0.3, Pi-hole FTL 6.9.1 and Blocky 0.39.0, with the AdGuard DNS filter, an upstream that
 answers after 10 ms, rate limits off and otherwise their own defaults. Half of the known names are blocked, the others are
 in the cache. Blocky got the domains of the list in its own syntax. No program lost a query.
 
-| | Tipiti | AdGuard Home | Pi-hole | Blocky |
+| | Ampulex | AdGuard Home | Pi-hole | Blocky |
 |---|---|---|---|---|
 | Memory, idle | **10.2 MiB** | 63.3 | 16.6 | 34.5 |
 | Memory, after the load below | **16.4 MiB** | 140.0 | 96.2 | 47.7 |
@@ -24,20 +24,20 @@ in the cache. Blocky got the domains of the list in its own syntax. No program l
 | 2,000 new names/s: p50 / p95 / p99 | **11.5 / 12.2 / 12.3 ms** | 11.9 / 12.5 / 12.6 | 868 / 2,042 / 2,135 | 11.8 / 12.5 / 12.6 |
 | 2,000 new names/s: CPU for each query | **222 µs** | 730 | 580 | 631 |
 
-AdGuard Home answers 5% more queries from 64 clients that never pause. It uses several CPUs for that, Tipiti one,
+AdGuard Home answers 5% more queries from 64 clients that never pause. It uses several CPUs for that, Ampulex one,
 because `server.workers` is one unless you raise it. Pi-hole could not keep up with 2,000 new names per
 second: queries waited for each other, and it answered 1,858 per second.
 
 ## Filtering proxies
 
-Tipiti (fa5229f), Squid 6.13, Privoxy 4.0.0 and mitmproxy 12.3.2, with 20,000 blocked domains and nginx as the site. The
+Ampulex (fa5229f), Squid 6.13, Privoxy 4.0.0 and mitmproxy 12.3.2, with 20,000 blocked domains and nginx as the site. The
 script checks before and after each measurement whose certificate the client sees, so a proxy that stopped inspecting
 cannot pass for a fast one. Squid ran as one process and mitmproxy has one thread, so compare the CPU time, not only the
 requests per second.
 
 **HTTPS without inspection:**
 
-| | Tipiti | Squid | Privoxy | mitmproxy |
+| | Ampulex | Squid | Privoxy | mitmproxy |
 |---|---|---|---|---|
 | Memory, idle | 12.2 MiB | 43.7 | **9.5** | 88.0 |
 | 1 KB on kept connections: requests/s | **51,241** | 9,526 | 38,378 | 3,621 |
@@ -50,7 +50,7 @@ requests per second.
 
 **HTTPS with inspection:**
 
-| | Tipiti | Squid | Privoxy | mitmproxy |
+| | Ampulex | Squid | Privoxy | mitmproxy |
 |---|---|---|---|---|
 | Memory, idle | **13.0 MiB** | 44.1 | 14.4 | 89.4 |
 | 1 KB on kept connections: requests/s | **21,116** | 3,406 | failed | 492 |
@@ -64,5 +64,5 @@ requests per second.
 "Failed" means that thousands of the requests of a round failed, or half of the downloads. Privoxy did so only with
 inspection on kept connections.
 
-A new connection without inspection is the one place where Tipiti needs more CPU than another proxy: 1.03 ms against
+A new connection without inspection is the one place where Ampulex needs more CPU than another proxy: 1.03 ms against
 0.72 ms for Squid.

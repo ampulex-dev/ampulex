@@ -37,9 +37,9 @@ test('the panel says when encrypted DNS has only a self-signed certificate', asy
   expect(hinted()).toBe(false);
   await set('dns.encrypted.https', true);
   expect(hinted()).toBe(true);
-  await set('panel.cert', '/etc/tipiti/panel.pem');
+  await set('panel.cert', '/etc/ampulex/panel.pem');
   expect(hinted()).toBe(false);
   await set('panel.cert', '');
-  await set('dns.encrypted.cert', '/etc/tipiti/dns.pem');
+  await set('dns.encrypted.cert', '/etc/ampulex/dns.pem');
   expect(hinted()).toBe(false);
 });

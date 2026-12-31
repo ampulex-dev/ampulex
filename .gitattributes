@@ -3,5 +3,5 @@
 *.ico binary
 LICENSE* linguist-documentation
 ui/src/api.gen.ts linguist-generated
-crates/tipiti-protocol/openapi.json linguist-generated
+crates/ampulex-protocol/openapi.json linguist-generated
 fuzz/seeds/client_hello/* binary

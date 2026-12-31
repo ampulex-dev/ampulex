@@ -2,9 +2,9 @@
 # Keeps a daemon under load with ever new names and prints its memory. Fails
 # when it grows after the first tenth of the run, or when a query fails.
 #
-#   bench/soak.sh <tipitid> <load generator> <minutes>
+#   bench/soak.sh <ampulexd> <load generator> <minutes>
 set -eu
-tipitid=$(realpath "$1")
+ampulexd=$(realpath "$1")
 load=$(realpath "$2")
 minutes=$3
 work=$(mktemp -d)
@@ -16,9 +16,9 @@ enabled = false'
 printf '%s\n[dns]\nbind = ["127.0.0.1"]\nport = 5454\nrate_limit = 0\nrecord = [{ name = "*.test", value = "192.0.2.1", ttl = 300 }]\n' "$common" > upstream.toml
 sed -i 's/"\*.test"/"*.example"/' upstream.toml
 printf '%s\n[dns]\nbind = ["127.0.0.1"]\nport = 5453\nrate_limit = 0\n[[dns.pool]]\nname = "main"\nupstreams = ["udp://127.0.0.1:5454"]\n[limits]\nlog_disk = "8MiB"\n' "$common" > main.toml
-"$tipitid" --config upstream.toml --data upstream 2>/dev/null &
+"$ampulexd" --config upstream.toml --data upstream 2>/dev/null &
 upstream=$!
-"$tipitid" --config main.toml --data main 2>/dev/null &
+"$ampulexd" --config main.toml --data main 2>/dev/null &
 daemon=$!
 trap 'kill $upstream $daemon 2>/dev/null || true; wait; rm -rf "$work" || true' EXIT
 sleep 2

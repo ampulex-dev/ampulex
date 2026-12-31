@@ -16,7 +16,7 @@ const root = join(import.meta.dir, '../..');
 /** Every setting of the configuration, with `*` for list positions. */
 function settings(): string[] {
   const { schemas } = JSON.parse(
-    readFileSync(join(root, 'crates/tipiti-protocol/openapi.json'), 'utf8'),
+    readFileSync(join(root, 'crates/ampulex-protocol/openapi.json'), 'utf8'),
   ).components;
   // The editor of a pool handles its upstreams as one value.
   const whole = new Set(['UpstreamConfig']);

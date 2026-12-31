@@ -1,6 +1,6 @@
 #!/bin/sh
 # Packs the built panel for builds that do not embed it. Extract the archive to
-# /usr/share/tipiti/panel. It has the licenses of the panel too. Needs the
+# /usr/share/ampulex/panel. It has the licenses of the panel too. Needs the
 # installed packages of the panel (bun install):
 #
 #   packaging/pack-panel.sh ui/dist <archive.tar.gz>

@@ -3,7 +3,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use std::sync::LazyLock;
-use tipiti_filter::{Compiler, DomainSet, Rule, Scope};
+use ampulex_filter::{Compiler, DomainSet, Rule, Scope};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 /// Where the file keeps the checksum of everything after it.
@@ -24,7 +24,7 @@ static INTACT: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let patterns = &b"||n*.example^\n@@|a.n1*.example^\n||*3.example^$important\n\
         ||192.0.2.1^\n||198.51.100.*^\n@@||192.0.2.7^\n||2001:db8::1^"[..];
     compiler.add_list(0, false, patterns).expect("memory can be read");
-    let path = std::env::temp_dir().join(format!("tipiti-fuzz-{}.bin", std::process::id()));
+    let path = std::env::temp_dir().join(format!("ampulex-fuzz-{}.bin", std::process::id()));
     compiler.write(&path).expect("the file can be written");
     std::fs::read(&path).expect("the file can be read")
 });

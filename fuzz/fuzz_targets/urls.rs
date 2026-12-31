@@ -2,7 +2,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tipiti_filter::url::{RuleTexts, RulesKey};
+use ampulex_filter::url::{RuleTexts, RulesKey};
 
 fuzz_target!(|input: (&str, &str, &str, &str, u16)| {
     let (list, url, source, name, cut) = input;

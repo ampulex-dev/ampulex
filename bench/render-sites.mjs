@@ -1,7 +1,7 @@
-// Renders real sites in Chromium, directly and through an inspecting Tipiti,
+// Renders real sites in Chromium, directly and through an inspecting Ampulex,
 // and compares the two. Contacts every site in the list, so run it by hand.
 //
-//   node bench/render-sites.mjs <tipitid> [--record]
+//   node bench/render-sites.mjs <ampulexd> [--record]
 //
 // Needs playwright-core and a Chromium; set CHROMIUM to its path if Playwright
 // does not find one. Sites change all the time, so nothing is compared with
@@ -19,13 +19,13 @@ const directory = import.meta.dirname;
 const recordPath = join(directory, "sites-rendered.json");
 const [program, option] = process.argv.slice(2);
 if (!program || (option && option !== "--record")) {
-  console.error("usage: node bench/render-sites.mjs <tipitid> [--record]");
+  console.error("usage: node bench/render-sites.mjs <ampulexd> [--record]");
   process.exit(2);
 }
 
-const work = mkdtempSync(join(tmpdir(), "tipiti-sites-"));
+const work = mkdtempSync(join(tmpdir(), "ampulex-sites-"));
 writeFileSync(
-  join(work, "tipiti.toml"),
+  join(work, "ampulex.toml"),
   `[dns]
 bind = ["127.0.0.1"]
 port = 5453
@@ -47,7 +47,7 @@ policy = "default"
 level = "inspect"
 `,
 );
-const daemon = spawn(resolve(program), ["--config", "tipiti.toml", "--data", "data"], { cwd: work, stdio: "ignore" });
+const daemon = spawn(resolve(program), ["--config", "ampulex.toml", "--data", "data"], { cwd: work, stdio: "ignore" });
 
 async function proxyStatus() {
   const { token } = JSON.parse(readFileSync(join(work, "data/local.json"), "utf8"));
@@ -125,7 +125,7 @@ try {
   }
   console.log(`inspected connections: ${inspected}`);
   const count = (verdict) => Object.values(results).filter((v) => v === verdict).length;
-  console.log(`works: ${count("works")}, broken: ${count("broken")}, unavailable without Tipiti: ${count("unavailable")}`);
+  console.log(`works: ${count("works")}, broken: ${count("broken")}, unavailable without Ampulex: ${count("unavailable")}`);
   if (option === "--record") {
     writeFileSync(recordPath, `${JSON.stringify(results, null, 2)}\n`);
   } else {

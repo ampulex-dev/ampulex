@@ -10,7 +10,7 @@ Measured on 2026-12-24, the first table of phase 0 on 2026-12-28, and the router
 - [x] RAM, CPU, latency and size on a real ARM64 router, see [below](#on-a-router).
 - [x] AdGuard Home on the same hardware: on x86-64 in [comparison.md](comparison.md), on the router [below](#on-a-router).
 - [x] The proxy tried on 50 real sites (`bench/sites.sh`). 47 answered with the same status as without it. The other three
-  (`nytimes.com`, `theguardian.com`, `amazon.com`) treat `curl` as a bot and gave the *fuller* page through Tipiti. Two
+  (`nytimes.com`, `theguardian.com`, `amazon.com`) treat `curl` as a bot and gave the *fuller* page through Ampulex. Two
   sites were also loaded in Chromium: elements were hidden and scriptlets ran, also under GitHub's strict content policy.
   The trial found one defect, a 16 KB limit for HTTP/2 headers, which is fixed.
 - [x] Budgets confirmed. `bench/budgets.sh` runs in CI and fails when one is exceeded.
@@ -36,7 +36,7 @@ The OpenWrt package beside the AdGuard Home 1.0.1 that already served a home, on
 Filogic, OpenWrt 25.12.5). Both had the AdGuard DNS list; AdGuard Home had two more with 1,500 lines together. A computer
 in the network asked for 50 popular and 50 blocked names, 400 queries per second for 20 seconds, twice for each:
 
-| | Tipiti | AdGuard Home |
+| | Ampulex | AdGuard Home |
 |---|---|---|
 | Resident memory before the load | 6.5 MiB | 77 MiB |
 | Resident memory under load | 6.7 MiB | 111 MiB |
@@ -45,9 +45,9 @@ in the network asked for 50 popular and 50 blocked names, 400 queries per second
 | 95th percentile | 0.97 ms | 1.69 ms |
 | 99th percentile | 13.2 ms | 7.5 ms |
 
-AdGuard Home had run for a day and Tipiti for a minute, so the memory before the load favors Tipiti. The 99th percentile
-is names whose answer had just expired: Tipiti asked the upstream, 10 ms away, while AdGuard Home sends the expired answer
-and asks afterwards. Since #261, Tipiti does that too for the first client. The same names at 40 queries per second, closer
+AdGuard Home had run for a day and Ampulex for a minute, so the memory before the load favors Ampulex. The 99th percentile
+is names whose answer had just expired: Ampulex asked the upstream, 10 ms away, while AdGuard Home sends the expired answer
+and asks afterwards. Since #261, Ampulex does that too for the first client. The same names at 40 queries per second, closer
 to a home, for 60 seconds, twice for each:
 
 | | `stale_first` off | on |
@@ -59,12 +59,12 @@ to a home, for 60 seconds, twice for each:
 At 400 per second, the 99th percentile stays between 4 and 13 ms with both, because of one site whose answers may be kept for
 a second at most.
 
-Without a limit, Tipiti answered 6,900 queries per second from that computer, with 7.1 MiB. It was
+Without a limit, Ampulex answered 6,900 queries per second from that computer, with 7.1 MiB. It was
 idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
 
 ## Phase 1: DNS core
 
-- [x] Outage, packet loss, slow upstream, recovery and total failure in simulated time: `tipiti-dns`, `upstream` tests.
+- [x] Outage, packet loss, slow upstream, recovery and total failure in simulated time: `ampulex-dns`, `upstream` tests.
 - [x] Losing the active upstream under load fails no query:
   `losing_the_active_upstream_under_load_fails_no_query`.
 - [x] NXDOMAIN never triggers fallback and `fallback = "none"` never leaks: `negative_answers_never_trigger_fallback`,
@@ -88,7 +88,7 @@ idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
 - [x] OpenWrt minimal installs, upgrades and uninstalls on reference hardware. On the router [above](#on-a-router), the
   packages installed in 2 seconds, came back after a crash, kept settings over an upgrade and started the new program.
   After removing them and the leftovers that the guide names, every file of the system was as before. Not tried there: a
-  reboot, `sysupgrade`, and Tipiti on port 53. `packaging/openwrt/test-service.sh` checks boot, upgrade, new settings,
+  reboot, `sysupgrade`, and Ampulex on port 53. `packaging/openwrt/test-service.sh` checks boot, upgrade, new settings,
   crash, stop, what `sysupgrade` keeps and the dnsmasq commands of the guide in an OpenWrt container in CI.
 - [x] All three budget scenarios pass in CI.
 
@@ -112,13 +112,13 @@ idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
   `a_page_above_the_memory_limit_passes_unchanged`.
 - [x] No regression against the recorded site suite. `bench/render-sites.mjs` renders 50 sites in Chromium, directly and with
   every connection inspected, and compares status, title, text and images. 41 work, none is broken, and 9 refuse the
-  headless browser with and without Tipiti. The result is recorded in `bench/sites-rendered.json`, and a second run matched
+  headless browser with and without Ampulex. The result is recorded in `bench/sites-rendered.json`, and a second run matched
   it. Run by hand, because it contacts the sites.
 - [x] Filtering can be turned off for one site: **Never inspect** in the query log and on the proxy page.
 
 ## Phase 5: transparent mode
 
-`crates/tipitid/tests/gateway.sh` runs in CI on a simulated network and covers all of these.
+`crates/ampulexd/tests/gateway.sh` runs in CI on a simulated network and covers all of these.
 
 - [x] IPv4 and IPv6 behave the same.
 - [x] A killed or frozen proxy, core or supervisor restores direct connections within 10 seconds. Measured: 4 to 9.
