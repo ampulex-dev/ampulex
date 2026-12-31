@@ -297,9 +297,7 @@ impl PageRewriter {
     }
 
     /// How many bytes the next call to [`write`](Self::write) should get at most.
-    pub const fn step(&self) -> usize {
-        STEP
-    }
+    pub const STEP: usize = STEP;
 
     /// Whether the rest of the response is sent on as it arrives, so that it
     /// needs no [`write`](Self::write).
@@ -539,7 +537,7 @@ mod tests {
         let mut rewriter =
             PageRewriter::new(injection(), Encoding::Gzip, charset("text/html").unwrap(), 1 << 20);
         let mut out = Vec::new();
-        for part in encoder.get_ref().chunks(rewriter.step()) {
+        for part in encoder.get_ref().chunks(PageRewriter::STEP) {
             out.extend(rewriter.write(part).unwrap());
         }
         let out = String::from_utf8(out).unwrap().replace(&injection().html(), "");

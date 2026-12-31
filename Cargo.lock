@@ -80,6 +80,7 @@ name = "ampulex-ca"
 version = "0.1.0"
 dependencies = [
  "ampulex-platform",
+ "ampulex-protocol",
  "aws-lc-rs",
  "rcgen",
  "rustls",

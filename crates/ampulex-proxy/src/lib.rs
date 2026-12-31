@@ -33,6 +33,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
+pub use ampulex_ca::{ROOT_CERT, ROOT_KEY};
 pub use state::random_token;
 
 /// Short, because redirected traffic depends on noticing silence quickly.

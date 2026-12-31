@@ -457,7 +457,11 @@ function Routes() {
         <button
           type="button"
           onClick={() =>
-            store.append('dns.route', { domains: ['lan'], pool: pools[0]?.[0] ?? 'main', fallback: 'none' })
+            store.append('dns.route', {
+              domains: ['lan'],
+              pool: pools[0]?.[0] ?? 'main',
+              fallback: NO_FALLBACK,
+            })
           }
         >
           Add route
@@ -475,7 +479,7 @@ function Routes() {
               label="When the pool fails"
               empty="Follow the pool’s fallback"
               options={[
-                ['none', 'Fail; never ask anyone else'],
+                [NO_FALLBACK, 'Fail; never ask anyone else'],
                 ...pools.map(([n]): [string, string] => [n, `Use pool ${n}`]),
               ]}
             />

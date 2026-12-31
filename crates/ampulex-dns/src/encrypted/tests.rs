@@ -9,6 +9,7 @@ use rustls::{
 };
 use tokio::{
     io::{AsyncReadExt, duplex},
+    net::TcpStream,
     time::Instant,
 };
 use tokio_rustls::{TlsConnector, client};

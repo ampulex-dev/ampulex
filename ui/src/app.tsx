@@ -241,7 +241,7 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
       if (location.hash.startsWith('#setup')) location.hash = '#overview';
       await onDone();
     } catch (failure) {
-      setError(failure instanceof ApiFailure ? failure.message : String(failure));
+      setError(messageOf(failure));
     } finally {
       setBusy(false);
     }

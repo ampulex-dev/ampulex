@@ -8,6 +8,7 @@ use ampulex_platform::{
     files::{create_private_directory, write_private},
     lock,
 };
+use ampulex_protocol::config::is_host_name;
 use aws_lc_rs::digest;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -37,8 +38,8 @@ const LEAF_LIFETIME: Duration = Duration::from_secs(14 * 86_400);
 /// Leaves kept in memory; each needs about 2 KB.
 const MAX_LEAVES: usize = 512;
 
-const ROOT_CERT: &str = "root-cert.pem";
-const ROOT_KEY: &str = "root-key.pem";
+pub const ROOT_CERT: &str = "root-cert.pem";
+pub const ROOT_KEY: &str = "root-key.pem";
 const INTERMEDIATE_CERT: &str = "intermediate-cert.pem";
 const INTERMEDIATE_KEY: &str = "intermediate-key.pem";
 /// Holds a new authority until all its files are written. Never used if left over.
@@ -436,7 +437,8 @@ impl Authority {
     fn issue(&self, hosts: &[String], now: OffsetDateTime) -> Result<Leaf, CaError> {
         // rcgen recognizes IP addresses by itself; names are checked here
         // because they come from the network.
-        let is_valid = |host: &String| host.parse::<IpAddr>().is_ok() || is_host(host);
+        let is_valid =
+            |host: &String| host.parse::<IpAddr>().is_ok() || is_host_name(host) && !host.ends_with('.');
         if let Some(host) = hosts.iter().find(|host| !is_valid(host)) {
             return Err(format!("invalid host: {host:?} | expected: a name or an IP address"));
         }
@@ -465,15 +467,6 @@ fn random_serial() -> Result<SerialNumber, CaError> {
     // The clear top bit keeps it positive, the next one keeps all 16 bytes.
     bytes[0] = bytes[0] & 0x7f | 0x40;
     Ok(SerialNumber::from_slice(&bytes))
-}
-
-fn is_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 253
-        && host.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
 }
 
 #[cfg(test)]
