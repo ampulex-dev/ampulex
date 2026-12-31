@@ -6,9 +6,9 @@ function ampulexAbortOnRead(path) {
   const trap = (owner, keys) => {
     const [key, ...rest] = keys;
     if (rest.length === 0) {
-      const old = Object.getOwnPropertyDescriptor(owner, key);
-      if (old && !old.configurable) return;
-      Object.defineProperty(owner, key, {
+      // Unlike Object's, this returns false instead of throwing for a key that cannot be redefined or an
+      // object that takes no new one, also when the page's own assignment brought us here.
+      Reflect.defineProperty(owner, key, {
         configurable: true,
         get() {
           throw new ReferenceError(marker);
@@ -23,13 +23,19 @@ function ampulexAbortOnRead(path) {
     for (let next = owner; next && !before; next = Object.getPrototypeOf(next)) {
       before = Object.getOwnPropertyDescriptor(next, key);
     }
-    let current = owner[key];
+    let current;
+    try {
+      current = owner[key];
+    } catch {
+      // Another rule aborts reads of it, or a getter of the page does. It stays in charge.
+      return;
+    }
     if (isHolder(current)) {
       trap(current, rest);
       return;
     }
     const read = () => (before?.get ? before.get.call(owner) : current);
-    Object.defineProperty(owner, key, {
+    Reflect.defineProperty(owner, key, {
       configurable: true,
       get: read,
       set(next) {
