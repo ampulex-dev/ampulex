@@ -50,11 +50,12 @@ impl Injection {
         }
         if !self.script.is_empty() || !self.generic_url.is_empty() {
             let mut script = String::new();
-            if !self.script.is_empty() {
-                script += &format!("(()=>{{\n{}\n}})();\n", self.script);
-            }
+            // First, so that it keeps the functions that scriptlets replace.
             if !self.generic_url.is_empty() {
                 script += &format!("({GENERIC})({:?});\n", self.generic_url);
+            }
+            if !self.script.is_empty() {
+                script += &format!("(()=>{{\n{}\n}})();\n", self.script);
             }
             // `</script` and `<!--` inside strings would end or confuse the element.
             let script = ascii(&script, js_escape).replace("</", "<\\/").replace("<!--", "<\\!--");
@@ -427,6 +428,14 @@ mod tests {
             assert_eq!(out.matches("<script nonce").count(), 1);
             assert_eq!(out.replace(&injection().html(), ""), page, "the rest of the page is untouched");
         }
+    }
+
+    /// Scriptlets replace functions of the page, such as `fetch`.
+    #[test]
+    fn the_generic_script_starts_before_the_scriptlets() {
+        let html = injection().html();
+        let (generic, scriptlets) = (html.find("window.fetch.bind").unwrap(), html.find("run(").unwrap());
+        assert!(generic < scriptlets, "the scriptlets come at {scriptlets}, the generic script at {generic}");
     }
 
     #[test]
