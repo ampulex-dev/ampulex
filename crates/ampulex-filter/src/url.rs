@@ -287,9 +287,9 @@ impl CompiledRules {
     }
 }
 
+/// Whether a line, without space around it, is no comment.
 fn is_rule(line: &str) -> bool {
-    let line = line.trim();
-    !line.is_empty() && !line.starts_with(['!', '[']) && (!line.starts_with('#') || line.starts_with("##"))
+    !line.starts_with(['!', '[']) && (!line.starts_with('#') || cosmetic_separator(line).is_some())
 }
 
 impl UrlEngine {
@@ -333,8 +333,9 @@ impl UrlEngine {
         Ok(Self::with_resources(open(0..network)?, open(cosmetic..end)?, rules, scriptlets, extra))
     }
 
-    /// Maps a file with [`CompiledRules`], so that the rules are not on the heap. `None` means that the file is not for `key`, and an
-    /// error that it is damaged. Scriptlets are not part of the file.
+    /// Maps a file with [`CompiledRules`], so that the rules are not on the
+    /// heap. `None` means that the file is not for `key`, and an error that it
+    /// is damaged. Scriptlets are not part of the file.
     ///
     /// # Safety
     ///
@@ -462,6 +463,18 @@ impl UrlEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_kind_of_cosmetic_rule_counts_and_comments_do_not() {
+        let rules = ["##.ad", "#@#.ad", "#?#.ad:has(a)", "#$#.ad { width: 0 }", "a.example#@#.ad", "/ad.js"];
+        for (text, expected) in rules.map(|rule| (rule, 1)).into_iter().chain([("# note", 0), ("! note", 0)])
+        {
+            let mut texts = RuleTexts::default();
+            texts.add(text);
+            texts.end_list();
+            assert_eq!(texts.rules, expected, "rules in {text:?}");
+        }
+    }
 
     const LIST: &str = "||ads.example^$script\n/banner/*$image\n@@||ads.example/allowed^\nshop.example##.promo\n##.generic-ad\n\
                         shop.example##+js(mark, x)\n@@||quiet.example^$generichide\n*$removeparam=utm_source";
