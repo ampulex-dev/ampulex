@@ -3,6 +3,9 @@
 The proxy is off by default and runs as its own process. If it fails, DNS keeps working, and devices that use the
 automatic configuration address or transparent mode connect directly.
 
+The proxy looks names up for the devices that use it, and refuses what DNS refuses the same device: blocked names, also
+behind an alias, blocked server addresses, and with `dns.rebind_protection` public names that lead to the local network.
+
 When the proxy cannot listen on an address, for example because another program uses the port, the panel says so, and
 the proxy tries again every 15 seconds.
 

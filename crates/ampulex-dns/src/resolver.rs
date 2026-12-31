@@ -298,20 +298,28 @@ struct Flights {
     failed: HashMap<Key, tokio::time::Instant>,
 }
 
+/// What the server's own lookup of a name found.
+enum Found {
+    /// The addresses of a local record.
+    Record(Vec<IpAddr>),
+    /// The answers for IPv6 and IPv4.
+    Answers([Option<Vec<u8>>; 2]),
+}
+
 /// Where the server's own lookup of one family stands.
 enum Lookup {
-    Fresh(Vec<IpAddr>),
+    Fresh(Vec<u8>),
     Wait {
         query: Arc<Query>,
         flight: Option<Flight>,
-        /// The addresses of an answer that has expired.
-        expired: Option<Vec<IpAddr>>,
+        /// An answer that has expired.
+        expired: Option<Vec<u8>>,
     },
 }
 
 impl Lookup {
     fn has_old_address(&self) -> bool {
-        matches!(self, Self::Wait { expired: Some(old), .. } if !old.is_empty())
+        matches!(self, Self::Wait { expired: Some(old), .. } if !wire::addresses(old).is_empty())
     }
 }
 
@@ -1066,39 +1074,24 @@ impl Resolver {
         if is_denied {
             code = rcode::NOERROR;
         }
-        // A first-party name can be an alias of a tracker. An explicit
-        // exception for the name itself covers its aliases too.
-        if has_cname && verdict == Verdict::Default {
-            let blocked = wire::cname_targets(out).find_map(|target| {
-                let verdict = self.decide(filter, asked.who, target.as_bytes());
-                verdict.is_blocked().then_some((target, verdict))
-            });
-            if let Some((target, verdict)) = blocked {
-                let code = write_blocked(settings, out, request, query, *limit);
-                return self.report(filter, asked, Outcome::Blocked, code, None, verdict, &target);
-            }
-        }
-        // Many names of one operation can share a server.
-        if verdict == Verdict::Default && code == rcode::NOERROR && filter.rules.has_address_rules() {
-            let servers = wire::addresses(out).into_iter().chain(wire::address_hints(out));
-            let blocked = servers.map(|server| (server, self.decide_address(filter, asked.who, server)));
-            if let Some((server, verdict)) = blocked.into_iter().find(|(_, verdict)| verdict.is_blocked()) {
-                let code = write_blocked(settings, out, request, query, *limit);
-                let matched = server.to_canonical().to_string().parse().unwrap_or(query.name);
-                return self.report(filter, asked, Outcome::Blocked, code, None, verdict, &matched);
-            }
-        }
-        // Neither an exception to blocking nor a pause is about this, so they
-        // do not matter here.
-        if settings.is_public_only(query.name.as_str()) {
-            let mut servers = wire::addresses(out).into_iter().chain(wire::address_hints(out));
-            if let Some(server) = servers.find(|server| is_internal(*server)) {
+        let refused = self.refusal(settings, filter, asked.who, verdict, &query.name, has_cname, code, out);
+        if let Some((verdict, matched)) = refused {
+            let code = if let Verdict::Rebinding(_) = verdict {
                 // Not the usual answer for blocked names: 0.0.0.0 is internal, too.
-                let (code, data) = (rcode::NOERROR, LocalData::Empty);
-                wire::write_local(out, request, query, code, data, settings.block_ttl, *limit);
-                let verdict = Verdict::Rebinding(server);
-                return self.report(filter, asked, Outcome::Blocked, code, None, verdict, &query.name);
-            }
+                wire::write_local(
+                    out,
+                    request,
+                    query,
+                    rcode::NOERROR,
+                    LocalData::Empty,
+                    settings.block_ttl,
+                    *limit,
+                );
+                rcode::NOERROR
+            } else {
+                write_blocked(settings, out, request, query, *limit)
+            };
+            return self.report(filter, asked, Outcome::Blocked, code, None, verdict, &matched);
         }
         if alias {
             let addresses = wire::addresses(out);
@@ -1128,6 +1121,51 @@ impl Resolver {
         self.report(filter, asked, outcome, code, upstream, verdict, &query.name);
     }
 
+    /// Why an answer must not reach a client, and the name that the reason is
+    /// about. `verdict` is the one for `name`, which was asked for.
+    #[expect(clippy::too_many_arguments, reason = "the question, the answer and who asks")]
+    fn refusal(
+        &self,
+        settings: &Settings,
+        filter: &Filter,
+        who: Client,
+        verdict: Verdict,
+        name: &Name,
+        has_cname: bool,
+        code: u8,
+        message: &[u8],
+    ) -> Option<(Verdict, Name)> {
+        // A first-party name can be an alias of a tracker. An explicit
+        // exception for the name itself covers its aliases too.
+        if has_cname && verdict == Verdict::Default {
+            let blocked = wire::cname_targets(message).find_map(|target| {
+                let verdict = self.decide(filter, who, target.as_bytes());
+                verdict.is_blocked().then_some((verdict, target))
+            });
+            if blocked.is_some() {
+                return blocked;
+            }
+        }
+        // Many names of one operation can share a server.
+        if verdict == Verdict::Default && code == rcode::NOERROR && filter.rules.has_address_rules() {
+            let servers = wire::addresses(message).into_iter().chain(wire::address_hints(message));
+            let blocked = servers.map(|server| (server, self.decide_address(filter, who, server)));
+            if let Some((server, verdict)) = blocked.into_iter().find(|(_, verdict)| verdict.is_blocked()) {
+                let matched = server.to_canonical().to_string().parse().unwrap_or(*name);
+                return Some((verdict, matched));
+            }
+        }
+        // Neither an exception to blocking nor a pause is about this, so they
+        // do not matter here.
+        if settings.is_public_only(name.as_str()) {
+            let mut servers = wire::addresses(message).into_iter().chain(wire::address_hints(message));
+            if let Some(server) = servers.find(|server| is_internal(*server)) {
+                return Some((Verdict::Rebinding(server), *name));
+            }
+        }
+        None
+    }
+
     #[expect(clippy::too_many_arguments, reason = "mirrors the fields of an event")]
     fn report(
         &self,
@@ -1154,16 +1192,38 @@ impl Resolver {
         });
     }
 
-    /// Resolves a host for a client of the proxy. The error is the reason to
-    /// refuse the connection.
-    pub async fn addresses_for_client(self: &Arc<Self>, host: &str) -> Result<Vec<IpAddr>, Verdict> {
-        let addresses = self.addresses(host).await;
-        // An address instead of a name cannot be rebound.
-        let is_checked = host.parse::<IpAddr>().is_err() && self.settings.load().is_public_only(&lower(host));
-        match addresses.iter().find(|address| is_checked && is_internal(**address)) {
-            Some(address) => Err(Verdict::Rebinding(*address)),
-            None => Ok(addresses),
+    /// Resolves a host for a client of the proxy, which gets no address that DNS
+    /// would keep from it. The error is the reason to refuse the connection, and
+    /// the name that the reason is about.
+    pub async fn addresses_for_client(
+        self: &Arc<Self>,
+        filter: &Filter,
+        who: Client,
+        host: &str,
+    ) -> Result<Vec<IpAddr>, (Verdict, String)> {
+        // DNS never sees an address that a client has instead of a name.
+        if let Ok(ip) = host.parse() {
+            return Ok(vec![ip]);
         }
+        let Ok(name) = lower(host).parse::<Name>() else { return Ok(Vec::new()) };
+        let verdict = self.decide(filter, who, name.as_bytes());
+        if verdict.is_blocked() {
+            return Err((verdict, name.as_str().into()));
+        }
+        let settings = self.settings.load_full();
+        let answers = match self.look_up(&settings, name).await {
+            // Like DNS, which answers these itself.
+            Found::Record(addresses) => return Ok(addresses),
+            Found::Answers(answers) => answers,
+        };
+        for message in answers.iter().flatten() {
+            let code = message.get(3).map_or(rcode::SERVFAIL, |flags| flags & 0x0f);
+            let refused = self.refusal(&settings, filter, who, verdict, &name, true, code, message);
+            if let Some((verdict, matched)) = refused {
+                return Err((verdict, matched.as_str().into()));
+            }
+        }
+        Ok(addresses_of(&answers))
     }
 
     /// Resolves a host for the server itself, without policy or logging.
@@ -1172,9 +1232,16 @@ impl Resolver {
             return vec![ip];
         }
         let Ok(name) = lower(host).parse::<Name>() else { return Vec::new() };
-        let settings = self.settings.load_full();
+        match self.look_up(&self.settings.load_full(), name).await {
+            Found::Record(addresses) => addresses,
+            Found::Answers(answers) => addresses_of(&answers),
+        }
+    }
+
+    /// Finds what a name leads to, for a lookup of the server.
+    async fn look_up(self: &Arc<Self>, settings: &Arc<Settings>, name: Name) -> Found {
         let name = match settings.record(name.as_str()).map(|record| settings.follow(record)) {
-            Some(Ok(record)) => return record.addresses.clone(),
+            Some(Ok(record)) => return Found::Record(record.addresses.clone()),
             Some(Err(target)) => *target,
             None => name,
         };
@@ -1183,7 +1250,7 @@ impl Resolver {
             let query = Arc::new(Query::new(name, qtype));
             let question = Question::new(&query);
             let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
-            let fly = |is_cached| self.fly(&settings, &question, || query.clone(), client, is_cached);
+            let fly = |is_cached| self.fly(settings, &question, || query.clone(), client, is_cached);
             let mut message = Vec::new();
             // Clients may need an expired answer too, so the cache has to keep it.
             // The first client that asks gets it early, so leave it that.
@@ -1194,11 +1261,11 @@ impl Resolver {
                         // Dropping it lets it run on its own.
                         drop(fly(true));
                     }
-                    Lookup::Fresh(wire::addresses(&message))
+                    Lookup::Fresh(message)
                 }
                 expired => {
                     let flight = fly(expired.is_some());
-                    Lookup::Wait { query, flight, expired: expired.map(|_| wire::addresses(&message)) }
+                    Lookup::Wait { query, flight, expired: expired.map(|_| message) }
                 }
             }
         };
@@ -1206,10 +1273,9 @@ impl Resolver {
         let v4 = look_up(qtype::A);
         let has_old_address = v4.has_old_address() || v6.as_ref().is_some_and(Lookup::has_old_address);
         let settle = |lookup: Lookup| {
-            let settings = &settings;
             async move {
                 let (query, flight, expired) = match lookup {
-                    Lookup::Fresh(addresses) => return Some(addresses),
+                    Lookup::Fresh(message) => return Some(message),
                     Lookup::Wait { query, flight, expired } => (query, flight, expired),
                 };
                 // The same limits as for a client in `finish`: with an expired
@@ -1228,9 +1294,7 @@ impl Resolver {
                     None => None,
                 };
                 match result {
-                    Some(Ok(landed)) if landed.code != rcode::SERVFAIL => {
-                        Some(wire::addresses(&landed.message))
-                    }
+                    Some(Ok(landed)) if landed.code != rcode::SERVFAIL => Some(landed.message.to_vec()),
                     Some(Err(ResolveError::Bogus)) => None,
                     _ => expired,
                 }
@@ -1238,16 +1302,22 @@ impl Resolver {
         };
         let (v6, v4) =
             tokio::join!(async { if let Some(v6) = v6 { settle(v6).await } else { None } }, settle(v4));
-        // Alternate families so that a broken one costs a single attempt.
-        let (mut v6, mut v4) = (v6.unwrap_or_default().into_iter(), v4.unwrap_or_default().into_iter());
-        let mut addresses = Vec::new();
-        loop {
-            let pair = [v6.next(), v4.next()];
-            if pair == [None, None] {
-                return addresses;
-            }
-            addresses.extend(pair.into_iter().flatten());
+        Found::Answers([v6, v4])
+    }
+}
+
+/// The addresses in the answers for IPv6 and IPv4.
+fn addresses_of([v6, v4]: &[Option<Vec<u8>>; 2]) -> Vec<IpAddr> {
+    let list = |answer: &Option<Vec<u8>>| answer.as_deref().map(wire::addresses).unwrap_or_default();
+    // Alternate families so that a broken one costs a single attempt.
+    let (mut v6, mut v4) = (list(v6).into_iter(), list(v4).into_iter());
+    let mut addresses = Vec::new();
+    loop {
+        let pair = [v6.next(), v4.next()];
+        if pair == [None, None] {
+            return addresses;
         }
+        addresses.extend(pair.into_iter().flatten());
     }
 }
 
@@ -2182,12 +2252,12 @@ mod tests {
         // The proxy resolves names for its clients.
         let address = |text: &str| text.parse::<IpAddr>().unwrap();
         let resolver = &bench.resolver;
-        assert_eq!(
-            resolver.addresses_for_client("evil.com").await,
-            Err(Verdict::Rebinding(address("10.0.0.1")))
-        );
+        let (filter, who) = (resolver.filter(), resolver.identify(address(CLIENT)));
+        let for_client = async |host: &str| resolver.addresses_for_client(&filter, who, host).await;
+        let refused = Err((Verdict::Rebinding(address("10.0.0.1")), "evil.com".into()));
+        assert_eq!(for_client("evil.com").await, refused);
         for (host, expected) in [("a.plex.direct", "10.0.0.1"), ("10.0.0.7", "10.0.0.7")] {
-            assert_eq!(resolver.addresses_for_client(host).await, Ok(vec![address(expected)]), "{host}");
+            assert_eq!(for_client(host).await, Ok(vec![address(expected)]), "{host}");
         }
         assert_eq!(resolver.addresses("evil.com").await, [address("10.0.0.1")], "for the server itself");
 
@@ -2366,6 +2436,40 @@ mod tests {
         assert!(!missed(&bench.resolver).await, "asked for this machine");
         bench.ask("two.example.com", qtype::A).await;
         assert!(missed(&bench.resolver).await, "expected: a new table for an unknown client");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_proxy_gets_no_address_that_dns_keeps_from_its_client() {
+        let bench = bench(|c| {
+            c.filter.rules = vec!["||10.0.0.1^".into(), "@@||good.example^".into()];
+            c.dns.record = vec![record("nas.example", "10.0.0.1"), record("cloud.example", "dyn.example")];
+        });
+        let resolver = &bench.resolver;
+        let who = resolver.identify(CLIENT.parse().unwrap());
+        // The name that the refusal is about, or the addresses.
+        let ask = async |host: &str| {
+            let found = resolver.addresses_for_client(&resolver.filter(), who, host).await;
+            found.map_err(|(verdict, matched)| {
+                assert!(verdict.is_blocked(), "{host}: {verdict:?}");
+                matched
+            })
+        };
+        let server: IpAddr = "10.0.0.1".parse().unwrap();
+        bench.main.set(Behavior::Alias { target: "track.ads.com" });
+        assert_eq!(ask("metrics.shop.com").await, Err("track.ads.com".into()), "an alias");
+        assert_eq!(ask("metrics.shop.com").await, Err("track.ads.com".into()), "from the cache");
+        assert_eq!(ask("cloud.example").await, Err("track.ads.com".into()), "behind a record");
+        assert_eq!(ask("ads.com").await, Err("ads.com".into()), "the name itself");
+        assert_eq!(ask("good.example").await, Ok(vec![server; 2]), "an exception covers aliases");
+        assert_eq!(ask("nas.example").await, Ok(vec![server]), "a record");
+        bench.resolver.pause(60);
+        assert_eq!(ask("metrics.shop.com").await, Ok(vec![server; 2]), "during a pause");
+        bench.resolver.pause(0);
+
+        bench.main.set(Behavior::Reply { after_ms: 1 });
+        assert_eq!(ask("fine.com").await, Err("10.0.0.1".into()), "a server with a blocked address");
+        let server_itself = resolver.addresses("metrics.shop.com").await;
+        assert!(!server_itself.is_empty(), "the server has no rules for its own lookups");
     }
 
     #[tokio::test(start_paused = true)]
