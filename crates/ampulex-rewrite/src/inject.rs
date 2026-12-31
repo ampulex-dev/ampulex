@@ -214,6 +214,8 @@ pub struct PageRewriter {
     has_header: bool,
     /// Only padding follows.
     ended: bool,
+    /// The start of the page until it can be told whether it is UTF-16.
+    start: Option<Vec<u8>>,
     rewriter: Option<HtmlRewriter<'static, Sink>>,
     output: Output,
 }
@@ -288,6 +290,7 @@ impl PageRewriter {
             received: false,
             has_header: false,
             ended: false,
+            start: Some(Vec::new()),
             rewriter: Some(HtmlRewriter::new(settings, sink)),
             output,
         }
@@ -333,6 +336,21 @@ impl PageRewriter {
     }
 
     fn rewrite(&mut self, plain: &[u8]) {
+        let Some(start) = &mut self.start else { return self.parse(plain) };
+        start.extend_from_slice(plain);
+        if start.len() < 2 {
+            return;
+        }
+        let start = self.start.take().unwrap_or_default();
+        // With a byte order mark, browsers ignore what the header says. The
+        // parser cannot read UTF-16, and would insert bytes in the middle.
+        if start.starts_with(&[0xfe, 0xff]) || start.starts_with(&[0xff, 0xfe]) {
+            self.rewriter = None;
+        }
+        self.parse(&start);
+    }
+
+    fn parse(&mut self, plain: &[u8]) {
         match &mut self.rewriter {
             Some(rewriter) => {
                 if rewriter.write(plain).is_err() {
@@ -355,6 +373,10 @@ impl PageRewriter {
         if let Some(decoder) = self.decoder.take().filter(|d| !self.ended && !is_between_parts(d)) {
             let rest = decoder.finish().map_err(|e| format!("damaged gzip data: {e}"))?;
             self.rewrite(&rest);
+        }
+        // A page of one byte.
+        if let Some(start) = self.start.take() {
+            self.parse(&start);
         }
         if let Some(rewriter) = self.rewriter.take() {
             let _ = rewriter.end();
@@ -443,6 +465,38 @@ mod tests {
         let html = injection().html();
         assert_eq!(html.matches("</style>").count(), 1);
         assert_eq!(html.matches("</script>").count(), 1);
+    }
+
+    /// A byte order mark counts more than the header, and what we insert would
+    /// be read as other characters. Some of the text looks like tags in bytes.
+    #[test]
+    fn a_page_in_utf_16_passes_as_it_is() {
+        for (mark, unit) in
+            [([0xff, 0xfe], u16::to_le_bytes as fn(u16) -> [u8; 2]), ([0xfe, 0xff], u16::to_be_bytes)]
+        {
+            let text = "<html><head></head><body><p>\u{683c}\u{3c68}</p></body></html>";
+            let page: Vec<u8> = mark.into_iter().chain(text.encode_utf16().flat_map(unit)).collect();
+            for (encoding, sent) in [(Encoding::Identity, page.clone()), (Encoding::Gzip, gzip(&page))] {
+                // The mark arrives in one piece or byte by byte.
+                for size in [1, sent.len()] {
+                    let mut rewriter =
+                        PageRewriter::new(injection(), encoding, charset("text/html").unwrap(), 1 << 20);
+                    let mut out = Vec::new();
+                    for part in sent.chunks(size) {
+                        out.extend(rewriter.write(part).unwrap());
+                    }
+                    out.extend(rewriter.finish().unwrap());
+                    assert!(
+                        out == page,
+                        "{mark:?}, {encoding:?}, parts of {size}: {out:?} | expected: {page:?}"
+                    );
+                }
+            }
+        }
+        // Too short to have a mark.
+        for page in [&b""[..], b"x", b"\xff"] {
+            assert_eq!(rewrite(page, Encoding::Identity, 1 << 20), Ok(page.to_vec()));
+        }
     }
 
     #[test]
