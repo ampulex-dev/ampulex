@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
-import type { ApiToken, Applied, CreatedToken, RawConfig, Status } from '../api.gen.ts';
-import { call, get, post, startSession } from '../api.ts';
+import type { ApiToken, CreatedToken, Status } from '../api.gen.ts';
+import { call, post, startSession } from '../api.ts';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
 import { bytes, parseBytes } from '../format.ts';
@@ -276,22 +276,18 @@ function Tokens() {
 function Raw() {
   const saved = useStore((s) => s.saved);
   const dirty = useStore((s) => s.dirty);
-  const [raw, setRaw] = useState<RawConfig | null>(null);
-  const [text, setText] = useState('');
-  const load = async () => {
-    const next = await get<RawConfig>('/config/raw');
-    setRaw(next);
-    setText(next.toml);
-  };
+  const file = useStore((s) => s.file);
+  const edited = useStore((s) => s.fileEdited);
   useEffect(() => {
-    if (raw && text === raw.toml) load().catch(() => {});
+    store.followFile().catch(() => {});
   }, [saved]);
-  // Both buttons below load the configuration, which drops what was not saved.
+  // Saving or reloading the file loads the configuration, which drops what was not saved.
   const lost = dirty ? 'Unsaved changes of the settings above are lost. Continue?' : '';
+  const dropped = edited ? 'Unsaved changes of the text are lost. Continue?' : '';
   return (
     <Card title="Configuration file" help="Everything above in one file. Invalid content is never applied.">
-      {raw === null ? (
-        <Action run={load}>Edit as text</Action>
+      {file === null ? (
+        <Action run={() => store.openFile()}>Edit as text</Action>
       ) : (
         <>
           <textarea
@@ -299,33 +295,22 @@ function Raw() {
             aria-label="Configuration file"
             rows={24}
             spellcheck={false}
-            value={text}
-            onInput={(e) => setText(e.currentTarget.value)}
+            value={file.text}
+            onInput={(e) => store.editFile(e.currentTarget.value)}
           />
           <div class="actions">
-            <Action
-              kind="primary"
-              disabled={text === raw.toml}
-              confirm={lost}
-              run={async () => {
-                await call<Applied>('PUT', '/config/raw', { revision: raw.revision, toml: text });
-                await store.load();
-                await load();
-              }}
-            >
+            <Action kind="primary" disabled={!edited} confirm={lost} run={() => store.saveFile()}>
               Save file
             </Action>
-            <button type="button" onClick={() => setRaw(null)}>
-              Close
-            </button>
-            <Action
-              confirm={lost}
-              run={async () => {
-                await post('/config/reload');
-                await store.load();
-                await load();
+            <button
+              type="button"
+              onClick={() => {
+                if (!dropped || window.confirm(dropped)) store.closeFile();
               }}
             >
+              Close
+            </button>
+            <Action confirm={dropped || lost} run={() => store.reloadFile()}>
               Reload from disk
             </Action>
           </div>
