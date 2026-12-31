@@ -1,6 +1,7 @@
 // The scriptlets that the proxy puts into pages, each run in a page of its own.
 import { describe, expect, test } from 'bun:test';
 import { createContext, runInContext } from 'node:vm';
+import { Window } from 'happy-dom';
 
 const directory = new URL('../../crates/ampulex-rewrite/src/scriptlets/', import.meta.url);
 
@@ -13,6 +14,18 @@ async function fakePage(name: string, ...args: string[]) {
   const run = (code: string) => runInContext(code, page);
   run('var window = globalThis; var document = { currentScript: null };');
   return { run, install: () => run(`(${source})(...${JSON.stringify(args)})`) };
+}
+
+/** Lets mutation observers report. */
+const settled = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+/** A page with elements, for the scriptlets that change them. */
+async function elementPage(name: string, body: string, ...args: string[]) {
+  const window = new Window();
+  window.document.body.innerHTML = body;
+  const source = await sourceOf(name);
+  const install = new Function('document', 'MutationObserver', `(${source})(...${JSON.stringify(args)})`);
+  return { window, install: () => install(window.document, window.MutationObserver) };
 }
 
 describe('properties of functions', () => {
@@ -90,6 +103,50 @@ describe('rules below one object that the page has not created yet', () => {
         if (name === 'set-constant') expect([path, page.run(path)]).toEqual([path, false]);
         else expect(() => page.run(path), path).toThrow('ampulex-');
       }
+    });
+  }
+});
+
+describe('changes of attributes', () => {
+  for (const [name, args, body, change, isGone] of [
+    ['remove-class', ['ad'], '<p>x</p>', "p.classList.add('ad')", "!p.classList.contains('ad')"],
+    [
+      'remove-attr',
+      ['onclick'],
+      '<p>x</p>',
+      "p.setAttribute('onclick', 'x()')",
+      "!p.hasAttribute('onclick')",
+    ],
+  ] as const) {
+    test(`${name} sees an attribute that is added later`, async () => {
+      const page = await elementPage(name, body, ...args);
+      page.install();
+      const p = page.window.document.querySelector('p');
+      new Function('p', change)(p);
+      await settled();
+      expect(new Function('p', `return ${isGone}`)(p), `${args[0]} stays after: ${change}`).toBe(true);
+    });
+  }
+
+  // Removing what is not there is a change too, which would call for another.
+  for (const [name, args] of [
+    ['remove-class', ['ad', 'p']],
+    ['remove-attr', ['onclick', 'p']],
+  ] as const) {
+    test(`${name} leaves elements without it alone`, async () => {
+      const page = await elementPage(name, '<p class="other">x</p>', ...args);
+      const { document, MutationObserver } = page.window;
+      const p = document.querySelector('p');
+      let changes = 0;
+      new MutationObserver((records) => {
+        changes += records.length;
+        // Ends a loop, so that the test can report it.
+        if (changes > 20) p?.remove();
+      }).observe(document, { subtree: true, attributes: true });
+      page.install();
+      p?.setAttribute('class', 'still-other');
+      await settled();
+      expect(changes, 'changes of attributes after one by the page').toBe(1);
     });
   }
 });
