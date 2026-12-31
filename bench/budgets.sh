@@ -3,9 +3,11 @@
 #
 #   bench/budgets.sh <standard ampulexd> <minimal ampulexd> [load generator]
 #
-# The three scenarios are those of the plan: minimal and standard with 500,000
-# domains, and standard with every feature on.
+# Three scenarios: the minimal and the standard build with 500,000 domains, and
+# the standard build with every feature on.
 set -eu
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(dirname "$0")/lib.sh"
 
 standard=$(realpath "$1")
 minimal=$(realpath "$2")
@@ -27,14 +29,11 @@ budget() { # <description> <used> <limit> <unit>
     printf '%-8s %-44s %6s of %s %s\n' "$verdict" "$1" "$2" "$3" "$4"
 }
 
-tree() { # All processes of the daemon.
-    echo "$1"
-    for child in $(cat "/proc/$1/task/"*/children 2>/dev/null); do tree "$child"; done
-}
-# Memory that belongs to these processes, counting shared pages once.
-memory() { for pid in $(tree "$daemon"); do awk '/^Pss:/ {print $2}' "/proc/$pid/smaps_rollup"; done | awk '{s += $1} END {print int(s / 1024 + 0.999)}'; }
-resident() { for pid in $(tree "$daemon"); do awk '/^VmRSS/ {print $2}' "/proc/$pid/status"; done | awk '{s += $1} END {print int(s / 1024 + 0.999)}'; }
-written() { for pid in $(tree "$daemon"); do awk '/^write_bytes/ {print $2}' "/proc/$pid/io"; done | awk '{s += $1} END {print s + 0}'; }
+up_to_mib() { awk '{print int($1 / 1024 + 0.999)}'; } # From KiB, rounded up.
+# Memory that belongs to the processes of the daemon, counting shared pages once.
+proportional() { tree "$daemon" | total smaps_rollup Pss: | up_to_mib; }
+resident() { tree "$daemon" | total status VmRSS: | up_to_mib; }
+written() { tree "$daemon" | total io write_bytes:; }
 api() {
     token=$(sed 's/.*"token":"\([^"]*\)".*/\1/' "$1/data/local.json")
     curl -s -H "Authorization: Bearer $token" "http://127.0.0.1:$panel_port/api/v1$2"
@@ -130,6 +129,6 @@ match = ["127.0.0.1"]
 policy = "default"
 level = "inspect"'
 budget "all features: resident memory, 500k domains" "$(resident)" 150 MiB
-echo "         all features: proportional memory $(memory) MiB"
+echo "         all features: proportional memory $(proportional) MiB"
 
 [ "$failures" -eq 0 ] || { echo "$failures budgets exceeded"; exit 1; }

@@ -5,31 +5,12 @@
 #   bench/sites.sh <ampulexd> [file with one host per line]
 set -eu
 ampulexd=$(realpath "$1")
+bench=$(dirname "$(realpath "$0")")
 sites=${2:+$(realpath "$2")}
-sites=${sites:-$(dirname "$(realpath "$0")")/sites.txt}
+sites=${sites:-$bench/sites.txt}
 work=$(mktemp -d)
 cd "$work"
-cat > ampulex.toml <<TOML
-[dns]
-bind = ["127.0.0.1"]
-port = 5453
-[panel]
-bind = ["127.0.0.1"]
-[proxy]
-enabled = true
-bind = ["127.0.0.1"]
-default_exclusions = false
-[enroll]
-bind = ["127.0.0.1"]
-[[filter.list]]
-id = "easylist"
-url = "https://easylist.to/easylist/easylist.txt"
-[[device]]
-id = "test"
-match = ["127.0.0.1"]
-policy = "default"
-level = "inspect"
-TOML
+cp "$bench/sites.toml" ampulex.toml
 "$ampulexd" --config ampulex.toml --data data 2>log &
 daemon=$!
 trap 'kill $daemon 2>/dev/null || true; wait; rm -rf "$work" || true' EXIT

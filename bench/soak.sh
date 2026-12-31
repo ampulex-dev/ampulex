@@ -4,6 +4,8 @@
 #
 #   bench/soak.sh <ampulexd> <load generator> <minutes>
 set -eu
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(dirname "$0")/lib.sh"
 ampulexd=$(realpath "$1")
 load=$(realpath "$2")
 minutes=$3
@@ -13,8 +15,7 @@ common='[filter]
 list = []
 [panel]
 enabled = false'
-printf '%s\n[dns]\nbind = ["127.0.0.1"]\nport = 5454\nrate_limit = 0\nrecord = [{ name = "*.test", value = "192.0.2.1", ttl = 300 }]\n' "$common" > upstream.toml
-sed -i 's/"\*.test"/"*.example"/' upstream.toml
+printf '%s\n[dns]\nbind = ["127.0.0.1"]\nport = 5454\nrate_limit = 0\nrecord = [{ name = "*.example", value = "192.0.2.1", ttl = 300 }]\n' "$common" > upstream.toml
 printf '%s\n[dns]\nbind = ["127.0.0.1"]\nport = 5453\nrate_limit = 0\n[[dns.pool]]\nname = "main"\nupstreams = ["udp://127.0.0.1:5454"]\n[limits]\nlog_disk = "8MiB"\n' "$common" > main.toml
 "$ampulexd" --config upstream.toml --data upstream 2>/dev/null &
 upstream=$!
@@ -22,8 +23,8 @@ upstream=$!
 daemon=$!
 trap 'kill $upstream $daemon 2>/dev/null || true; wait; rm -rf "$work" || true' EXIT
 sleep 2
-rss() { for pid in $daemon $(cat /proc/$daemon/task/*/children); do awk '/^VmRSS/ {print $2}' "/proc/$pid/status"; done | awk '{s += $1} END {print s}'; }
-descriptors() { for pid in $daemon $(cat /proc/$daemon/task/*/children); do ls "/proc/$pid/fd"; done | wc -l; }
+rss() { tree $daemon | total status VmRSS:; }
+descriptors() { for pid in $(tree $daemon); do ls "/proc/$pid/fd"; done | wc -l; }
 early=0
 bad=0
 for minute in $(seq 1 "$minutes"); do
