@@ -58,16 +58,26 @@ describe('properties of functions', () => {
     });
   }
 
-  test('abort-on-property-write', async () => {
-    const page = await fakePage('abort-on-property-write', 'lib.ads');
-    page.run('window.lib = function () {};');
-    page.install();
-    expect(() => page.run('lib.ads = 1')).toThrow('ampulex-');
-  });
+  for (const [path, before, after] of [
+    ['lib.ads', 'window.lib = function () {};', ''],
+    ['lib.ads', '', 'window.lib = function () {};'],
+    // The object brings a value along.
+    ['lib.ads', '', 'window.lib = { ads: 1 };'],
+    ['outer.lib.ads', 'window.outer = {};', 'outer.lib = {};'],
+    ['outer.lib.ads', '', 'window.outer = {}; outer.lib = {};'],
+  ] as const) {
+    test(`abort-on-property-write ${path}, ${before || 'nothing'} before`, async () => {
+      const page = await fakePage('abort-on-property-write', path);
+      page.run(before);
+      page.install();
+      page.run(after);
+      expect(() => page.run(`${path} = 2`)).toThrow('ampulex-');
+    });
+  }
 });
 
 // Scripts run before the body is there, and `Document.prototype` has `body`.
-for (const name of ['set-constant', 'abort-on-property-read']) {
+for (const name of ['set-constant', 'abort-on-property-read', 'abort-on-property-write']) {
   test(`${name} waits below an accessor that the object inherits`, async () => {
     const page = await fakePage(name, 'document.body.ads', ...(name === 'set-constant' ? ['false'] : []));
     page.run(`
@@ -107,6 +117,8 @@ describe('rules below one object that the page has not created yet', () => {
     ['set-constant', ['lib.first', 'false'], ['lib.second', 'false']],
     ['abort-on-property-read', ['lib.ads.show'], ['lib.ads.track']],
     ['abort-on-property-read', ['lib.first'], ['lib.second']],
+    ['abort-on-property-write', ['lib.ads.show'], ['lib.ads.track']],
+    ['abort-on-property-write', ['lib.first'], ['lib.second']],
   ] as const) {
     test(`${name}: ${first[0]} and ${second[0]}`, async () => {
       const page = await fakePage(name, ...first);
@@ -116,7 +128,10 @@ describe('rules below one object that the page has not created yet', () => {
       page.run(create);
       for (const path of [first[0], second[0]]) {
         if (name === 'set-constant') expect([path, page.run(path)]).toEqual([path, false]);
-        else expect(() => page.run(path), path).toThrow('ampulex-');
+        else {
+          const use = name === 'abort-on-property-write' ? `${path} = 1` : path;
+          expect(() => page.run(use), use).toThrow('ampulex-');
+        }
       }
     });
   }
