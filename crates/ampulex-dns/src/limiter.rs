@@ -1,5 +1,6 @@
 //! Token bucket for each client network.
 
+use ampulex_protocol::net::Cidr;
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -23,7 +24,7 @@ pub struct Limiter {
 /// One IPv6 device can use a whole /64, so that is the unit there.
 pub(crate) fn key(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => IpAddr::from((u128::from(v6) & !u128::from(u64::MAX)).to_be_bytes()),
+        IpAddr::V6(_) => Cidr { address: ip, prefix: 64 }.network().address,
         v4 => v4,
     }
 }
