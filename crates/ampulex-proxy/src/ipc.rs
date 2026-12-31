@@ -47,6 +47,8 @@ pub struct Settings {
     /// Networks that may use the proxy, in configuration syntax.
     pub allow: Vec<String>,
     pub on_link: Vec<String>,
+    /// All addresses of this machine, to which no redirected connection goes.
+    pub own_addresses: Vec<IpAddr>,
     pub max_connections: u32,
     pub over_limit: OverLimit,
     pub body_buffer: u64,

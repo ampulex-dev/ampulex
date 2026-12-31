@@ -38,6 +38,7 @@ impl ProxyModule {
         Abilities::default()
     }
     pub fn configure(&self, _: &Config, _: &[InterfaceAddress]) {}
+    pub fn configure_networks(&self, _: &Config, _: &[InterfaceAddress]) {}
     pub fn status(&self) -> ProxyStatus {
         ProxyStatus { error: Some(MISSING.into()), ..ProxyStatus::default() }
     }

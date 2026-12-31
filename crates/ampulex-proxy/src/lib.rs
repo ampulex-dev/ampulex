@@ -20,7 +20,6 @@ mod state;
 mod upkeep;
 
 use ampulex_platform::listen::{BindFailure, Listeners, ReadyListener, release_claimed};
-use aws_lc_rs::hmac;
 use in_use::AuthorityInUse;
 use ipc::{Bootstrap, Report, Settings, ToCore, ToProxy};
 use link::Link;
@@ -179,22 +178,7 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
         Ok(_) => return Err("the core did not send settings first".into()),
         Err(error) => return Err(format!("the core closed the connection: {error}")),
     };
-    let origin_sessions = state::origin_sessions();
-    let shared = Arc::new(Shared {
-        settings: arc_swap::ArcSwap::from_pointee(settings),
-        link: link.clone(),
-        engines: Default::default(),
-        authority,
-        saved_rules,
-        origin_tls: state::origin_tls(roots, origin_sessions.clone()),
-        origin_sessions,
-        path_key: hmac::Key::new(hmac::HMAC_SHA256, state::random_token().as_bytes()),
-        totals: state::Totals::default(),
-        connections: Default::default(),
-        per_client: Default::default(),
-        failures: Default::default(),
-        page_addresses: Default::default(),
-    });
+    let shared = Shared::new(settings, link.clone(), authority, saved_rules, roots);
     let mut services = Services::default();
     let mut retry_at = listen(&mut services, &shared).await;
 

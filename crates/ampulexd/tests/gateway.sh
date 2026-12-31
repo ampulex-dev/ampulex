@@ -5,9 +5,12 @@
 #   crates/ampulexd/tests/gateway.sh target/debug/ampulexd
 #
 #   client (10.9.0.2, fd09::2) -- router with ampulexd -- origin (198.51.100.2, 2001:db8::2)
+#                                                             ... behind it 203.0.113.2, 2001:db8:1::2
 #
-# The origin also has local addresses (10.8.0.2, fd08::2), like another network
-# behind the same router.
+# The addresses behind the origin stand for the internet: the router only has a
+# route to them. The origin's own addresses are on networks of the router: local
+# ones (10.8.0.2, fd08::2) and public ones (198.51.100.2, 2001:db8::2), like a
+# guest network with a prefix of the provider.
 set -eu
 
 work=$(mktemp -d)
@@ -48,7 +51,9 @@ wait_until() { # <seconds> <command...>
 redirects() { api /proxy | grep -q '"transparent":true'; }
 has_rules() { api /proxy | grep -q '"rules":[1-9]'; }
 replaced() { new=$(proxy_pid); [ "$new" != "$1" ] && [ "$new" != 0 ] && redirects; }
-is_direct() { [ "$(fetch 198.51.100.2 1 blocked.example)" = "origin 200" ]; }
+is_direct() { [ "$(fetch 203.0.113.2 1 blocked.example)" = "origin 200" ]; }
+transparent_to() { on router nft list table inet ampulex | grep -q "ip6 daddr $1 return"; }
+not_transparent_to() { ! transparent_to "$1"; }
 start() {
     ip netns exec router "$ampulexd" --config "$work/ampulex/ampulex.toml" --data "$work/data" 2>>"$work/log" &
     supervisor=$!
@@ -85,10 +90,32 @@ on origin ip addr add 198.51.100.2/24 dev eth0
 on router ip -6 addr add 2001:db8::1/64 dev lan-origin nodad
 on origin ip -6 addr add 2001:db8::2/64 dev eth0 nodad
 on router sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+on origin ip addr add 203.0.113.2/32 dev lo
+on origin ip -6 addr add 2001:db8:1::2/128 dev lo nodad
+on router ip route add 203.0.113.2/32 via 198.51.100.2
+on router ip -6 route add 2001:db8:1::2/128 via 2001:db8::2
 
-mkdir "$work/site" "$work/ampulex"
-printf origin > "$work/site/index.html"
-for port in 80 2222; do on origin python3 -m http.server $port --bind :: --directory "$work/site" >/dev/null 2>&1 & done
+mkdir "$work/ampulex"
+# Answers every path with its text, and /host also with the Host header.
+cat > "$work/web.py" <<'PYTHON'
+import http.server, socket, sys
+class Server(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+class Page(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        named = " for " + self.headers["Host"] if self.path == "/host" else ""
+        body = (sys.argv[2] + named).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+if len(sys.argv) > 3:
+    Server.address_family = socket.AF_INET
+    Server((sys.argv[3], int(sys.argv[1])), Page).serve_forever()
+Server(("::", int(sys.argv[1])), Page).serve_forever()
+PYTHON
+on origin python3 "$work/web.py" 80 origin >/dev/null 2>&1 &
+on origin python3 "$work/web.py" 2222 "other port" >/dev/null 2>&1 &
 # Takes QUIC datagrams, so that only the router can reject one.
 on origin python3 -c 'import socket,time
 sockets = [socket.socket(f, socket.SOCK_DGRAM) for f in (socket.AF_INET, socket.AF_INET6)]
@@ -128,18 +155,21 @@ wait_until 10 is_direct || { echo "FAILED: the simulated network does not work";
 start
 
 echo "# filtering"
-check "IPv4: allowed host" "origin 200" "$(fetch 198.51.100.2 3 good.example)"
-check "IPv6: allowed host" "origin 200" "$(fetch '[2001:db8::2]' 3 good.example)"
-check "IPv4: blocked host" 403 "$(fetch 198.51.100.2 3 blocked.example | tail -c 3)"
-check "IPv6: blocked host" 403 "$(fetch '[2001:db8::2]' 3 blocked.example | tail -c 3)"
+check "IPv4: allowed host" "origin 200" "$(fetch 203.0.113.2 3 good.example)"
+check "IPv6: allowed host" "origin 200" "$(fetch '[2001:db8:1::2]' 3 good.example)"
+check "IPv4: blocked host" 403 "$(fetch 203.0.113.2 3 blocked.example | tail -c 3)"
+check "IPv6: blocked host" 403 "$(fetch '[2001:db8:1::2]' 3 blocked.example | tail -c 3)"
 on client ip addr add 10.9.0.3/24 dev eth0
 check "IPv4: other local networks are left alone" "origin 200" "$(fetch 10.8.0.2 3 blocked.example)"
 check "IPv6: other local networks are left alone" "origin 200" "$(fetch '[fd08::2]' 3 blocked.example)"
-check "IPv4: other ports work" origin "$(on client curl -s -m 3 http://198.51.100.2:2222/)"
-check "IPv6: other ports work" origin "$(on client curl -s -m 3 'http://[2001:db8::2]:2222/')"
-check "ping works" yes "$(on client ping -c 1 -W 2 198.51.100.2 >/dev/null && echo yes)"
+check "IPv4: other ports work" "other port" "$(on client curl -s -m 3 http://203.0.113.2:2222/)"
+check "IPv6: other ports work" "other port" "$(on client curl -s -m 3 'http://[2001:db8:1::2]:2222/')"
+asked() { on client curl -s -m 3 -H 'Host: good.example:2222' "http://$1/host"; }
+check "IPv4: the Host header chooses no other port" "origin for good.example:2222" "$(asked 203.0.113.2)"
+check "IPv6: the Host header chooses no other port" "origin for good.example:2222" "$(asked '[2001:db8:1::2]')"
+check "ping works" yes "$(on client ping -c 1 -W 2 203.0.113.2 >/dev/null && echo yes)"
 check "a device with level dns is not redirected" "origin 200" \
-    "$(on client curl -s -m 3 --interface 10.9.0.3 -w ' %{http_code}' --resolve blocked.example:80:198.51.100.2 http://blocked.example/)"
+    "$(on client curl -s -m 3 --interface 10.9.0.3 -w ' %{http_code}' --resolve blocked.example:80:203.0.113.2 http://blocked.example/)"
 quic() { # A rejected datagram makes the next send fail at once.
     on client python3 -c 'import socket,sys,time
 s = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET, socket.SOCK_DGRAM)
@@ -148,10 +178,124 @@ s.send(b"x"); time.sleep(0.3)
 try: s.send(b"x"); print("sent")
 except ConnectionRefusedError: print("rejected")' "$1"
 }
-check "IPv4: QUIC is rejected" rejected "$(quic 198.51.100.2)"
-check "IPv6: QUIC is rejected" rejected "$(quic 2001:db8::2)"
+check "IPv4: QUIC is rejected" rejected "$(quic 203.0.113.2)"
+check "IPv6: QUIC is rejected" rejected "$(quic 2001:db8:1::2)"
 check "IPv4: QUIC to other local networks is left alone" sent "$(quic 10.8.0.2)"
 check "IPv6: QUIC to other local networks is left alone" sent "$(quic fd08::2)"
+
+echo "# IPv4 addresses written as IPv6"
+# The client sends what connects to 2001:db8:1::2 to another address instead,
+# as a program with raw sockets could.
+mapped() { # <IPv4 address>
+    on client nft -f - <<NFT
+table ip6 mapped
+delete table ip6 mapped
+table ip6 mapped {
+  chain out {
+    type filter hook output priority 0;
+    ip6 daddr 2001:db8:1::2 tcp dport 80 ip6 daddr set ::ffff:$1
+  }
+  chain in {
+    type filter hook input priority 0;
+    ip6 saddr ::ffff:$1 tcp sport 80 ip6 saddr set 2001:db8:1::2
+  }
+}
+NFT
+    fetch '[2001:db8:1::2]' 3 good.example | tail -c 5
+}
+on router ip addr add 192.0.2.77/32 dev lo
+on origin ip addr add 100.101.102.103/32 dev lo
+on router ip route add 100.101.102.103/32 via 198.51.100.2
+ip netns exec router python3 "$work/web.py" 80 loopback 127.0.0.1 >/dev/null 2>&1 &
+loopback_server=$!
+ip netns exec router python3 "$work/web.py" 80 router 192.0.2.77 >/dev/null 2>&1 &
+router_server=$!
+on router nft -f - <<'NFT'
+table inet seen {
+  chain packets {
+    type filter hook prerouting priority -300;
+    ip6 daddr ::ffff:0:0/96 counter
+  }
+}
+NFT
+# The rules of the router: nobody there is for this client.
+on router nft -f - <<'NFT'
+table inet guard {
+  chain input { type filter hook input priority filter; iifname "lan-client" ip daddr 192.0.2.77 tcp dport 80 reject; }
+  chain forward { type filter hook forward priority filter; ip daddr 100.101.102.103 tcp dport 80 reject; }
+}
+NFT
+check "a server for this machine alone stays there" none "$(mapped 0.0.0.0)"
+check "what the router forbids on its own address stays forbidden" none "$(mapped 192.0.2.77)"
+check "what the router forbids behind it stays forbidden" none "$(mapped 100.101.102.103)"
+check "such packets reach the router" yes \
+    "$(on router nft list table inet seen | grep -q 'packets [1-9]' && echo yes)"
+# Should the rules of Ampulex ever redirect one, the proxy refuses it itself.
+on router nft -f - <<'NFT'
+table inet stray {
+  chain connections {
+    type nat hook prerouting priority dstnat + 10; policy accept;
+    ip6 daddr ::ffff:0:0/96 tcp dport 80 redirect to :8443
+    ip daddr 192.0.2.77 tcp dport 80 redirect to :8443
+  }
+}
+NFT
+check "the proxy refuses a mapped destination" none "$(mapped 0.0.0.0)"
+on client nft delete table ip6 mapped
+check "the proxy refuses the router's own address" none "$(fetch 192.0.2.77 3 good.example | tail -c 5)"
+on router nft delete table inet stray
+on router nft delete table inet guard
+on router nft delete table inet seen
+kill "$loopback_server" "$router_server"
+by_proxy() { on client curl -s -m 5 -x "http://$1:8080" -w ' %{http_code}' "http://$2/" 2>/dev/null | tail -c 3; }
+check "the explicit proxy does not reach Tailscale's addresses" 502 "$(by_proxy 10.9.0.1 100.101.102.103)"
+
+echo "# networks of the router with public addresses"
+check "IPv4: they are left alone" "origin 200" "$(fetch 198.51.100.2 3 blocked.example)"
+check "IPv6: they are left alone" "origin 200" "$(fetch '[2001:db8::2]' 3 blocked.example)"
+check "IPv4: QUIC to them is left alone" sent "$(quic 198.51.100.2)"
+check "IPv6: QUIC to them is left alone" sent "$(quic 2001:db8::2)"
+on router nft -f - <<'NFT'
+table inet guard {
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+    ip daddr 198.51.100.2 tcp dport 80 reject
+    ip6 daddr 2001:db8::2 tcp dport 80 reject
+  }
+}
+NFT
+check "IPv4: what the router forbids there stays forbidden" none "$(fetch 198.51.100.2 3 good.example | tail -c 5)"
+check "IPv6: what the router forbids there stays forbidden" none "$(fetch '[2001:db8::2]' 3 good.example | tail -c 5)"
+on router nft delete table inet guard
+# Should the rules of Ampulex ever miss one, the proxy refuses it itself.
+on router nft -f - <<'NFT'
+table inet stray {
+  chain connections {
+    type nat hook prerouting priority dstnat + 10; policy accept;
+    ip6 daddr 2001:db8::2 tcp dport 80 redirect to :8443
+  }
+}
+NFT
+check "the proxy refuses them as well" none "$(fetch '[2001:db8::2]' 3 good.example | tail -c 5)"
+on router nft delete table inet stray
+check "IPv4: the explicit proxy does not reach them from another network" 502 "$(by_proxy 10.9.0.1 198.51.100.2)"
+check "IPv6: the explicit proxy does not reach them from another network" 502 "$(by_proxy '[fd09::1]' '[2001:db8::2]')"
+check "IPv6: the explicit proxy reaches what is farther away" 200 "$(by_proxy '[fd09::1]' '[2001:db8:1::2]')"
+# Another change comes just before, as when an interface starts.
+on router ip addr add 198.51.100.77/32 dev lan-origin
+sleep 0.05
+on router ip -6 addr add 2001:db8:2::1/64 dev lan-origin nodad
+on origin ip -6 addr add 2001:db8:2::2/64 dev eth0 nodad
+added=$(date +%s%N)
+check "the rules follow a new address" yes "$(wait_until 20 transparent_to 2001:db8:2::/64 && echo yes)"
+# Listeners wait half a second for addresses to settle, the rules do not.
+waited=$((($(date +%s%N) - added) / 1000000))
+check "the rules follow at once (took $waited ms)" yes "$([ "$waited" -lt 450 ] && echo yes)"
+check "a network that appeared is left alone" "origin 200" "$(fetch '[2001:db8:2::2]' 3 blocked.example)"
+on router ip addr del 198.51.100.77/32 dev lan-origin
+on router ip -6 addr del 2001:db8:2::1/64 dev lan-origin
+on origin ip -6 addr del 2001:db8:2::2/64 dev eth0
+check "the rules follow a removed address" yes "$(wait_until 20 not_transparent_to 2001:db8:2::/64 && echo yes)"
 
 echo "# privileges"
 core=$(pgrep -f -- --supervised | head -1)
@@ -195,7 +339,12 @@ kill -STOP "$proxy"
 measure "frozen proxy"
 check "the frozen proxy is replaced" yes "$(wait_until 40 replaced "$proxy" && echo yes)"
 kill -STOP "$core"
+# Redirected while the rules are still there, and then nobody decides.
+fetch 203.0.113.2 15 blocked.example > "$work/unanswered" &
+unanswered=$!
 measure "frozen core"
+wait "$unanswered"
+check "without an answer of the core nothing is reached" 503 "$(tail -c 3 "$work/unanswered")"
 kill -CONT "$core"
 wait_until 40 redirects || true
 kill -KILL "$supervisor"
@@ -206,12 +355,12 @@ check "children end with the supervisor" "" "$(ip netns pids router)"
 echo "# leftovers"
 check "expired rules may remain until the next start" yes "$(on router nft list tables | grep -q ampulex && echo yes)"
 start
-check "it works again" 403 "$(fetch 198.51.100.2 3 blocked.example | tail -c 3)"
+check "it works again" 403 "$(fetch 203.0.113.2 3 blocked.example | tail -c 3)"
 kill -TERM "$supervisor"
 wait "$supervisor" || check "a clean exit" 0 $?
 check "no rule is left" "" "$(on router nft list tables)"
 check "no process is left" "" "$(ip netns pids router)"
-check "traffic flows directly" "origin 200" "$(fetch 198.51.100.2 3 blocked.example)"
+check "traffic flows directly" "origin 200" "$(fetch 203.0.113.2 3 blocked.example)"
 
 [ "$failures" -eq 0 ] || { echo "$failures checks failed"; tail -20 "$work/log"; exit 1; }
 echo "all checks passed"

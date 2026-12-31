@@ -35,7 +35,7 @@ pub fn is_internal(ip: IpAddr) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Cidr {
     pub address: IpAddr,
     pub prefix: u8,
@@ -46,6 +46,22 @@ impl Cidr {
         let address = canonical(address);
         let prefix = if address.is_ipv4() { 32 } else { 128 };
         Self { address, prefix }
+    }
+
+    /// The same network, written without the bits of one host in it.
+    pub fn network(self) -> Self {
+        let zeros = |bits: u32| bits - u32::from(self.prefix).min(bits);
+        let address = match self.address {
+            IpAddr::V4(v4) => {
+                let mask = u32::MAX.checked_shl(zeros(32)).unwrap_or(0);
+                Ipv4Addr::from(u32::from(v4) & mask).into()
+            }
+            IpAddr::V6(v6) => {
+                let mask = u128::MAX.checked_shl(zeros(128)).unwrap_or(0);
+                Ipv6Addr::from(u128::from(v6) & mask).into()
+            }
+        };
+        Self { address, ..self }
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -338,6 +354,20 @@ mod tests {
             "64:ff9b::9.9.9.9",
         ] {
             assert!(!is_internal(ip.parse().unwrap()), "{ip} is internal | expected: public");
+        }
+    }
+
+    #[test]
+    fn a_network_is_written_without_host_bits() {
+        for (text, expected) in [
+            ("192.168.1.77/24", "192.168.1.0/24"),
+            ("2001:db8:0:1:aaaa::5/64", "2001:db8:0:1::/64"),
+            ("203.0.113.7", "203.0.113.7/32"),
+            ("203.0.113.7/0", "0.0.0.0/0"),
+            ("2001:db8::1/0", "::/0"),
+        ] {
+            let network = text.parse::<Cidr>().unwrap().network().to_string();
+            assert_eq!(network, expected, "{text}");
         }
     }
 

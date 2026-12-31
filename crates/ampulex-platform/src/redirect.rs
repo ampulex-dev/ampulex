@@ -7,10 +7,18 @@ use tokio::net::TcpStream;
 /// system has no redirection.
 pub fn original_destination(stream: &TcpStream) -> Option<SocketAddr> {
     let original = imp::original_destination(stream)?;
-    let original = SocketAddr::new(original.ip().to_canonical(), original.port());
-    let local = stream.local_addr().ok()?;
+    redirected_from(original, stream.local_addr().ok()?)
+}
+
+/// The destination `original` of a connection that arrived at `local`, unless
+/// nothing was redirected or there is no such destination.
+fn redirected_from(original: SocketAddr, local: SocketAddr) -> Option<SocketAddr> {
+    let canonical = |address: SocketAddr| SocketAddr::new(address.ip().to_canonical(), address.port());
+    let (original, local) = (canonical(original), canonical(local));
     // Without this check, a direct connection would make the proxy call itself.
-    (original != SocketAddr::new(local.ip().to_canonical(), local.port())).then_some(original)
+    // Redirection keeps the family, so an IPv4 destination of an IPv6 connection
+    // is one that the client wrote into its packets.
+    (original != local && original.is_ipv4() == local.is_ipv4()).then_some(original)
 }
 
 #[cfg(target_os = "linux")]
@@ -31,5 +39,28 @@ mod imp {
 mod imp {
     pub fn original_destination(_: &tokio::net::TcpStream) -> Option<std::net::SocketAddr> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_redirected_connection_has_another_destination() {
+        for (original, local, expected) in [
+            ("203.0.113.9:80", "192.168.1.1:8443", Some("203.0.113.9:80")),
+            ("[::ffff:203.0.113.9]:80", "[::ffff:192.168.1.1]:8443", Some("203.0.113.9:80")),
+            ("[2001:db8::9]:443", "[2001:db8::1]:8443", Some("[2001:db8::9]:443")),
+            // Made directly.
+            ("192.168.1.1:8443", "[::ffff:192.168.1.1]:8443", None),
+            // An IPv6 packet to an IPv4 address.
+            ("[::ffff:127.0.0.1]:80", "[2001:db8::1]:8443", None),
+            ("[::ffff:203.0.113.9]:80", "[fd00::1]:8443", None),
+        ] {
+            let found = redirected_from(original.parse().unwrap(), local.parse().unwrap());
+            let expected = expected.map(|address| address.parse().unwrap());
+            assert_eq!(found, expected, "to {original}, arrived at {local}");
+        }
     }
 }

@@ -19,7 +19,8 @@ the proxy tries again every 15 seconds.
 The automatic configuration sends names in `dns.local_names` and `dns.record`, and addresses of private networks, past
 the proxy, which connects neither to this server nor to other private networks. It holds those names only when it is
 asked for under an address, a name without dots or one of those names, so a website that leads its own name to this
-server (DNS rebinding) cannot read them.
+server (DNS rebinding) cannot read them. For names that lead to Tailscale addresses, add the suffix, such as `ts.net`, to
+`dns.local_names` with a `[[dns.route]]` to the server that knows them.
 
 Inspection means that this server can read the HTTPS traffic of that device. Banks, health, government and update services
 are left out by default; add your own under **Never inspect**.
@@ -73,6 +74,12 @@ you decide whether to replace the CA.
 - **Remove it completely:** turn off the proxy, delete the certificate from each device as the enrollment page describes,
   and delete `/var/lib/ampulex-proxy`.
 
+## Ports
+
+The explicit proxy opens whatever port of a public address a client asks for, and connects from this server, past the
+rules for forwarded traffic. When your firewall allows a network only some ports, such as 80 and 443 for guests, close the
+proxy's port (8080) to that network.
+
 ## Rules
 
 The proxy uses the enabled block lists and your own rules, in AdBlock syntax. DNS lists contain mostly domains, so add a
@@ -109,9 +116,19 @@ interfaces = ["br-lan"]
 
 `ampulexd` has to start as root. TCP ports 80 and 443 of devices above level `dns` go to the proxy, and QUIC is rejected for
 them. Devices without the certificate work at level `connection`: Ampulex reads only the server name. Other protocols than
-HTTP and TLS on these ports are forwarded, also those in which the server speaks first. Traffic to private
-networks is never redirected, and QUIC to them is not rejected, so your firewall rules between networks keep working. An
-explicit proxy, too, connects to private addresses only in the client's own network.
+HTTP and TLS on these ports are forwarded, also those in which the server speaks first. A redirected request goes to
+port 80, whatever port its `Host` header names.
+
+The proxy connects from the router itself, past the rules for forwarded traffic. So traffic to private networks and to the
+networks of the router's interfaces, also those with public addresses such as an IPv6 guest network, is never redirected,
+and QUIC to them is not rejected: your firewall rules between networks keep working. This follows the addresses as they
+change. An explicit proxy, too, connects to such addresses only in the client's own network. That is judged by addresses:
+a device that reaches the proxy by IPv4 cannot reach a public IPv6 address of the local network through it.
+
+A public network behind another router is not attached to this one, so it counts as the internet.
+
+A connection that the daemon does not decide on within 10 seconds is closed. The redirection ends after a few seconds
+without the daemon, so later connections go directly.
 
 All rules are in the nftables table `inet ampulex` and depend on an entry that expires after five seconds unless Ampulex
 renews it. If the proxy or the daemon dies or freezes, traffic flows directly again in less than ten seconds. Stopping the

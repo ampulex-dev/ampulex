@@ -9,7 +9,7 @@ use crate::{
     state::{Held, Shared, Slot},
 };
 use ampulex_platform::activity::Watched;
-use ampulex_protocol::net::{canonical, is_private};
+use ampulex_protocol::net::{Cidr, canonical, is_internal};
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::Incoming,
@@ -69,7 +69,7 @@ impl Context {
         self.held.slot.unfiltered
     }
 
-    async fn ask(&self, host: &str, resolve: bool, secure: bool) -> Decision {
+    async fn ask(&self, host: &str, resolve: bool, secure: bool) -> Option<Decision> {
         self.shared.link.ask(self.client, host, resolve, !self.unfiltered(), secure).await
     }
 
@@ -88,6 +88,12 @@ fn split_authority(authority: &str, default_port: u16) -> Option<(String, u16)> 
     let uri: Uri = format!("http://{authority}/").parse().ok()?;
     let host = uri.host()?.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
     (!host.is_empty()).then(|| (host, uri.port_u16().unwrap_or(default_port)))
+}
+
+/// The answer to a request that the core said nothing about.
+fn unanswered(host: &str) -> Response<Body> {
+    let text = format!("{host} cannot be checked, because the filter does not answer");
+    message(StatusCode::SERVICE_UNAVAILABLE, &text)
 }
 
 /// Serves a client that knows about the proxy.
@@ -130,7 +136,7 @@ async fn connect(context: Context, request: Request<Incoming>) -> Response<Body>
     let Some((host, port)) = request.uri().authority().and_then(|a| split_authority(a.as_str(), 443)) else {
         return message(StatusCode::BAD_REQUEST, "The address of the tunnel is not valid");
     };
-    let decision = context.ask(&host, true, true).await;
+    let Some(decision) = context.ask(&host, true, true).await else { return unanswered(&host) };
     if decision.action == Action::Block {
         context.count(Action::Block);
         return message(StatusCode::FORBIDDEN, &format!("{host} is blocked"));
@@ -159,11 +165,45 @@ async fn upgrade(context: Context, client: OnUpgrade, host: String, port: u16, d
 /// Serves a connection that the firewall redirected here.
 pub async fn transparent(shared: Arc<Shared>, stream: TcpStream, peer: SocketAddr, slot: Slot) {
     let Some(target) = ampulex_platform::redirect::original_destination(&stream) else { return };
-    // The firewall rules leave local networks alone. Connecting to them from
-    // here would bypass what the router forbids between its networks.
-    if is_private(target.ip()) {
+    // The firewall rules leave these alone, so this is the second line of
+    // defence.
+    let client = canonical(peer.ip());
+    // The settings are only borrowed here, not for as long as the connection.
+    let is_refused =
+        is_for_the_router(client, target.ip(), shared.on_link(), &shared.settings.load().own_addresses);
+    if is_refused {
         return;
     }
+    redirected(shared, stream, peer, slot, target).await;
+}
+
+/// Whether the proxy must not connect `client` to `ip`: connecting from here
+/// would bypass what the router forbids between its networks, or reach the
+/// router itself. So internal addresses, this machine's own, multicast, and
+/// those of another attached network, also public ones.
+fn is_for_the_router(
+    client: IpAddr,
+    ip: IpAddr,
+    on_link: impl Iterator<Item = Cidr>,
+    own: &[IpAddr],
+) -> bool {
+    let ip = canonical(ip);
+    let (mut is_attached, mut is_neighbor) = (false, false);
+    for network in on_link.filter(|network| network.contains(ip)) {
+        is_attached = true;
+        is_neighbor |= network.contains(client);
+    }
+    is_internal(ip) || ip.is_multicast() || own.contains(&ip) || (is_attached && !is_neighbor)
+}
+
+/// A redirected connection that was going to `target`.
+async fn redirected(
+    shared: Arc<Shared>,
+    stream: TcpStream,
+    peer: SocketAddr,
+    slot: Slot,
+    target: SocketAddr,
+) {
     let (context, stream) = Context::new(shared, stream, peer, slot);
     let held = context.held.clone();
     let work = pin!(async {
@@ -173,11 +213,17 @@ pub async fn transparent(shared: Arc<Shared>, stream: TcpStream, peer: SocketAdd
             return;
         }
         let Ok((stream, hello)) = hello::peek(stream).await else { return };
-        if hello.is_none() && !context.unfiltered() {
+        if hello.is_some() {
+            // TLS names its host on this port as on any other. Boxed like the
+            // requests below: rare here, and held twice otherwise.
+            let host = target.ip().to_string();
+            let _ = Box::pin(tunnel(&context, stream, &host, 80, None, addresses)).await;
+        } else if context.unfiltered() {
+            let _ = pass(&context, stream, &addresses, 80).await;
+        } else {
             // Boxed for the same reason as `inspect`.
-            return Box::pin(web(context, stream, target.ip())).await;
+            Box::pin(web(context, stream, target.ip())).await;
         }
-        let _ = pass(&context, stream, &addresses, target.port()).await;
     });
     held.run(work).await;
 }
@@ -239,7 +285,8 @@ async fn tunnel(
     let (action, lists) = match decided {
         Some(decision) if name == host => (decision.action, decision.lists),
         _ => {
-            let decision = context.ask(&name, false, true).await;
+            // Without an answer, dropping the stream closes the connection.
+            let Some(decision) = context.ask(&name, false, true).await else { return Ok(()) };
             (decision.action, decision.lists)
         }
     };
@@ -464,7 +511,8 @@ async fn serve_plain(context: Context, stream: Rewind<Watched<TcpStream>>, desti
 }
 
 /// Forwards one unencrypted request. `destination` is where a redirected
-/// connection was going; the Host header cannot send it elsewhere.
+/// connection was going on port 80; the Host header cannot send it elsewhere,
+/// not even to another port.
 async fn plain_request(
     context: &Context,
     plain: &Mutex<Option<PlainHost>>,
@@ -480,12 +528,17 @@ async fn plain_request(
         let Some((host, port)) = split_authority(requested, 80) else {
             return message(StatusCode::BAD_REQUEST, "The host of the request is not valid");
         };
-        let decision = context.ask(&host, destination.is_none(), false).await;
+        let Some(decision) = context.ask(&host, destination.is_none(), false).await else {
+            return unanswered(&host);
+        };
         context.count(decision.action);
         if decision.action == Action::Block {
             return message(StatusCode::FORBIDDEN, &format!("{host} is blocked"));
         }
-        let addresses = destination.map_or(decision.addresses, |ip| vec![ip]);
+        let (addresses, connect_to) = match destination {
+            Some(ip) => (vec![ip], 80),
+            None => (decision.addresses, port),
+        };
         if addresses.is_empty() {
             return message(
                 StatusCode::BAD_GATEWAY,
@@ -504,7 +557,7 @@ async fn plain_request(
                 inspect: decision.action == Action::Inspect,
                 lists: decision.lists,
             },
-            origin: Origin::new(Target { addresses, port, name: host, alpn: None }),
+            origin: Origin::new(Target { addresses, port: connect_to, name: host, alpn: None }),
         });
     }
     // Origins expect a path, not the absolute URL that proxies get.
@@ -525,6 +578,13 @@ async fn plain_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        in_use::AuthorityInUse,
+        ipc::{MAX_TO_CORE, Settings, read},
+        link::Link,
+        saved::SavedRules,
+    };
+    use ampulex_protocol::config::OverLimit;
 
     /// The size of the future that `start` returns, without calling it.
     fn future_size<A, F>(_: impl FnOnce(A) -> F) -> usize {
@@ -559,6 +619,158 @@ mod tests {
         });
         for (what, size, limit) in [("connection", connection, 6144), ("request", request, 1024)] {
             assert!(size < limit, "the future of a {what} has {size} bytes | expected: less than {limit}");
+        }
+    }
+
+    /// What a proxy with these networks would share, and a core that never
+    /// answers.
+    async fn with_a_silent_core(directory: &std::path::Path) -> (Arc<Shared>, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (link, _) = Link::connect(port, "token".into()).await.unwrap();
+        let core = listener.accept().await.unwrap().0;
+        let settings = Settings {
+            name: "Home".into(),
+            explicit: Vec::new(),
+            transparent: Vec::new(),
+            enroll: Vec::new(),
+            enroll_test: Vec::new(),
+            proxy_port: 0,
+            enroll_test_port: 0,
+            allow: vec!["private".into()],
+            on_link: Vec::new(),
+            own_addresses: Vec::new(),
+            max_connections: 16,
+            over_limit: OverLimit::Refuse,
+            body_buffer: 1 << 20,
+            cosmetics: true,
+            scriptlets: true,
+            full_urls: false,
+            local_names: Vec::new(),
+            record_names: Vec::new(),
+        };
+        let authority = AuthorityInUse::open(directory.to_owned(), "Home").unwrap();
+        let saved_rules = SavedRules::new(directory.join("url-rules"));
+        let roots = crate::state::public_roots();
+        let shared = Shared::new(settings, link, authority, saved_rules, roots);
+        (shared, core)
+    }
+
+    /// The first message of a TLS client that wants `name`.
+    fn client_hello(name: &str) -> Vec<u8> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(crate::state::public_roots())
+            .with_no_client_auth();
+        let name = name.to_owned().try_into().unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let mut bytes = Vec::new();
+        client.write_tls(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// Redirected connections have their address before anyone asks the core.
+    #[tokio::test]
+    async fn a_silent_core_lets_no_redirected_connection_through() {
+        let directory = std::env::temp_dir().join(format!("ampulex-proxy-silent-{}", std::process::id()));
+        let (shared, _core) = with_a_silent_core(&directory).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap();
+        let request = format!("GET / HTTP/1.1\r\nhost: blocked.example:{}\r\n\r\n", target.port());
+        // Plain HTTP is answered with an error, a tunnel is closed.
+        for (port, sent, expected) in
+            [(80, request.into_bytes(), "HTTP/1.1 503"), (target.port(), client_hello("blocked.example"), "")]
+        {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            let slot = shared.take_slot(peer.ip()).unwrap();
+            let going_to = SocketAddr::new(target.ip(), port);
+            let served = tokio::spawn(redirected(shared.clone(), stream, peer, slot, going_to));
+            client.write_all(&sent).await.unwrap();
+            let mut answer = [0; 12];
+            tokio::select! {
+                reached = origin.accept() => panic!("port {port}: connected to {reached:?} | expected: no connection"),
+                length = tokio::io::AsyncReadExt::read(&mut client, &mut answer) => {
+                    let answer = String::from_utf8_lossy(&answer[..length.unwrap()]).into_owned();
+                    assert_eq!(answer, expected, "port {port}");
+                }
+            }
+            drop(client);
+            timeout(Duration::from_secs(5), served).await.expect("the connection ends").unwrap();
+        }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// A browser that is asked for `https://host:80/`.
+    #[tokio::test]
+    async fn tls_on_port_80_is_decided_by_its_name() {
+        let directory = std::env::temp_dir().join(format!("ampulex-proxy-tls80-{}", std::process::id()));
+        let (shared, mut core) = with_a_silent_core(&directory).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let slot = shared.take_slot(peer.ip()).unwrap();
+        let target = "127.0.0.1:80".parse().unwrap();
+        let served = tokio::spawn(redirected(shared.clone(), stream, peer, slot, target));
+        client.write_all(&client_hello("blocked.example")).await.unwrap();
+        // The greeting comes first, then what the proxy asks.
+        let question = async {
+            loop {
+                if let ToCore::Ask { id, host, secure, .. } = read(&mut core, MAX_TO_CORE).await.unwrap() {
+                    return (id, host, secure);
+                }
+            }
+        };
+        let asked = timeout(Duration::from_secs(5), question).await;
+        let (id, host, secure) = asked.expect("a question to the core | expected: one for blocked.example");
+        assert_eq!((host.as_str(), secure), ("blocked.example", true));
+        shared.link.answer(id, Decision { action: Action::Block, addresses: Vec::new(), lists: None });
+        let mut alert = [0; 7];
+        tokio::io::AsyncReadExt::read_exact(&mut client, &mut alert).await.unwrap();
+        assert_eq!(alert, ACCESS_DENIED, "expected: access denied");
+        drop(client);
+        timeout(Duration::from_secs(5), served).await.expect("the connection ends").unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn other_networks_are_left_to_the_router() {
+        let on_link: Vec<Cidr> =
+            ["192.168.1.0/24", "2001:db8:0:1::/64", "2001:db8:0:2::/64", "203.0.113.0/24"]
+                .map(|network| network.parse().unwrap())
+                .into();
+        for (client, ip, expected) in [
+            ("2001:db8:0:2::5", "2001:db8:0:1::10", true),
+            ("192.168.1.5", "203.0.113.9", true),
+            ("192.168.1.5", "::ffff:203.0.113.9", true),
+            ("2001:db8:0:1::5", "2001:db8:0:1::10", false),
+            ("192.168.1.5", "192.168.1.10", true),
+            ("192.168.1.5", "10.0.0.1", true),
+            ("192.168.1.5", "198.51.100.2", false),
+            ("2001:db8:0:1::5", "2001:db8:9::1", false),
+            // Unspecified leads to this machine, also written as IPv6.
+            ("192.168.1.5", "0.0.0.0", true),
+            ("2001:db8:0:1::5", "::ffff:0.0.0.0", true),
+            ("2001:db8:0:1::5", "::", true),
+            ("192.168.1.5", "224.0.0.1", true),
+            ("2001:db8:0:1::5", "ff02::1", true),
+            // Tailscale, and private addresses behind NAT64.
+            ("192.168.1.5", "100.101.102.103", true),
+            ("2001:db8:0:1::5", "64:ff9b::10.0.0.1", true),
+            ("2001:db8:0:1::5", "64:ff9b::198.51.100.2", false),
+            // This machine's own, which no network names.
+            ("192.168.1.5", "192.0.2.77", true),
+            ("192.168.1.5", "::ffff:192.0.2.77", true),
+            ("2001:db8:0:1::5", "2001:db8:7::7", true),
+        ] {
+            let own: [IpAddr; 2] = ["192.0.2.77", "2001:db8:7::7"].map(|a| a.parse().unwrap());
+            let ip_address = ip.parse().unwrap();
+            let client_address = client.parse().unwrap();
+            let found = is_for_the_router(client_address, ip_address, on_link.iter().copied(), &own);
+            assert_eq!(found, expected, "client {client} to {ip}: left to the router | expected: {expected}");
         }
     }
 

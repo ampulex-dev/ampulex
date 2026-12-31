@@ -528,7 +528,27 @@ impl App {
             loop {
                 tokio::select! {
                     _ = ticks.tick() => {}
-                    () = changes.changed() => tokio::time::sleep(INTERFACE_SETTLE).await,
+                    () = changes.changed() => {
+                        // The proxy hears of each change at once: a network that
+                        // appeared is open until it knows it, and one rarely
+                        // comes alone. Listeners wait until the addresses have
+                        // settled.
+                        let settled = tokio::time::Instant::now() + INTERFACE_SETTLE;
+                        loop {
+                            {
+                                let _services = app.services.lock().await;
+                                if let Ok(addresses) = interfaces::addresses() {
+                                    app.proxy.configure_networks(&app.settings(), &addresses);
+                                }
+                            }
+                            tokio::select! {
+                                // First, so that changes without end do not hold up the listeners.
+                                biased;
+                                () = tokio::time::sleep_until(settled) => break,
+                                () = changes.changed() => {}
+                            }
+                        }
+                    }
                 }
                 let mut services = app.services.lock().await;
                 let config = app.settings();

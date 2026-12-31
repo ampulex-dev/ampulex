@@ -99,8 +99,10 @@ pub fn on_link(addresses: &[InterfaceAddress]) -> Vec<Cidr> {
     let max = |a: &InterfaceAddress| if a.address.is_ipv4() { 32 } else { 128 };
     let mut networks: Vec<_> = networks
         .filter(|a| a.prefix > 0 && a.prefix < max(a))
-        .map(|a| Cidr { address: a.address, prefix: a.prefix })
+        // Temporary IPv6 addresses change, their networks do not.
+        .map(|a| Cidr { address: a.address, prefix: a.prefix }.network())
         .collect();
+    networks.sort_unstable();
     networks.dedup();
     networks
 }
@@ -225,10 +227,12 @@ mod tests {
             address("lo", "127.0.0.1", 8),
             address("eth0", "192.168.1.5", 24),
             address("eth0", "2001:db8::5", 64),
+            address("wlan0", "192.168.1.6", 24),
+            address("eth0", "2001:db8::aaaa:5", 64),
             address("ppp0", "100.64.0.9", 32),
         ]);
         let networks: Vec<_> = networks.iter().map(ToString::to_string).collect();
-        assert_eq!(networks, ["192.168.1.5/24", "2001:db8::5/64"]);
+        assert_eq!(networks, ["192.168.1.0/24", "2001:db8::/64"], "expected: each network once");
     }
 
     #[test]

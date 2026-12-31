@@ -7,8 +7,10 @@ function FindProxyForURL(url, host) {
     isPlainHostName(host) ||
     shExpMatch(host, '*.local') ||
     shExpMatch(host, '*.lan') ||
-    // Only of addresses: names such as 10.ads.example are public.
-    (/^\d+\.\d+\.\d+\.\d+$/.test(host) && /^(127|10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(host)) ||
+    // Only of addresses: names such as 10.ads.example are public. Those from
+    // 100.64 to 100.127 are of Tailscale, or of the provider.
+    (/^\d+\.\d+\.\d+\.\d+$/.test(host) &&
+      /^(127|10|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(host)) ||
     host.indexOf(':') >= 0
   )
     return 'DIRECT';
