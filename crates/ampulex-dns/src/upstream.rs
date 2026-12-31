@@ -132,9 +132,7 @@ fn check_probe(raw: &[u8], query: &Query) -> Result<(), String> {
         Judgement::Accept(_) => Ok(()),
         Judgement::Servfail(_) => Err("answered SERVFAIL".into()),
         Judgement::Bogus => Err("answered that DNSSEC validation failed".into()),
-        Judgement::Reject(error) if error == crate::wire::code_name(rcode::REFUSED) => {
-            Err("reachable, but does not resolve public names (answered REFUSED)".into())
-        }
+        Judgement::Refused => Err("reachable, but does not resolve public names (answered REFUSED)".into()),
         Judgement::Reject(error) => Err(format!("answered {error}")),
     }
 }
@@ -232,6 +230,8 @@ enum Judgement {
     Accept(Answer),
     Servfail(Answer),
     Bogus,
+    Refused,
+    /// No answer for another reason.
     Reject(String),
 }
 
@@ -242,6 +242,7 @@ fn judge(raw: &[u8], query: &Query, limits: TtlLimits) -> Judgement {
         Ok(answer) => match answer.code {
             rcode::NOERROR | rcode::NXDOMAIN => Judgement::Accept(answer),
             rcode::SERVFAIL => Judgement::Servfail(answer),
+            rcode::REFUSED => Judgement::Refused,
             code => Judgement::Reject(crate::wire::code_name(code).into()),
         },
     }
@@ -488,6 +489,7 @@ impl Upstreams {
                     servfail.get_or_insert(Resolved { answer, upstream: upstream.url.clone() });
                     continue;
                 }
+                Ok(Judgement::Refused) => "REFUSED".into(),
                 Ok(Judgement::Reject(error)) => error,
                 Err(error) => error.0,
             };
@@ -590,6 +592,7 @@ fn finish_in_background(attempts: Vec<Attempt>, query: &Arc<Query>, deadline: In
                         return upstream.record(Outcome::Success { latency_us: micros(started) });
                     }
                     Judgement::Servfail(_) | Judgement::Bogus => return upstream.record(Outcome::Servfail),
+                    Judgement::Refused => "REFUSED".into(),
                     Judgement::Reject(error) => error,
                 },
                 Ok(Err(error)) => error.0,
