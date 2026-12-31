@@ -425,6 +425,10 @@ blocking = true
 lists = ["adguard-dns"]        # without this line: all lists; []: none
 block = ["video.example"]
 allow = ["school.example"]
+block_mode = "nxdomain"        # these four: without the line, as for the network
+block_ipv6 = true
+block_private_relay = false
+log_queries = "off"
 
 [[device]]
 id = "tablet"
@@ -433,6 +437,11 @@ match = ["192.168.1.40", "aa:bb:cc:dd:ee:ff"]
 policy = "kids"
 level = "connection"           # dns, connection or inspect
 ```
+
+Four settings of a policy take the place of one for the network, for its devices only: `block_mode` of `dns.block.mode`,
+`block_ipv6` of `dns.block_ipv6`, `block_private_relay` of `dns.block_private_relay` and `log_queries` of `log.queries`.
+They count for connections of the proxy, too. Addresses for the mode `address` and the TTL of blocked answers are always
+those in `[dns.block]`. Without blocking (`blocking = false`), the other settings still apply.
 
 A policy named `default` applies to every device without one. Networks are valid in `match`, but not for `inspect`. A device
 matched by MAC address is recognized on a new address within about a second of its first query there.
@@ -503,7 +512,7 @@ is a configuration file already. The one of the OpenWrt package contains the min
 
 ## Query log
 
-`log.queries` is `all`, `blocked` or `off`. Names in `log.exclude` and their subdomains never get an entry, neither for
+`log.queries` is `all`, `blocked` or `off`, and a policy can have its own `log_queries`. Names in `log.exclude` and their subdomains never get an entry, neither for
 DNS queries nor for connections of the proxy, which can also have an address instead of a name. If another name is
 blocked because it is an alias of such a name, its entry has no rule. Counters and the chart still count them, but a
 restart restores the chart from the log, which lacks them, so it is then lower for the time before. Entries
@@ -515,7 +524,8 @@ before this was turned on or lowered when their newest entry is too old. Clearin
 entry that came while the clock was ahead counts as new until then, and so do later ones.
 
 The log and the statistics are there again after a restart only with `limits.log_disk` set, and the chart only if
-`log.queries` is `all`.
+every device has all its queries in the log: with `log.queries` or the `log_queries` of a policy in use at `blocked` or
+`off`, the counts for the time before would be too low.
 
 `log.anonymize` stores the network of a client instead of its address and device.
 

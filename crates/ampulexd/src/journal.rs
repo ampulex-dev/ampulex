@@ -16,7 +16,7 @@ use ampulex_platform::lock;
 use ampulex_protocol::api::Reason;
 use ampulex_protocol::{
     api::{Bucket, Counters, Outcome, QueryEntry, QueryPage, Stats},
-    config::{Config, LogMode},
+    config::{Config, DEFAULT_POLICY, LogMode},
     net::Cidr,
 };
 #[cfg(feature = "proxy")]
@@ -54,6 +54,8 @@ pub fn unix_seconds() -> u64 {
 pub struct ProxyEntry {
     pub client: IpAddr,
     pub device: Option<String>,
+    /// What the log is for the client.
+    pub mode: LogMode,
     pub host: String,
     pub kind: ProxyKind,
     pub outcome: Outcome,
@@ -102,11 +104,22 @@ impl Age {
 }
 
 struct Settings {
-    mode: LogMode,
+    /// Whether every query has an entry, unless its name is excluded.
+    is_complete: bool,
     /// Lowercase, without a trailing dot. Addresses as the proxy reports them.
     exclude: HashSet<String>,
     anonymize: bool,
     age: Age,
+}
+
+/// Whether the log gets an entry for each query, whoever asks.
+fn logs_everything(config: &Config) -> bool {
+    let is_used =
+        |name: &str| name == DEFAULT_POLICY || config.device.iter().any(|device| device.policy == name);
+    let has_all = |own: Option<LogMode>| own.unwrap_or(config.log.queries) == LogMode::All;
+    let has_default = config.policy.iter().any(|policy| policy.name == DEFAULT_POLICY);
+    (has_default || has_all(None))
+        && config.policy.iter().all(|policy| !is_used(&policy.name) || has_all(policy.log_queries))
 }
 
 impl Settings {
@@ -117,12 +130,13 @@ impl Settings {
             Err(_) => ampulex_policy::normalize_host(name),
         };
         let exclude = log.exclude.iter().map(normalize).collect();
-        Self { mode: log.queries, exclude, anonymize: log.anonymize, age: Age::of_days(log.keep_days) }
+        let is_complete = logs_everything(config);
+        Self { is_complete, exclude, anonymize: log.anonymize, age: Age::of_days(log.keep_days) }
     }
 
-    /// Whether a query or connection gets an entry.
-    fn wants(&self, outcome: Outcome, name: &str) -> bool {
-        let is_wanted = match self.mode {
+    /// Whether a query or connection of a device with this `mode` gets an entry.
+    fn wants(&self, mode: LogMode, outcome: Outcome, name: &str) -> bool {
+        let is_wanted = match mode {
             LogMode::All => true,
             LogMode::Blocked => outcome == Outcome::Blocked,
             LogMode::Off => false,
@@ -252,7 +266,7 @@ impl Journal {
 
     #[cfg(feature = "proxy")]
     pub fn proxy(&self, event: ProxyEntry) {
-        if !lock(&self.settings).wants(event.outcome, &event.host) {
+        if !lock(&self.settings).wants(event.mode, event.outcome, &event.host) {
             return;
         }
         self.store(Entry {
@@ -329,7 +343,7 @@ impl Journal {
             (recent.limit(), recent.age)
         };
         // A log of some queries only cannot tell how many there were.
-        let has_counts = lock(&self.settings).mode == LogMode::All;
+        let has_counts = lock(&self.settings).is_complete;
         let cutoff = age.cutoff(now);
         // A clock that is behind at the start, as without a battery, would
         // otherwise leave the entries after its time out of the charts for good.
@@ -492,9 +506,10 @@ impl Observer for Journal {
         self.note_seen(event.client, blocked);
         Minute::count(&mut lock(&self.recent).minutes, unix_seconds() / 60, event.outcome);
         let matched = event.matched.as_str();
+        let mode = event.filter.policy.choices(event.who).log_queries;
         let is_reason_excluded = {
             let settings = lock(&self.settings);
-            if !settings.wants(event.outcome, event.name.as_str()) {
+            if !settings.wants(mode, event.outcome, event.name.as_str()) {
                 return;
             }
             settings.is_excluded(matched)

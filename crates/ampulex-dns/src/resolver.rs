@@ -109,12 +109,11 @@ struct Settings {
     /// Seconds since its expiry in which an address is sent before its refresh.
     stale_first_for: u32,
     prefetch: bool,
+    /// For lookups of the server itself. Clients have the one of their policy.
     block_ipv6: bool,
     keep_browsers_local: bool,
-    block_private_relay: bool,
     rebind_protection: bool,
     rebind_exceptions: HashSet<String>,
-    block_mode: BlockMode,
     block_addresses: Vec<IpAddr>,
     block_ttl: u32,
     records: HashMap<String, LocalRecord>,
@@ -152,10 +151,8 @@ impl Settings {
             prefetch: dns.cache.prefetch,
             block_ipv6: dns.block_ipv6,
             keep_browsers_local: dns.keep_browsers_local,
-            block_private_relay: dns.block_private_relay,
             rebind_protection: dns.rebind_protection,
             rebind_exceptions: dns.rebind_exceptions.iter().map(|n| lower(n)).collect(),
-            block_mode: dns.block.mode,
             block_addresses: dns.block.addresses.iter().filter_map(|a| a.parse().ok()).collect(),
             block_ttl: dns.block.ttl,
             records: HashMap::new(),
@@ -797,6 +794,7 @@ impl Resolver {
     ) -> Step {
         let Asked { request, query, limit, .. } = asked;
         let name = query.name.as_str();
+        let choices = filter.policy.choices(asked.who);
         let mut local = |code: u8, data: LocalData<'_>, ttl: u32| {
             wire::write_local(out, request, query, code, data, ttl, limit);
             self.report(filter, &asked, Outcome::Local, code, None, Verdict::Default, &query.name);
@@ -844,14 +842,14 @@ impl Resolver {
             return local(rcode::NOERROR, LocalData::Name(target), LOCAL_TTL);
         }
         if settings.keep_browsers_local && name == FIREFOX_CANARY
-            || settings.block_private_relay && PRIVATE_RELAY.contains(&name)
+            || choices.block_private_relay && PRIVATE_RELAY.contains(&name)
         {
             return local(rcode::NXDOMAIN, LocalData::Empty, LOCAL_TTL);
         }
         if suffixes(name).any(|suffix| suffix == RESOLVER_INFO) && settings.route(name).is_none() {
             return local(rcode::NOERROR, LocalData::Empty, LOCAL_TTL);
         }
-        if settings.block_ipv6 && query.qtype == qtype::AAAA {
+        if choices.block_ipv6 && query.qtype == qtype::AAAA {
             return local(rcode::NOERROR, LocalData::Empty, LOCAL_TTL);
         }
 
@@ -861,7 +859,7 @@ impl Resolver {
             verdict = Verdict::Default;
         }
         if verdict.is_blocked() {
-            let code = write_blocked(settings, out, request, query, limit);
+            let code = write_blocked(settings, choices.block_mode, out, request, query, limit);
             self.report(filter, &asked, Outcome::Blocked, code, None, verdict, &query.name);
             return Step::Reply;
         }
@@ -1146,7 +1144,8 @@ impl Resolver {
                 );
                 rcode::NOERROR
             } else {
-                write_blocked(settings, out, request, query, *limit)
+                let mode = filter.policy.choices(asked.who).block_mode;
+                write_blocked(settings, mode, out, request, query, *limit)
             };
             return self.report(filter, asked, Outcome::Blocked, code, None, verdict, &matched);
         }
@@ -1160,7 +1159,7 @@ impl Resolver {
                     // The proxy needs a readable server name.
                     ech: is_proxied,
                     // They are addresses like those of an AAAA answer.
-                    ipv6_hints: settings.block_ipv6,
+                    ipv6_hints: filter.policy.choices(asked.who).block_ipv6,
                     // Firefox would try it first and wait 50 ms for nothing.
                     http3: is_proxied && self.is_redirected(asked.client),
                 };
@@ -1273,7 +1272,7 @@ impl Resolver {
             return Err((verdict, name.as_str().into()));
         }
         let settings = self.settings.load_full();
-        let answers = match self.look_up(&settings, name).await {
+        let answers = match self.look_up(&settings, name, filter.policy.choices(who).block_ipv6).await {
             // Like DNS, which answers these itself.
             Found::Record(addresses) => return Ok(addresses),
             Found::Answers(answers) => answers,
@@ -1294,14 +1293,15 @@ impl Resolver {
             return vec![ip];
         }
         let Ok(name) = lower(host).parse::<Name>() else { return Vec::new() };
-        match self.look_up(&self.settings.load_full(), name).await {
+        let settings = self.settings.load_full();
+        match self.look_up(&settings, name, settings.block_ipv6).await {
             Found::Record(addresses) => addresses,
             Found::Answers(answers) => addresses_of(&answers),
         }
     }
 
     /// Finds what a name leads to, for a lookup of the server.
-    async fn look_up(self: &Arc<Self>, settings: &Arc<Settings>, name: Name) -> Found {
+    async fn look_up(self: &Arc<Self>, settings: &Arc<Settings>, name: Name, block_ipv6: bool) -> Found {
         let name = match settings.record(name.as_str()).map(|record| settings.follow(record)) {
             Some(Ok(record)) => return Found::Record(record.addresses.clone()),
             Some(Err(target)) => *target,
@@ -1331,7 +1331,7 @@ impl Resolver {
                 }
             }
         };
-        let v6 = (!settings.block_ipv6).then(|| look_up(qtype::AAAA));
+        let v6 = (!block_ipv6).then(|| look_up(qtype::AAAA));
         let v4 = look_up(qtype::A);
         let has_old_address = v4.has_old_address() || v6.as_ref().is_some_and(Lookup::has_old_address);
         let settle = |lookup: Lookup| {
@@ -1384,9 +1384,16 @@ fn addresses_of([v6, v4]: &[Option<Vec<u8>>; 2]) -> Vec<IpAddr> {
 }
 
 /// Writes the configured kind of block and returns its response code.
-fn write_blocked(settings: &Settings, out: &mut Vec<u8>, request: &[u8], query: &Query, limit: usize) -> u8 {
+fn write_blocked(
+    settings: &Settings,
+    mode: BlockMode,
+    out: &mut Vec<u8>,
+    request: &[u8],
+    query: &Query,
+    limit: usize,
+) -> u8 {
     const NULL: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V6(Ipv6Addr::UNSPECIFIED)];
-    let (code, data) = match settings.block_mode {
+    let (code, data) = match mode {
         BlockMode::Null => (rcode::NOERROR, LocalData::Addresses(&NULL)),
         BlockMode::Address => (rcode::NOERROR, LocalData::Addresses(&settings.block_addresses)),
         BlockMode::Nodata => (rcode::NOERROR, LocalData::Empty),
@@ -2382,6 +2389,63 @@ mod tests {
         let answer = bench.ask("example.com", qtype::AAAA).await;
         assert_eq!((answer.code, answer.addresses().len()), (rcode::NOERROR, 0));
         assert_eq!(bench.main.received(), 0);
+    }
+
+    /// The tablet has every setting other than the network, in one family of
+    /// addresses as in the other. All answers come from one cache.
+    #[tokio::test(start_paused = true)]
+    async fn a_policy_can_answer_its_devices_differently() {
+        // alpn=h2; ipv4hint=9.9.9.9; ipv6hint=2001:db8::1
+        const HINTS: &[u8] = &[
+            0, 1, 0, 0, 1, 0, 3, 2, b'h', b'2', 0, 4, 0, 4, 9, 9, 9, 9, 0, 6, 0, 16, 0x20, 1, 0x0d, 0xb8, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        const IPV6: &[u8] = &[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        const RECORDS: &[(u16, &[u8])] =
+            &[(qtype::A, &[9, 9, 9, 9]), (qtype::AAAA, IPV6), (qtype::HTTPS, HINTS)];
+        // Whether the policy or the network has the settings that take away more.
+        for is_stricter in [true, false] {
+            let bench = bench(|c| {
+                c.dns.block_ipv6 = !is_stricter;
+                c.dns.block_private_relay = !is_stricter;
+                c.dns.block.mode = if is_stricter { BlockMode::Null } else { BlockMode::Nxdomain };
+                c.policy = vec![ampulex_protocol::config::PolicyConfig {
+                    name: "kids".into(),
+                    block_ipv6: Some(is_stricter),
+                    block_private_relay: Some(is_stricter),
+                    block_mode: Some(if is_stricter { BlockMode::Nxdomain } else { BlockMode::Null }),
+                    ..Default::default()
+                }];
+                c.device = vec![DeviceConfig {
+                    id: "tablet".into(),
+                    matches: vec!["192.168.1.9".into(), "fd00::9".into()],
+                    policy: "kids".into(),
+                    ..Default::default()
+                }];
+            });
+            bench.main.set(Behavior::Records(RECORDS));
+            for (client, is_tablet) in
+                [("192.168.1.9", true), ("192.168.1.8", false), ("fd00::9", true), ("fd00::8", false)]
+            {
+                let is_strict = is_tablet == is_stricter;
+                let ask = async |name, qtype| bench.ask_from(client, name, qtype).await.unwrap();
+                let blocked = if is_strict { rcode::NXDOMAIN } else { rcode::NOERROR };
+                assert_eq!(ask("ads.com", qtype::A).await.code, blocked, "blocked name for {client}");
+                let relay = ask(PRIVATE_RELAY[0], qtype::A).await.code;
+                assert_eq!(relay, blocked, "Private Relay for {client}");
+                let families = if is_strict { 1 } else { 2 };
+                let ipv6 = ask("example.com", qtype::AAAA).await.addresses().len();
+                assert_eq!(ipv6, families - 1, "IPv6 addresses for {client}");
+                let hints = wire::address_hints(&ask("example.com", qtype::HTTPS).await.message);
+                assert_eq!(hints.len(), families, "hints for {client}: {hints:?}");
+                let filter = bench.resolver.filter();
+                let who = bench.resolver.identify(client.parse().unwrap());
+                let proxied = bench.resolver.addresses_for_client(&filter, who, "example.com").await.unwrap();
+                assert_eq!(proxied.len(), families, "addresses for the proxy of {client}: {proxied:?}");
+            }
+            // One each of A, AAAA and HTTPS, and A for a name of Private Relay.
+            assert_eq!(bench.main.received(), 4, "queries to the upstream");
+        }
     }
 
     #[tokio::test(start_paused = true)]

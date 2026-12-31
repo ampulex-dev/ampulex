@@ -3,6 +3,7 @@ import type { DeviceConfig, ListConfig, ListStatus, PolicyConfig } from '../api.
 import { post } from '../api.ts';
 import { Lines, Num, Select, Text, Toggle } from '../fields.tsx';
 import { bytes, number } from '../format.ts';
+import { BLOCK_MODES, LOG_MODES } from '../options.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Action, Ago, Badge, Card, Chip, Empty } from '../ui.tsx';
 
@@ -341,6 +342,24 @@ function Policies() {
   );
 }
 
+/** A setting that a policy can have instead of the one of the `network`. */
+function Own(props: {
+  path: string;
+  network: string;
+  label: string;
+  options: [value: string | boolean, label: string][];
+  help?: string;
+}) {
+  const network = useStore((s) => s.value<string | boolean>(props.network));
+  const label = props.options.find(([value]) => value === network)?.[1] ?? network;
+  return <Select {...props} empty={`As the network: ${label}`} />;
+}
+
+const YES_NO: [boolean, string][] = [
+  [true, 'Yes'],
+  [false, 'No'],
+];
+
 function Policy({ index }: { index: number }) {
   const policy = useStore((s) => s.value<PolicyConfig | undefined>(`policy.${index}`));
   const lists = useStoreCopy((s) =>
@@ -399,6 +418,31 @@ function Policy({ index }: { index: number }) {
           </fieldset>
           <Lines path={`${path}.block`} label="Always block" placeholder="games.example.com" />
           <Lines path={`${path}.allow`} label="Always allow" placeholder="school.example.com" />
+          <Own
+            path={`${path}.block_mode`}
+            network="dns.block.mode"
+            label="Answer blocked names with"
+            options={BLOCK_MODES}
+          />
+          <Own
+            path={`${path}.log_queries`}
+            network="log.queries"
+            label="Queries in the log"
+            options={LOG_MODES}
+            help="Also connections of the proxy. With less than all, the chart starts anew after a restart."
+          />
+          <Own
+            path={`${path}.block_ipv6`}
+            network="dns.block_ipv6"
+            label="Hide IPv6 addresses"
+            options={YES_NO}
+          />
+          <Own
+            path={`${path}.block_private_relay`}
+            network="dns.block_private_relay"
+            label="Turn off iCloud Private Relay"
+            options={YES_NO}
+          />
         </div>
         <button type="button" class="danger" onClick={() => removePolicy(index)}>
           Remove policy

@@ -160,7 +160,9 @@ fn empty_optional(path: &str) -> Option<Value> {
         ["dns", "pool" | "route", _, "fallback"] | ["device", _, "level"] | ["filter", "list", _, "name"] => {
             Some(json!(""))
         }
-        ["dns", "pool", _, "upstreams", _, "addresses"] => Some(json!([])),
+        ["policy", _, "block_mode" | "log_queries"] => Some(json!("")),
+        ["policy", _, "block_ipv6" | "block_private_relay"] => Some(json!(false)),
+        ["dns", "pool", _, "upstreams", _, "addresses"] | ["policy", _, "lists"] => Some(json!([])),
         _ => None,
     }
 }
@@ -332,6 +334,7 @@ mod tests {
                 "route": [{ "domains": ["lan"], "pool": "main" }],
             },
             "filter": { "list": [{ "id": "ads", "url": "https://lists.example/ads" }] },
+            "policy": [{ "name": "kids" }],
             "device": [{ "id": "tv", "name": "TV", "match": ["10.0.0.9"], "policy": "default" }],
         }))
         .unwrap();
@@ -340,6 +343,11 @@ mod tests {
             ("dns.pool.0.fallback", "other", json!("other")),
             ("dns.route.0.fallback", "none", json!("none")),
             ("filter.list.0.name", "2024", json!("2024")),
+            ("policy.0.block_ipv6", "true", json!(true)),
+            ("policy.0.block_mode", "nxdomain", json!("nxdomain")),
+            ("policy.0.block_private_relay", "false", json!(false)),
+            ("policy.0.log_queries", "off", json!("off")),
+            ("policy.0.lists", "[\"ads\"]", json!(["ads"])),
             ("dns.pool.0.upstreams.0.addresses", "[\"10.0.0.1\"]", json!(["10.0.0.1"])),
         ] {
             let mut config = serde_json::to_value(&unset_config).unwrap();

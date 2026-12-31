@@ -2,6 +2,7 @@ import { useId, useState } from 'preact/hooks';
 import type {
   Config,
   HealthState,
+  PolicyConfig,
   PoolConfig,
   RecordConfig,
   RouteConfig,
@@ -14,6 +15,7 @@ import { post } from '../api.ts';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, NumberInput, noteBelow, Select, Text, Toggle } from '../fields.tsx';
 import { milliseconds, number, queries } from '../format.ts';
+import { BLOCK_MODES } from '../options.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Action, Badge, Card, Empty } from '../ui.tsx';
 import { uniqueId } from './filters.tsx';
@@ -234,21 +236,15 @@ function Upstreams() {
 }
 
 function BlockedAnswers() {
-  const byAddress = useStore((s) => s.value<string>('dns.block.mode') === 'address');
+  const byAddress = useStore(
+    (s) =>
+      s.value<string>('dns.block.mode') === 'address' ||
+      s.value<PolicyConfig[]>('policy').some((p) => p.block_mode === 'address'),
+  );
   return (
     <Card title="Blocked answers">
       <div class="grid">
-        <Select
-          path="dns.block.mode"
-          label="Answer blocked names with"
-          options={[
-            ['null', '0.0.0.0 and :: (recommended)'],
-            ['nxdomain', 'No such name'],
-            ['nodata', 'An empty answer'],
-            ['refused', 'A refusal'],
-            ['address', 'The addresses below'],
-          ]}
-        />
+        <Select path="dns.block.mode" label="Answer blocked names with" options={BLOCK_MODES} />
         <Num path="dns.block.ttl" label="Devices remember it for" unit="s" />
         {byAddress && <Lines path="dns.block.addresses" label="Addresses" placeholder="192.168.1.2" />}
       </div>

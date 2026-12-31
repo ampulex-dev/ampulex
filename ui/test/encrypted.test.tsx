@@ -25,6 +25,7 @@ const config = () =>
       local_names: [],
       rebind_exceptions: [],
     },
+    policy: [],
   }) as unknown as Config;
 
 test('the panel says when encrypted DNS has only a self-signed certificate', async () => {

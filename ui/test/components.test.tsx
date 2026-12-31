@@ -92,6 +92,12 @@ function control(label: string) {
   return element as HTMLInputElement;
 }
 
+/** Chooses an option of a select by its value. */
+async function choose(select: HTMLElement, value: string) {
+  (select as HTMLSelectElement).value = value;
+  await act(() => void select.dispatchEvent(new Event('change', { bubbles: true })));
+}
+
 /** What the settings page asks for besides the configuration. */
 function emptySettings() {
   page.daemon.on('GET /status', never);
@@ -504,6 +510,24 @@ describe('lists that policies use', () => {
     await filters(['ads']);
     await retype(control('Id'), 'adult');
     expect(policies()).toEqual([['ads']]);
+  });
+
+  test('a policy says which of its settings are those of the network', async () => {
+    await filters(undefined);
+    const shown = (label: string) => {
+      const select = control(label) as unknown as HTMLSelectElement;
+      return [...select.options].find((option) => option.value === select.value)?.textContent;
+    };
+    const own = () => store.value<{ block_ipv6: unknown; block_mode: unknown }[]>('policy')[0];
+    expect(shown('Answer blocked names with')).toBe('As the network: 0.0.0.0 and :: (recommended)');
+    await act(() => store.set('dns.block_ipv6', true));
+    expect(shown('Hide IPv6 addresses')).toBe('As the network: Yes');
+    await choose(control('Hide IPv6 addresses'), 'false');
+    expect([shown('Hide IPv6 addresses'), own()?.block_ipv6]).toEqual(['No', false]);
+    await choose(control('Answer blocked names with'), 'nxdomain');
+    expect(own()?.block_mode).toBe('nxdomain');
+    await choose(control('Hide IPv6 addresses'), '');
+    expect([shown('Hide IPv6 addresses'), own()?.block_ipv6]).toEqual(['As the network: Yes', null]);
   });
 
   test('an id that no list has can be removed from a policy', async () => {

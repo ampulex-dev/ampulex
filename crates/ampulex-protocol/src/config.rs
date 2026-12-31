@@ -300,6 +300,18 @@ config_types! {
         pub block: Vec<String>,
         /// Domains always allowed, with their subdomains.
         pub allow: Vec<String>,
+        /// Instead of `dns.block_ipv6`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub block_ipv6: Option<bool>,
+        /// Instead of `dns.block.mode`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub block_mode: Option<BlockMode>,
+        /// Instead of `dns.block_private_relay`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub block_private_relay: Option<bool>,
+        /// Instead of `log.queries`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub log_queries: Option<LogMode>,
     }
 
     #[serde(default)]
@@ -613,7 +625,17 @@ impl Default for TransparentConfig {
 
 impl Default for PolicyConfig {
     fn default() -> Self {
-        Self { name: String::new(), blocking: true, lists: None, block: Vec::new(), allow: Vec::new() }
+        Self {
+            name: String::new(),
+            blocking: true,
+            lists: None,
+            block: Vec::new(),
+            allow: Vec::new(),
+            block_ipv6: None,
+            block_mode: None,
+            block_private_relay: None,
+            log_queries: None,
+        }
     }
 }
 
@@ -1100,6 +1122,12 @@ impl Config {
                 );
             }
             policies.insert(&policy.name);
+            if policy.block_mode == Some(BlockMode::Address) && self.dns.block.addresses.is_empty() {
+                i.add(
+                    format!("{path}.block_mode"),
+                    "invalid value: \"address\" | expected: another mode, or an address in dns.block.addresses",
+                );
+            }
             for (key, domains) in [("block", &policy.block), ("allow", &policy.allow)] {
                 for domain in domains {
                     i.check(format!("{path}.{key}"), host_name(domain));
@@ -1351,6 +1379,18 @@ mod tests {
             config.server.extra_authorities = paths;
             assert_eq!(issue_paths(&config), expected, "{:?}", config.server.extra_authorities);
         }
+    }
+
+    #[test]
+    fn a_policy_needs_addresses_to_block_with_them() {
+        let mut config = Config::default();
+        let own = |mode| PolicyConfig { name: "kids".into(), block_mode: Some(mode), ..Default::default() };
+        config.policy = vec![own(BlockMode::Nxdomain)];
+        assert_eq!(issue_paths(&config), [""; 0]);
+        config.policy = vec![own(BlockMode::Address)];
+        assert_eq!(issue_paths(&config), ["policy.0.block_mode"]);
+        config.dns.block.addresses = vec!["192.168.1.2".into()];
+        assert_eq!(issue_paths(&config), [""; 0]);
     }
 
     #[test]

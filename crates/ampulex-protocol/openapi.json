@@ -1488,6 +1488,34 @@
             },
             "type": "array"
           },
+          "block_ipv6": {
+            "default": null,
+            "description": "Instead of `dns.block_ipv6`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "block_mode": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BlockMode",
+                "description": "Instead of `dns.block.mode`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "block_private_relay": {
+            "default": null,
+            "description": "Instead of `dns.block_private_relay`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "blocking": {
             "default": true,
             "type": "boolean"
@@ -1501,6 +1529,18 @@
             "type": [
               "array",
               "null"
+            ]
+          },
+          "log_queries": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LogMode",
+                "description": "Instead of `log.queries`."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "name": {
