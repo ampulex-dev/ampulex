@@ -1,6 +1,8 @@
 //! Connections to origin servers.
 
 use crate::{exchange::empty, state::Shared};
+use ampulex_platform::memory;
+use ampulex_protocol::config::DownloadBuffer;
 use bytes::Bytes;
 use http_body_util::combinators::UnsyncBoxBody;
 use hyper::{
@@ -216,22 +218,49 @@ fn closed_without_response(error: &hyper::Error) -> bool {
         || cause.is_some_and(|c| matches!(c.kind(), BrokenPipe | ConnectionAborted | ConnectionReset))
 }
 
-fn is_http2(stream: &TlsStream<TcpStream>) -> bool {
-    stream.get_ref().1.alpn_protocol() == Some(b"h2")
+/// What an HTTP/2 origin may send ahead of the client, so also what a slow
+/// client can make the proxy hold for one connection. The connection has twice
+/// the window of a stream, so that one stalled stream leaves room for others.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Window {
+    stream: u32,
 }
 
+impl Window {
+    const LARGE: Self = Self { stream: 1 << 20 };
+    const SMALL: Self = Self { stream: 256 << 10 };
+    /// With less free memory than this, `auto` chooses the small one.
+    const ENOUGH_MEMORY: u64 = 256 << 20;
+
+    /// `free` is asked only when it matters; 0 means that the system does not say.
+    fn choose(buffer: DownloadBuffer, free: impl FnOnce() -> u64) -> Self {
+        match buffer {
+            DownloadBuffer::Small => Self::SMALL,
+            DownloadBuffer::Large => Self::LARGE,
+            DownloadBuffer::Auto => match free() {
+                1..Self::ENOUGH_MEMORY => Self::SMALL,
+                _ => Self::LARGE,
+            },
+        }
+    }
+
+    /// For a new connection to an origin; `None` if it speaks HTTP/1.
+    fn of(shared: &Shared, stream: &TlsStream<TcpStream>) -> Option<Self> {
+        let is_http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+        is_http2.then(|| Self::choose(shared.settings.load().download_buffer, memory::available))
+    }
+}
+
+/// Speaks HTTP/2 if there is a window for it.
 async fn start(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    http2: bool,
+    window: Option<Window>,
 ) -> hyper::Result<Sender> {
     let stream = TokioIo::new(LenientEnd(stream));
-    if http2 {
+    if let Some(window) = window {
         let (sender, connection) = conn::http2::Builder::new(TokioExecutor::new())
-            // What an origin may send ahead of the client, so also what a slow
-            // client can make the proxy hold for one connection. Twice the
-            // stream window, so that one stalled stream leaves room for others.
-            .initial_stream_window_size(1 << 20)
-            .initial_connection_window_size(2 << 20)
+            .initial_stream_window_size(window.stream)
+            .initial_connection_window_size(2 * window.stream)
             .max_header_list_size(MAX_HEADERS)
             .handshake(stream)
             .await?;
@@ -258,22 +287,26 @@ impl Origin {
     }
 
     /// Uses a connection that is already verified.
-    pub async fn with_stream(target: Target, stream: TlsStream<TcpStream>) -> hyper::Result<Self> {
-        let http2 = is_http2(&stream);
-        let connection = Connection { sender: Some(start(stream, http2).await?), number: 0 };
+    pub async fn with_stream(
+        shared: &Shared,
+        target: Target,
+        stream: TlsStream<TcpStream>,
+    ) -> hyper::Result<Self> {
+        let window = Window::of(shared, &stream);
+        let connection = Connection { sender: Some(start(stream, window).await?), number: 0 };
         Ok(Self { target, connection: Mutex::new(connection) })
     }
 
     async fn reconnect(&self, shared: &Shared) -> Result<Sender, BoxError> {
         let Target { addresses, port, name, alpn } = &self.target;
         Ok(match alpn {
-            None => start(connect(addresses, *port).await?, false).await?,
+            None => start(connect(addresses, *port).await?, None).await?,
             Some(alpn) => {
                 // The client's connection is inspected already, so it goes on
                 // even if the origin asks for a certificate now.
                 let stream = connect_tls(shared, addresses, *port, name, alpn).await?.0?;
-                let http2 = is_http2(&stream);
-                start(stream, http2).await?
+                let window = Window::of(shared, &stream);
+                start(stream, window).await?
             }
         })
     }
@@ -339,6 +372,23 @@ mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
     use tokio::time::Instant;
+
+    #[test]
+    fn the_window_follows_the_setting_and_the_free_memory() {
+        use DownloadBuffer::{Auto, Large, Small};
+        const MIB: u64 = 1 << 20;
+        for (buffer, free, expected) in [
+            (Auto, 1, Window::SMALL),
+            (Auto, 256 * MIB - 1, Window::SMALL),
+            (Auto, 256 * MIB, Window::LARGE),
+            // The system does not say.
+            (Auto, 0, Window::LARGE),
+            (Small, 1024 * MIB, Window::SMALL),
+            (Large, MIB, Window::LARGE),
+        ] {
+            assert_eq!(Window::choose(buffer, || free), expected, "{buffer:?} with {free} bytes free");
+        }
+    }
 
     #[derive(Clone, Copy)]
     enum Behavior {

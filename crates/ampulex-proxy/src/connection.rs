@@ -421,7 +421,7 @@ async fn prepare<S: AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>(
     });
     // A later connection must speak the protocol that the client already uses.
     let target = Target { addresses, port, name, alpn: Some(negotiated.into_iter().collect()) };
-    let origin = Arc::new(Origin::with_stream(target, origin).await.map_err(io::Error::other)?);
+    let origin = Arc::new(Origin::with_stream(shared, target, origin).await.map_err(io::Error::other)?);
     Ok(Prepared::Requests { client, http2, route, origin })
 }
 

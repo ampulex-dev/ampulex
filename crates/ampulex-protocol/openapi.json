@@ -481,6 +481,7 @@
               "cosmetics": true,
               "default_exclusions": true,
               "default_level": "connection",
+              "download_buffer": "auto",
               "enabled": false,
               "exclude": [],
               "max_connections": 512,
@@ -867,6 +868,14 @@
           }
         },
         "type": "object"
+      },
+      "DownloadBuffer": {
+        "enum": [
+          "auto",
+          "small",
+          "large"
+        ],
+        "type": "string"
       },
       "Empty": {
         "type": "object"
@@ -1580,6 +1589,11 @@
             "$ref": "#/components/schemas/Level",
             "default": "connection",
             "description": "Level of devices without their own setting. Never `inspect`."
+          },
+          "download_buffer": {
+            "$ref": "#/components/schemas/DownloadBuffer",
+            "default": "auto",
+            "description": "How much of a download waits here for a slow device."
           },
           "enabled": {
             "default": false,

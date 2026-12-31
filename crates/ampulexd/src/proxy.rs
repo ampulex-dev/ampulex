@@ -468,6 +468,7 @@ fn wanted(config: &Config, addresses: &[InterfaceAddress], can_redirect: bool) -
         max_connections: proxy.max_connections,
         over_limit: proxy.over_limit,
         body_buffer: proxy.body_buffer.bytes(),
+        download_buffer: proxy.download_buffer,
         cosmetics: proxy.cosmetics,
         scriptlets: proxy.scriptlets,
         full_urls: config.log.full_urls,

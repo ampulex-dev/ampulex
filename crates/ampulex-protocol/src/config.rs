@@ -253,6 +253,8 @@ config_types! {
         pub max_connections: u32,
         /// Largest HTML response that is rewritten.
         pub body_buffer: ByteSize,
+        /// How much of a download waits here for a slow device.
+        pub download_buffer: DownloadBuffer,
         pub over_limit: OverLimit,
         /// Level of devices without their own setting. Never `inspect`.
         pub default_level: Level,
@@ -372,6 +374,15 @@ config_enums! {
         Required,
         /// Plain HTTP; use only behind a reverse proxy that adds HTTPS.
         Off,
+    }
+
+    pub enum DownloadBuffer {
+        /// Small while less than 256 MiB of memory are free, otherwise large.
+        #[default]
+        Auto,
+        /// Less memory, but slower downloads from distant servers.
+        Small,
+        Large,
     }
 
     pub enum OverLimit {
@@ -570,6 +581,7 @@ impl Default for ProxyConfig {
             port: 8080,
             max_connections: 512,
             body_buffer: ByteSize::mib(1),
+            download_buffer: DownloadBuffer::Auto,
             over_limit: OverLimit::Passthrough,
             default_level: Level::Connection,
             exclude: Vec::new(),
