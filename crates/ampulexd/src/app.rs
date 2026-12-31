@@ -427,7 +427,10 @@ impl App {
             // A service that did not listen before either is no reason to refuse
             // a change, which may have nothing to do with it. A warning says so.
             let caused = unbound.into_iter().filter(|u| !unbound_before.contains(&u.service));
-            caused.map(|u| u.issue).collect::<Vec<_>>()
+            let mut issues: Vec<_> = caused.map(|u| u.issue).collect();
+            // The same for UDP and TCP.
+            issues.dedup();
+            issues
         });
         let result = match bound {
             Ok(issues) if issues.is_empty() => {
