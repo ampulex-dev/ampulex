@@ -8,8 +8,10 @@
 // old content: the direct visit is the reference, and bench/sites-rendered.json
 // only records which sites worked. Fails when one of those is broken now.
 import { spawn } from "node:child_process";
+import { getServers } from "node:dns";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -23,12 +25,26 @@ if (!program || (option && option !== "--record")) {
   process.exit(2);
 }
 
+// Both ways have to ask the same resolvers: one that blocks trackers for the
+// direct visit only would make pages differ without a fault of the proxy.
+// Addresses that hold only on one link say nothing without their interface.
+const resolvers = getServers()
+  .filter((address) => isIP(address) && !/^fe[89a-f]/i.test(address))
+  .map((address) => `udp://${isIP(address) === 6 ? `[${address}]` : address}`);
+if (resolvers.length === 0) {
+  console.error(`system resolvers: ${JSON.stringify(getServers())} | expected: an address that Ampulex can ask as well`);
+  process.exit(2);
+}
+
 const work = mkdtempSync(join(tmpdir(), "ampulex-sites-"));
 writeFileSync(
   join(work, "ampulex.toml"),
   `[dns]
 bind = ["127.0.0.1"]
 port = 5453
+[[dns.pool]]
+name = "main"
+upstreams = ${JSON.stringify(resolvers)}
 [panel]
 bind = ["127.0.0.1"]
 [proxy]
@@ -59,8 +75,6 @@ async function proxyStatus() {
 async function visit(browser, site, proxy) {
   const context = await browser.newContext({
     ...(proxy && { proxy: { server: proxy } }),
-    // The test CA is not installed in the browser.
-    ignoreHTTPSErrors: true,
     locale: "en-US",
     viewport: { width: 1280, height: 900 },
   });
@@ -101,7 +115,12 @@ try {
     if (attempt > 120) throw new Error(`proxy status: ${JSON.stringify(status)} | expected: rules in use`);
     await sleep(500);
   }
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM,
+    // The test CA is not installed in the browser. Playwright's `ignoreHTTPSErrors`
+    // would still refuse service workers, which counts as an error of the page.
+    args: ["--ignore-certificate-errors"],
+  });
   const sites = readFileSync(join(directory, "sites.txt"), "utf8").split("\n").filter(Boolean);
   const results = {};
   for (const site of sites) {
