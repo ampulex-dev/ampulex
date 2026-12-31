@@ -7,7 +7,7 @@ use crate::{
     journal::Journal,
     lists::Lists,
     proxy::{self, Launcher, ProxyModule},
-    services::{self, Services},
+    services::{self, Services, Unbound},
 };
 use ampulex_api::{Access, ApiFailure, ApiResult, Assets, Auth, Backend, Panel, QueryFilter};
 use ampulex_dns::{Filter, Resolver, Resources, server::TcpSlots, upstream};
@@ -87,6 +87,8 @@ pub struct App {
     /// Held while a configuration is applied, so changes never interleave.
     services: Mutex<Services>,
     listeners: RwLock<Vec<ListenerStatus>>,
+    /// Services that listen nowhere although they are on.
+    unbound: RwLock<Vec<&'static str>>,
     /// Why the configured panel certificate is not in use.
     panel_problem: RwLock<Option<String>>,
     /// The certificate in the panel's access rules.
@@ -222,6 +224,7 @@ impl App {
             document: RwLock::new(Arc::new(document)),
             services: Mutex::default(),
             listeners: RwLock::default(),
+            unbound: RwLock::default(),
             panel_problem: RwLock::default(),
             certificate: RwLock::default(),
             encrypted: Encrypted::default(),
@@ -246,13 +249,14 @@ impl App {
         let _ = app.panel.set(panel);
         app.slots.set_limit(config.limits.tcp_connections);
         let mut services = app.services.lock().await;
-        let issues = app.bind(&mut services, &config).await?;
+        let unbound = app.bind(&mut services, &config).await?;
         drop(services);
-        // One dead service is a warning; a daemon without DNS is useless.
-        for issue in &issues {
+        // One dead service is a warning; a daemon without DNS is useless. The
+        // interface for it may still come, as that of a VPN after a start.
+        for Unbound { issue, .. } in &unbound {
             eprintln!("ampulexd: {}: {}", issue.path, issue.message);
         }
-        if issues.iter().any(|i| i.path == "dns.bind") {
+        if unbound.iter().any(|u| u.issue.path == "dns.bind" && !u.is_waiting) {
             return Err("DNS could not start".into());
         }
         Ok(app)
@@ -283,11 +287,13 @@ impl App {
 
     fn access(&self, config: &Config) -> Result<(Access, Certificate), String> {
         let panel = &config.panel;
-        // Read first, so that a change while loading is seen by the hourly check.
-        let written = certificate::written(certificate::panel_files(panel));
-        let acceptor = match panel.tls {
-            TlsMode::Off => None,
-            _ => Some(certificate::panel_acceptor(panel, &self.paths.data, &config.server.name)?),
+        let (acceptor, written) = match panel.tls {
+            TlsMode::Off => (None, Default::default()),
+            _ => {
+                let (acceptor, written) =
+                    certificate::panel_acceptor(panel, &self.paths.data, &config.server.name)?;
+                (Some(acceptor), written)
+            }
         };
         let addresses = interfaces::addresses().unwrap_or_default();
         Ok((access(config, acceptor.clone(), &addresses), Certificate { acceptor, written }))
@@ -313,7 +319,8 @@ impl App {
         })
     }
 
-    /// Takes a certificate that was renewed on disk. Returns whether there is one.
+    /// Takes a certificate that was renewed on disk, or renews the generated
+    /// one. Returns whether there is one.
     fn reload_certificate(&self, config: &Config) -> bool {
         let mut certificate = read(&self.certificate);
         let data = &self.paths.data;
@@ -329,24 +336,26 @@ impl App {
     }
 
     /// Binds listeners for `config` and returns the services left without any address.
-    async fn bind(&self, services: &mut Services, config: &Config) -> Result<Vec<ConfigIssue>, String> {
+    async fn bind(&self, services: &mut Services, config: &Config) -> Result<Vec<Unbound>, String> {
         let addresses =
             interfaces::addresses().map_err(|e| format!("cannot list network interfaces: {e}"))?;
         self.resolver.set_on_link(services::on_link(&addresses));
         let panel = self.panel.get().ok_or("the panel is not ready")?;
         let plan = services::plan(config, &addresses);
         let certificate = &self.encrypted.certificate;
-        let (statuses, mut issues) =
+        let (statuses, mut unbound) =
             services.apply(&plan, &self.resolver, &self.slots, certificate, panel).await;
         if config.dns.encrypted.https && !cfg!(feature = "https") {
             let message = "invalid value: true | expected: false, as this build has no DNS over HTTPS";
-            issues.push(ConfigIssue { path: "dns.encrypted.https".into(), message: message.into() });
+            let issue = ConfigIssue { path: "dns.encrypted.https".into(), message: message.into() };
+            unbound.push(Unbound { service: "DNS (HTTPS)", issue, is_waiting: false });
         }
         write(&self.listeners, statuses);
+        write(&self.unbound, unbound.iter().map(|u| u.service).collect());
         self.proxy.configure(config, &addresses);
         self.write_local_access(services.local_panel());
         self.write_dns_address(crate::local_target(&services.dns_addresses()));
-        Ok(issues)
+        Ok(unbound)
     }
 
     /// Tells the `ampulex` command where the API is. Only the owner of the data
@@ -414,7 +423,14 @@ impl App {
         if is_new_resolver {
             self.resolver.configure(config, &resources(config)).map_err(|e| ApiFailure::new(422, e))?;
         }
-        let result = match self.bind(&mut services, config).await {
+        let unbound_before = read(&self.unbound);
+        let bound = self.bind(&mut services, config).await.map(|unbound| {
+            // A service that did not listen before either is no reason to refuse
+            // a change, which may have nothing to do with it. A warning says so.
+            let caused = unbound.into_iter().filter(|u| !unbound_before.contains(&u.service));
+            caused.map(|u| u.issue).collect::<Vec<_>>()
+        });
+        let result = match bound {
             Ok(issues) if issues.is_empty() => {
                 if save {
                     // The disk can take long, and DNS uses this thread.

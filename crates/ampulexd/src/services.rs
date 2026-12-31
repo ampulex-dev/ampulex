@@ -29,13 +29,29 @@ pub struct Services {
     panel: Listeners,
 }
 
+/// Where a service should listen.
+#[derive(Default)]
+struct Target {
+    /// Its `bind` setting. Empty while the service is off.
+    bind: String,
+    /// What that means with the current interfaces, which can be nothing.
+    addresses: Vec<SocketAddr>,
+}
+
 /// Addresses each service should use with the current interfaces.
 pub struct Plan {
-    dns: Vec<SocketAddr>,
-    /// Empty while DNS over TLS or HTTPS is off.
-    tls: Vec<SocketAddr>,
-    https: Vec<SocketAddr>,
-    panel: Vec<SocketAddr>,
+    dns: Target,
+    tls: Target,
+    https: Target,
+    panel: Target,
+}
+
+/// A service that listens nowhere although it is on.
+pub struct Unbound {
+    pub service: &'static str,
+    pub issue: ConfigIssue,
+    /// No interface has an address for it now, but one may get it later.
+    pub is_waiting: bool,
 }
 
 pub fn targets(list: &[String]) -> Vec<BindTarget> {
@@ -51,14 +67,18 @@ pub fn resolve(bind: &[String], port: u16, addresses: &[InterfaceAddress]) -> Ve
 pub fn plan(config: &Config, addresses: &[InterfaceAddress]) -> Plan {
     let panel = &config.panel;
     let encrypted = &config.dns.encrypted;
-    let dns = |is_on: bool, port| {
-        if is_on { resolve(&config.dns.bind, port, addresses) } else { Vec::new() }
+    let target = |is_on: bool, bind: &[String], port| {
+        if !is_on {
+            return Target::default();
+        }
+        Target { bind: bind.join(", "), addresses: resolve(bind, port, addresses) }
     };
+    let dns = |is_on, port| target(is_on, &config.dns.bind, port);
     Plan {
         dns: dns(true, config.dns.port),
         tls: dns(encrypted.tls, encrypted.tls_port),
         https: dns(encrypted.https && cfg!(feature = "https"), encrypted.https_port),
-        panel: if panel.enabled { resolve(&panel.bind, panel.port, addresses) } else { Vec::new() },
+        panel: target(panel.enabled, &panel.bind, panel.port),
     }
 }
 
@@ -85,6 +105,8 @@ pub fn on_link(addresses: &[InterfaceAddress]) -> Vec<Cidr> {
     networks
 }
 
+pub const NO_ADDRESS: &str = "no matching address exists on this machine";
+
 fn explain(failure: &BindFailure) -> String {
     let hint = match failure.error.kind() {
         io::ErrorKind::PermissionDenied if cfg!(unix) && failure.address.port() < 1024 => {
@@ -99,8 +121,8 @@ fn explain(failure: &BindFailure) -> String {
 }
 
 impl Services {
-    /// Moves all listeners to the plan. Fails when a service would have no
-    /// address at all; individual failures end up in the returned status.
+    /// Moves all listeners to the plan. Returns their status, which has each
+    /// failure, and the services that have no address at all.
     pub async fn apply(
         &mut self,
         plan: &Plan,
@@ -108,54 +130,58 @@ impl Services {
         slots: &Arc<TcpSlots>,
         certificate: &Arc<Certificate>,
         panel: &Arc<Panel<App>>,
-    ) -> (Vec<ListenerStatus>, Vec<ConfigIssue>) {
+    ) -> (Vec<ListenerStatus>, Vec<Unbound>) {
         // A port can pass from one service to another in one change, so those
         // that give one up stop first.
-        let wanted = [&plan.dns, &plan.tls, &plan.https, &plan.panel];
+        let wanted = [&plan.dns, &plan.tls, &plan.https, &plan.panel].map(|target| &target.addresses);
         let holders = [&mut self.tcp, &mut self.tls, &mut self.https, &mut self.panel];
         for (n, listeners) in holders.into_iter().enumerate() {
             let others = wanted.iter().enumerate().filter(|(other, _)| *other != n);
             let claimed: Vec<_> = others.flat_map(|(_, addresses)| addresses.iter().copied()).collect();
             listeners.release(wanted[n], &claimed).await;
         }
-        let udp = self.udp.apply(&plan.dns, |a| serve_udp(resolver.clone(), a)).await;
-        let tcp = self.tcp.apply(&plan.dns, |a| serve_tcp(resolver.clone(), slots.clone(), a)).await;
+        let udp = self.udp.apply(&plan.dns.addresses, |a| serve_udp(resolver.clone(), a)).await;
+        let tcp =
+            self.tcp.apply(&plan.dns.addresses, |a| serve_tcp(resolver.clone(), slots.clone(), a)).await;
         let secure = |a| serve_tls(resolver.clone(), slots.clone(), certificate.clone(), a);
-        let tls = self.tls.apply(&plan.tls, secure).await;
+        let tls = self.tls.apply(&plan.tls.addresses, secure).await;
         #[cfg(feature = "https")]
         let https = {
             let web = |a| serve_https(resolver.clone(), slots.clone(), certificate.clone(), a);
-            self.https.apply(&plan.https, web).await
+            self.https.apply(&plan.https.addresses, web).await
         };
         #[cfg(not(feature = "https"))]
         let https = Vec::new();
-        let web = self.panel.apply(&plan.panel, |a| serve(panel.clone(), a)).await;
+        let web = self.panel.apply(&plan.panel.addresses, |a| serve(panel.clone(), a)).await;
         let mut statuses = Vec::new();
-        let mut issues = Vec::new();
-        for (service, path, wanted, listeners, failures) in [
+        let mut unbound = Vec::new();
+        for (service, path, target, listeners, failures) in [
             ("DNS (UDP)", "dns.bind", &plan.dns, &self.udp, udp),
             ("DNS (TCP)", "dns.bind", &plan.dns, &self.tcp, tcp),
             ("DNS (TLS)", "dns.encrypted.tls_port", &plan.tls, &self.tls, tls),
             ("DNS (HTTPS)", "dns.encrypted.https_port", &plan.https, &self.https, https),
             ("Panel", "panel.bind", &plan.panel, &self.panel, web),
         ] {
-            let status = |address: SocketAddr, error| ListenerStatus {
-                service: service.into(),
-                address: address.to_string(),
-                error,
-            };
-            statuses.extend(listeners.addresses().filter(|a| wanted.contains(a)).map(|a| status(a, None)));
+            let status = |address, error| ListenerStatus { service: service.into(), address, error };
+            let wanted = &target.addresses;
+            let active = listeners.addresses().filter(|a| wanted.contains(a));
+            statuses.extend(active.map(|a| status(a.to_string(), None)));
             let failures: Vec<_> = failures.into_iter().filter(|f| !f.is_missing_loopback()).collect();
-            if !wanted.is_empty() && !listeners.addresses().any(|a| wanted.contains(&a)) {
-                let reason = failures.first().map_or_else(
-                    || "no matching address exists on this machine".into(),
+            let is_waiting = !target.bind.is_empty() && wanted.is_empty();
+            if is_waiting {
+                statuses.push(status(target.bind.clone(), Some(NO_ADDRESS.into())));
+            }
+            if !target.bind.is_empty() && !listeners.addresses().any(|a| wanted.contains(&a)) {
+                let message = failures.first().map_or_else(
+                    || format!("cannot listen on {}: {NO_ADDRESS}", target.bind),
                     |f| format!("cannot listen on {}: {}", f.address, explain(f)),
                 );
-                issues.push(ConfigIssue { path: path.into(), message: reason });
+                let issue = ConfigIssue { path: path.into(), message };
+                unbound.push(Unbound { service, issue, is_waiting });
             }
-            statuses.extend(failures.iter().map(|f| status(f.address, Some(explain(f)))));
+            statuses.extend(failures.iter().map(|f| status(f.address.to_string(), Some(explain(f)))));
         }
-        (statuses, issues)
+        (statuses, unbound)
     }
 
     /// The addresses that answer DNS over UDP.
@@ -213,21 +239,29 @@ mod tests {
         config.panel.bind = vec!["if:eth0".into()];
         let addresses = [address("eth0", "192.168.1.5", 24)];
         let planned = plan(&config, &addresses);
-        assert_eq!(planned.dns, ["127.0.0.1:53".parse().unwrap(), "[::1]:53".parse().unwrap()]);
-        assert_eq!(planned.panel, ["192.168.1.5:8053".parse().unwrap()]);
-        assert!(planned.tls.is_empty() && planned.https.is_empty(), "off by default");
+        assert_eq!(planned.dns.addresses, ["127.0.0.1:53".parse().unwrap(), "[::1]:53".parse().unwrap()]);
+        assert_eq!(planned.panel.addresses, ["192.168.1.5:8053".parse().unwrap()]);
+        for (target, bind) in [
+            (&planned.dns, "localhost"),
+            (&planned.panel, "if:eth0"),
+            (&planned.tls, ""),
+            (&planned.https, ""),
+        ] {
+            assert_eq!(target.bind, bind, "empty while a service is off, as encrypted DNS is by default");
+        }
+        assert!(planned.tls.addresses.is_empty() && planned.https.addresses.is_empty(), "off by default");
         config.dns.encrypted.tls = true;
         config.dns.encrypted.https = true;
         let encrypted = plan(&config, &addresses);
-        assert_eq!(encrypted.tls, ["127.0.0.1:853".parse().unwrap(), "[::1]:853".parse().unwrap()]);
+        assert_eq!(encrypted.tls.addresses, ["127.0.0.1:853".parse().unwrap(), "[::1]:853".parse().unwrap()]);
         let https: &[SocketAddr] = if cfg!(feature = "https") {
             &["127.0.0.1:443".parse().unwrap(), "[::1]:443".parse().unwrap()]
         } else {
             &[]
         };
-        assert_eq!(encrypted.https, https);
+        assert_eq!(encrypted.https.addresses, https);
         config.panel.enabled = false;
-        assert!(plan(&config, &addresses).panel.is_empty());
+        assert!(plan(&config, &addresses).panel.addresses.is_empty());
         assert!(follows_interfaces(&config), "expected: true for a bind to an interface");
         config.panel.bind = vec!["localhost".into()];
         assert!(!follows_interfaces(&config), "expected: false for fixed addresses and {config:?}");

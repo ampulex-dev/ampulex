@@ -412,16 +412,18 @@ fn redirect_plan(config: &Config) -> Option<Plan> {
     if !config.transparent.enabled {
         return None;
     }
-    let is_mac = |text: &str| ampulex_protocol::net::parse_mac(text).is_some();
-    let prefix = |text: &str| text.split_once('/').and_then(|(_, p)| p.parse::<u8>().ok());
+    let count = config.device.len();
     let mut rules = Vec::new();
-    for device in &config.device {
+    for (index, device) in config.device.iter().enumerate() {
         let redirect = device.level.unwrap_or(config.proxy.default_level) != Level::Dns;
         for matches in &device.matches {
-            let order = match prefix(matches) {
-                _ if is_mac(matches) => 1,
-                None => 0,
-                Some(prefix) => 200 - u16::from(prefix),
+            // As in `PolicyEngine`: an exact address, a MAC, then the smallest
+            // network. Of devices with the same address or MAC the last one
+            // counts, and of those with the same network the first.
+            let order = match matches.parse::<Cidr>() {
+                Ok(net) if net == Cidr::host(net.address) => (0, count - index),
+                Ok(net) => (2 + 128 - u16::from(net.prefix), index),
+                Err(_) => (1, count - index),
             };
             rules.push((order, DeviceRule { matches: matches.clone(), redirect }));
         }
@@ -544,6 +546,18 @@ impl ProxyModule {
         }
         let status = self.status();
         let mut warnings = Vec::new();
+        if let Some(Wanted { settings, .. }) = &*self.wanted.borrow() {
+            for (service, is_on, bind, addresses) in [
+                ("Proxy", true, &config.proxy.bind, &settings.explicit),
+                ("Enrollment page", config.enroll.enabled, &config.enroll.bind, &settings.enroll),
+            ] {
+                if is_on && addresses.is_empty() {
+                    let bind = bind.join(", ");
+                    warnings
+                        .push(format!("{service} cannot listen on {bind}: {}", crate::services::NO_ADDRESS));
+                }
+            }
+        }
         if config.transparent.enabled && !self.abilities().firewall {
             warnings.push(
                 "Transparent mode is off: it needs Linux, nftables and a daemon started as root".to_owned(),
@@ -1364,6 +1378,42 @@ mod tests {
         assert_eq!(wanted(&config, &[], true), None);
     }
 
+    /// The firewall and the policy have to take the same device for a client.
+    #[test]
+    fn redirection_takes_the_device_that_the_policy_takes() {
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        for (address, matches) in [
+            // An address with a full prefix is exact, so it wins over the MAC.
+            ("192.168.1.5", ["192.168.1.5/32", "aa:bb:cc:dd:ee:ff"]),
+            ("fd00::5", ["fd00::5/128", "aa:bb:cc:dd:ee:ff"]),
+            ("192.168.1.5", ["aa:bb:cc:dd:ee:ff", "192.168.1.5"]),
+            ("192.168.1.5", ["192.168.1.5", "192.168.1.5/32"]),
+            ("192.168.1.6", ["aa:bb:cc:dd:ee:ff", "AA:BB:CC:DD:EE:FF"]),
+            ("192.168.1.6", ["192.168.1.0/24", "192.168.1.0/24"]),
+            ("192.168.1.6", ["192.168.0.0/16", "192.168.1.0/24"]),
+        ] {
+            let mut config = Config::default();
+            config.proxy.enabled = true;
+            config.proxy.default_level = Level::Dns;
+            config.transparent.enabled = true;
+            config.transparent.interfaces = vec!["br-lan".into()];
+            // The first device is redirected and the second is not.
+            config.device =
+                vec![device(&matches[..1], Some(Level::Connection)), device(&matches[1..], Some(Level::Dns))];
+            let engine = ampulex_policy::PolicyEngine::new(&config);
+            let ip: IpAddr = address.parse().unwrap();
+            let expected = engine.identify(ip, Some(mac)).level != Level::Dns;
+            // Rules apply in order, and the first match counts.
+            let is_match = |rule: &&DeviceRule| match rule.matches.parse::<Cidr>() {
+                Ok(net) => net.contains(ip),
+                Err(_) => ampulex_protocol::net::parse_mac(&rule.matches) == Some(mac),
+            };
+            let plan = redirect_plan(&config).unwrap();
+            let found = plan.rules.iter().find(is_match).unwrap();
+            assert_eq!(found.redirect, expected, "{address} with {matches:?} | the policy: {expected}");
+        }
+    }
+
     #[test]
     fn an_interface_that_is_listed_twice_counts_once() {
         let mut config = Config::default();
@@ -1710,6 +1760,28 @@ mod tests {
         let resources = ampulex_dns::Resources::new(Vec::new(), ampulex_dns::Resources::public_roots());
         let resolver = Resolver::new(&config, &resources, filter, journal.clone()).unwrap();
         ProxyModule::new(Launcher::direct(directory.join("ca")), resolver, journal, directory)
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_listens_nowhere_is_a_warning() {
+        let directory = std::env::temp_dir().join(format!("ampulexd-nowhere-{}", std::process::id()));
+        let module = module_in(&directory);
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        config.proxy.bind = vec!["if:br-lna".into()];
+        config.enroll.enabled = true;
+        config.enroll.bind = vec!["localhost".into()];
+        module.configure(&config, &[]);
+        let nowhere = "Proxy cannot listen on if:br-lna: no matching address exists on this machine";
+        assert_eq!(module.warnings(&config), [nowhere]);
+        config.enroll.bind = vec!["if:br-lna".into()];
+        module.configure(&config, &[]);
+        assert_eq!(module.warnings(&config).len(), 2, "{:?}", module.warnings(&config));
+        config.enroll.enabled = false;
+        config.proxy.bind = vec!["localhost".into()];
+        module.configure(&config, &[]);
+        assert_eq!(module.warnings(&config), [""; 0]);
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[tokio::test]
