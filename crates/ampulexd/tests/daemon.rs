@@ -487,6 +487,8 @@ fn configuration_changes_are_atomic() {
     assert_eq!((unbindable.status, &unbindable.json()["issues"][0]["path"]), (422, &json!("dns.bind")));
     let missing = edit(&|c| c["dns"]["bind"] = json!(["203.0.113.99"]));
     assert_eq!(missing.status, 422);
+    // UDP and TCP fail alike, which is one thing to tell.
+    assert_eq!(missing.json()["issues"].as_array().map(Vec::len), Some(1), "{}", missing.json());
     assert_eq!(daemon.config_text(), before);
     assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
 
