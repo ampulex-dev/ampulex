@@ -708,8 +708,17 @@ i.blocked {
   border-radius: var(--radius);
   box-shadow: 0 6px 24px rgb(0 0 0 / 0.2);
 }
-.savebar > div {
+/* Much text scrolls, so that the buttons stay on the screen. */
+.savebar > .said {
   flex: 1;
+  min-width: 0;
+  max-height: min(40vh, 16rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+/* The end of the page can be scrolled above the bar. */
+main:has(~ .savebar) {
+  padding-bottom: calc(min(40vh, 16rem) + 4rem);
 }
 .gate {
   min-height: 100vh;

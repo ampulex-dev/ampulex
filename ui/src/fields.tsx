@@ -56,7 +56,15 @@ function Field(props: Common & { id: string; wide?: boolean; children: Component
   );
 }
 
-export function Text(props: Common & { placeholder?: string; wide?: boolean }) {
+export function Text(
+  props: Common & {
+    placeholder?: string;
+    wide?: boolean;
+    /** Called when an edit is done, with the text from before it and after it. */
+    onCommit?: (before: string, after: string) => void;
+  },
+) {
+  const before = useRef('');
   const value = useStore((s) => s.value<string | null>(props.path) ?? '');
   const issue = useStore((s) => s.issue(props.path));
   const id = useId();
@@ -70,6 +78,13 @@ export function Text(props: Common & { placeholder?: string; wide?: boolean }) {
         spellcheck={false}
         autocomplete="off"
         onInput={(e) => store.set(props.path, e.currentTarget.value)}
+        onFocus={() => {
+          before.current = value;
+        }}
+        onChange={(e) => {
+          props.onCommit?.(before.current, e.currentTarget.value);
+          before.current = e.currentTarget.value;
+        }}
       />
     </Field>
   );

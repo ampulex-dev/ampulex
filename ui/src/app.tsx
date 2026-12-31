@@ -55,7 +55,7 @@ export function App() {
     setUnauthorizedHandler(() => setInfo((old) => old && { ...old, authenticated: false }));
     const stopWatching = reachability.watch(setDown);
     const warn = (event: Event) => {
-      if (store.dirty) event.preventDefault();
+      if (store.dirty || store.fileEdited) event.preventDefault();
     };
     addEventListener('beforeunload', warn);
     void start();
@@ -143,11 +143,7 @@ export function SaveBar() {
   const conflict = useStore((s) => s.conflict);
   const issues = useStore((s) => s.issues);
   const moved = useStore((s) => s.moved);
-  const saved = useStore((s) => s.warnings);
-  const [warnings, setWarnings] = useState<string[]>([]);
-  useEffect(() => {
-    if (saved.length > 0) setWarnings(saved);
-  }, [saved]);
+  const warnings = useStore((s) => s.warnings);
   const visible = dirty || !!error || warnings.length > 0 || moved !== null;
   const save = () => {
     // Its value is not in the draft, so saving would send another one.
@@ -165,7 +161,8 @@ export function SaveBar() {
     <div class={visible ? 'savebar' : undefined} role="status">
       {visible && (
         <>
-          <div>
+          {/* biome-ignore lint/a11y/noNoninteractiveTabindex: it scrolls, also with the keyboard. */}
+          <div class="said" tabIndex={0}>
             {error ? <span class="issue">{error}</span> : dirty && 'You have unsaved changes.'}
             {issues
               .filter((issue) => issue.path)
@@ -200,13 +197,7 @@ export function SaveBar() {
               </button>
             </>
           ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setWarnings([]);
-                store.dismiss();
-              }}
-            >
+            <button type="button" onClick={() => store.dismiss()}>
               Dismiss
             </button>
           )}

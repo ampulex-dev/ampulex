@@ -310,7 +310,9 @@ function Upstream(props: {
 }) {
   const { detail, status } = props;
   const weightId = useId();
-  const [result, setResult] = useState('');
+  // What the daemon was asked about. An answer belongs to that server only.
+  const server = JSON.stringify([detail.url, detail.addresses ?? []]);
+  const [result, setResult] = useState({ server: '', text: '' });
   // Nothing is known about a server that was never asked.
   const unused = status?.state === 'healthy' && status.queries === 0 && status.latency_us === 0;
   const [label, kind] = unused ? (['Not used yet', 'plain'] as const) : STATES[status?.state ?? 'healthy'];
@@ -319,7 +321,8 @@ function Upstream(props: {
       url: detail.url,
       addresses: detail.addresses ?? [],
     });
-    setResult(answer.ok ? `Answered in ${milliseconds(answer.latency_us)}` : `Failed: ${answer.error}`);
+    const text = answer.ok ? `Answered in ${milliseconds(answer.latency_us)}` : `Failed: ${answer.error}`;
+    setResult({ server, text });
   };
   return (
     <li>
@@ -332,7 +335,9 @@ function Upstream(props: {
           placeholder="https://, quic://, tls://, tcp:// or udp://"
           onInput={(e) => props.change({ ...detail, url: e.currentTarget.value })}
         />
-        <Action run={test}>Test</Action>
+        <Action key={server} run={test}>
+          Test
+        </Action>
         <button type="button" class="danger" onClick={props.remove} aria-label={`Remove ${detail.url}`}>
           Remove
         </button>
@@ -345,9 +350,9 @@ function Upstream(props: {
               ` ${queries(status.queries)}, ${milliseconds(status.latency_us)} on average, ${number(status.failures)} failed`}
           </span>
         )}
-        {result && (
+        {result.server === server && (
           <span class="help" role="status">
-            {result}
+            {result.text}
           </span>
         )}
         {status?.last_error && status.state !== 'healthy' && <span class="issue">{status.last_error}</span>}
