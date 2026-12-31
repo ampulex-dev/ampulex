@@ -17,8 +17,12 @@ function ampulexAbortOnRead(path) {
       });
       return;
     }
-    // Another rule may wait for this object too, so what it set up stays in use.
-    const before = Object.getOwnPropertyDescriptor(owner, key);
+    // Another rule may wait for this object too, so what it set up stays in use. So does an accessor
+    // that the object inherits, such as `document.body`.
+    let before;
+    for (let next = owner; next && !before; next = Object.getPrototypeOf(next)) {
+      before = Object.getOwnPropertyDescriptor(next, key);
+    }
     let current = owner[key];
     if (isHolder(current)) {
       trap(current, rest);

@@ -1,14 +1,44 @@
 function ampulexAbortOnWrite(path) {
   const marker = `ampulex-${Math.random()}`;
   addEventListener("error", (event) => event.error?.message === marker && event.preventDefault());
-  const keys = path.split(".");
-  const key = keys.pop();
-  const owner = keys.reduce((object, name) => object?.[name], window);
-  if (owner === null || (typeof owner !== "object" && typeof owner !== "function")) return;
-  delete owner[key];
-  Object.defineProperty(owner, key, {
-    set() {
-      throw new ReferenceError(marker);
-    },
-  });
+  // Functions carry properties too, such as the settings of a library.
+  const isHolder = (value) => value !== null && (typeof value === "object" || typeof value === "function");
+  const trap = (owner, keys) => {
+    const [key, ...rest] = keys;
+    if (rest.length === 0) {
+      const old = Object.getOwnPropertyDescriptor(owner, key);
+      if (old && !old.configurable) return;
+      delete owner[key];
+      Object.defineProperty(owner, key, {
+        set() {
+          throw new ReferenceError(marker);
+        },
+      });
+      return;
+    }
+    // Another rule may wait for this object too, so what it set up stays in use. So does an accessor
+    // that the object inherits, such as `document.body`.
+    let before;
+    for (let next = owner; next && !before; next = Object.getPrototypeOf(next)) {
+      before = Object.getOwnPropertyDescriptor(next, key);
+    }
+    let current = owner[key];
+    if (isHolder(current)) {
+      trap(current, rest);
+      return;
+    }
+    const read = () => (before?.get ? before.get.call(owner) : current);
+    Object.defineProperty(owner, key, {
+      configurable: true,
+      get: read,
+      set(next) {
+        const previous = read();
+        if (before?.set) before.set.call(owner, next);
+        else current = next;
+        // Pages assign `a = a || {}` again and again.
+        if (next !== previous && isHolder(next)) trap(next, rest);
+      },
+    });
+  };
+  trap(window, path.split("."));
 }
