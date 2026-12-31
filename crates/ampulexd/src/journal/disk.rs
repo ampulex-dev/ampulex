@@ -408,22 +408,28 @@ impl Files {
         // With the disk log off, existing files stay until they expire or the
         // user clears the log.
         while self.limit > 0 && self.used() > self.limit {
-            let Some(oldest) = self.segments.pop_front() else { return };
-            if self.segments.is_empty() {
+            if self.segments.len() <= 1 {
                 self.current = None;
             }
-            let _ = fs::remove_file(oldest.path(&self.directory));
+            // Another program can hold the file. It gets another try with the next write.
+            if !self.remove_oldest().unwrap_or(false) {
+                return;
+            }
+        }
+    }
+
+    /// Whether there was a file. One that cannot be removed still counts.
+    fn remove_oldest(&mut self) -> io::Result<bool> {
+        let Some(oldest) = self.segments.front() else { return Ok(false) };
+        match fs::remove_file(oldest.path(&self.directory)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(self.segments.pop_front().is_some()),
         }
     }
 
     fn clear(&mut self) -> io::Result<()> {
         self.current = None;
-        while let Some(oldest) = self.segments.front() {
-            match fs::remove_file(oldest.path(&self.directory)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => self.segments.pop_front(),
-            };
-        }
+        while self.remove_oldest()? {}
         Ok(())
     }
 }
@@ -564,6 +570,32 @@ mod tests {
         test.journal.flush();
         assert_eq!(test.on_disk(), kept, "files with the log off");
         assert!(lock(&test.journal.disk.files).current.is_none(), "an open file with the log off");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_deleted_still_counts() {
+        let test = TestJournal::new("held", |c| c.limits.log_disk = ByteSize::mib(1));
+        let fill = |from: u64| {
+            for n in from..from + 30_000 {
+                test.add(&format!("host{n}.example"), Outcome::Cached);
+            }
+            test.journal.flush();
+        };
+        fill(0);
+        let oldest = || *lock(&test.journal.disk.files).segments.front().unwrap();
+        let held = oldest();
+        // Like a file that another program holds, a directory cannot be deleted as a file.
+        fs::remove_file(held.path(&test.directory)).unwrap();
+        fs::create_dir(held.path(&test.directory)).unwrap();
+        fill(30_000);
+        assert!(oldest() == held, "the log forgot a file that is still there");
+        assert!(test.journal.clear().is_err(), "clearing left a file and said nothing");
+
+        fs::remove_dir(held.path(&test.directory)).unwrap();
+        fill(60_000);
+        assert!(oldest() != held, "a file that is gone still counts");
+        let used = test.journal.disk_used();
+        assert!(used <= 1 << 20, "{used} bytes used | expected: up to 1 MiB");
     }
 
     #[tokio::test(start_paused = true)]
