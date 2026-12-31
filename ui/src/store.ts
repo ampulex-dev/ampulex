@@ -7,6 +7,9 @@ import { ApiFailure, call, get, post, whileVisible } from './api.ts';
 /** `dns.pool[0].name` and `dns.pool.0.name` are the same setting. */
 export const normalizePath = (path: string) => path.replace(/\[(\d+)\]/g, '.$1');
 
+/** Whether the path of an issue is that of a setting, or of a line or an entry inside it. */
+const isWithin = (issue: string, path: string) => `${normalizePath(issue)}.`.startsWith(`${path}.`);
+
 export function getPath(value: unknown, path: string): unknown {
   let current = value;
   for (const key of path.split('.')) {
@@ -186,7 +189,7 @@ class Store {
   set(path: string, next: unknown) {
     this.draft = setPath(this.draft, path, next);
     // An error stays until its setting, or something around it, changes.
-    const kept = this.issues.filter((issue) => !normalizePath(issue.path).startsWith(path));
+    const kept = this.issues.filter((issue) => !isWithin(issue.path, path));
     // The same array while nothing left it, or each character would look like a change.
     if (kept.length !== this.issues.length) this.issues = kept;
     this.changed();
@@ -225,7 +228,7 @@ class Store {
 
   /** The first message for a setting or for a line or an entry inside it. */
   issueWithin(path: string): string | undefined {
-    return this.issues.find(({ path: p }) => `${normalizePath(p)}.`.startsWith(`${path}.`))?.message;
+    return this.issues.find((issue) => isWithin(issue.path, path))?.message;
   }
 
   /** Closes the notes about the last save. */
