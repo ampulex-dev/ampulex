@@ -810,6 +810,20 @@ describe('saving', () => {
     expect(store.dirty).toBe(true);
   });
 
+  test('a save counts also when it cannot be read back', async () => {
+    const sent: unknown[] = [];
+    page.daemon.on('PUT /config', (body) => {
+      sent.push((body as { revision: string }).revision);
+      return { revision: 'r2', warnings: [] };
+    });
+    page.daemon.on('GET /config', () => new Refusal(503, 'The server cannot be reached.'));
+    store.set('server.name', 'one');
+    expect([await store.save(), store.dirty, store.error]).toEqual([true, false, '']);
+    // The next one starts from it, or it would end in a conflict.
+    await store.save();
+    expect(sent[1]).toBe('r2');
+  });
+
   test('links to the new address after a change of port or encryption', async () => {
     const next = config();
     next.panel.port = 9000;

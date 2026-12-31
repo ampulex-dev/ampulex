@@ -274,7 +274,8 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
             type="password"
             value={password}
             required
-            minLength={8}
+            // At a login, only the daemon knows what it accepted.
+            minLength={setup ? 8 : undefined}
             autocomplete={setup ? 'new-password' : 'current-password'}
             onInput={(e) => setPassword(e.currentTarget.value)}
           />
