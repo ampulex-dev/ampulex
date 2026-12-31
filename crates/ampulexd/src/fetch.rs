@@ -230,7 +230,8 @@ async fn request(
     }
     let stream = ampulex_dns::transport::connect_any(&addresses).await.map_err(|e| e.to_string())?;
     limit_backlog(&stream);
-    let mut request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
+    // Written out, the path of `https://host?a=1` gets its `/`, which `as_str` leaves out.
+    let mut request = Request::get(uri.path_and_query().map_or_else(|| "/".into(), ToString::to_string))
         .header("host", authority.as_str().rsplit_once('@').map_or(authority.as_str(), |(_, host)| host))
         .header("user-agent", concat!("ampulex/", env!("CARGO_PKG_VERSION")))
         .header("accept-encoding", "gzip");
@@ -371,7 +372,8 @@ mod tests {
         validators: Validators,
         text: u64,
     ) -> (Result<Fetched, String>, String) {
-        let file = std::env::temp_dir().join(format!("ampulex-fetch-{port}{}.gz", path.replace('/', "-")));
+        let file =
+            std::env::temp_dir().join(format!("ampulex-fetch-{port}{}.gz", path.replace(['/', '?'], "-")));
         let url = format!("http://list.example:{port}{path}");
         let limits = Limits { text, file: u64::MAX };
         let result = fetch(&LoopbackLookup, &tls_connector(), &url, &validators, limits, &file).await;
@@ -379,6 +381,17 @@ mod tests {
         let _ = crate::store::open(&file).and_then(|mut list| list.read_to_string(&mut content));
         let _ = std::fs::remove_file(file);
         (result, content)
+    }
+
+    #[tokio::test]
+    async fn a_url_without_a_path_may_have_a_query() {
+        let list = "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n||ads.x^\n";
+        let port = server(Box::leak(Box::new([("/?format=hosts", list), ("/", list)]))).await;
+        for path in ["?format=hosts", "/?format=hosts", ""] {
+            let (result, content) = get(port, path, Validators::default(), 100).await;
+            assert!(result.is_ok(), "{path:?}: {result:?} | expected: a download");
+            assert_eq!(content, "||ads.x^\n", "{path:?}");
+        }
     }
 
     #[tokio::test]
