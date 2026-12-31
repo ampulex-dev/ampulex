@@ -26,18 +26,26 @@ fn adjust_one(policy: &str, allow: Allowance<'_>) -> String {
         }
     }
     let nonce = format!("'nonce-{}'", allow.nonce);
-    extend(&mut directives, &["script-src-elem", "script-src"], &nonce, true);
-    extend(&mut directives, &["style-src-elem", "style-src"], &nonce, true);
-    extend(&mut directives, &["connect-src"], allow.connect, false);
+    extend(&mut directives, &["script-src-elem", "script-src"], &nonce, Kind::Script);
+    extend(&mut directives, &["style-src-elem", "style-src"], &nonce, Kind::Style);
+    extend(&mut directives, &["connect-src"], allow.connect, Kind::Request);
     let render = |(name, values): &(String, Vec<String>)| {
         if values.is_empty() { name.clone() } else { format!("{name} {}", values.join(" ")) }
     };
     directives.iter().map(render).collect::<Vec<_>>().join("; ")
 }
 
+/// What a directive is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Script,
+    Style,
+    Request,
+}
+
 /// Adds `source` to the directive that governs a resource. `names` go from
 /// most to least specific; `default-src` comes after them.
-fn extend(directives: &mut Vec<(String, Vec<String>)>, names: &[&str], source: &str, inline: bool) {
+fn extend(directives: &mut Vec<(String, Vec<String>)>, names: &[&str], source: &str, kind: Kind) {
     let position = names.iter().find_map(|name| directives.iter().position(|(known, _)| known == name));
     let index = match position {
         Some(index) => index,
@@ -56,10 +64,11 @@ fn extend(directives: &mut Vec<(String, Vec<String>)>, names: &[&str], source: &
     let is_strict = sources.iter().any(|s| {
         let s = s.to_ascii_lowercase();
         ["'nonce-", "'sha256-", "'sha384-", "'sha512-"].iter().any(|p| s.starts_with(p))
-            || s == "'strict-dynamic'"
+            // Styles have no use for it, also when `default-src` names it for both.
+            || kind == Kind::Script && s == "'strict-dynamic'"
     });
     // Inline code is already allowed, and adding a nonce would forbid the page's own.
-    if inline && has("'unsafe-inline'") && !is_strict {
+    if kind != Kind::Request && has("'unsafe-inline'") && !is_strict {
         return;
     }
     sources.retain(|s| !s.eq_ignore_ascii_case("'none'"));
@@ -89,6 +98,12 @@ mod tests {
             ("script-src 'unsafe-inline' *", "script-src 'unsafe-inline' *"),
             ("script-src 'unsafe-inline' 'nonce-Z'", "script-src 'unsafe-inline' 'nonce-Z' 'nonce-N'"),
             ("connect-src 'none'", "connect-src https://a.example/x"),
+            // `'strict-dynamic'` is about scripts only.
+            ("style-src 'unsafe-inline' 'strict-dynamic'", "style-src 'unsafe-inline' 'strict-dynamic'"),
+            (
+                "default-src 'unsafe-inline' 'strict-dynamic'",
+                "default-src 'unsafe-inline' 'strict-dynamic'; script-src 'unsafe-inline' 'strict-dynamic' 'nonce-N'; style-src 'unsafe-inline' 'strict-dynamic'; connect-src 'unsafe-inline' 'strict-dynamic' https://a.example/x",
+            ),
             ("upgrade-insecure-requests;;", "upgrade-insecure-requests"),
             ("", ""),
         ] {
