@@ -14,6 +14,7 @@ pub use connect::{Connector, client_tls, connect_any};
 use crate::wire::Query;
 use ampulex_protocol::config::{UpstreamDetail, UpstreamUrl};
 use std::{fmt, future::Future, io, pin::Pin, time::Duration};
+use tokio::sync::Mutex;
 
 /// Connections close after this long without a query, to free their buffers.
 const IDLE: Duration = Duration::from_secs(30);
@@ -48,6 +49,28 @@ enum Kind {
     Https(https::Shared),
     #[cfg(feature = "quic")]
     Quic(quic::Shared),
+}
+
+/// Whether the shared connection takes a query now. No while someone else
+/// connects, too: that takes just as long.
+fn is_open<C>(current: &Mutex<Option<C>>, is_usable: impl FnOnce(&C) -> bool) -> bool {
+    current.try_lock().is_ok_and(|current| current.as_ref().is_some_and(is_usable))
+}
+
+/// The shared connection, and whether it was there before. Without a usable
+/// one, `open` makes the next one while other queries wait for it.
+async fn reuse_or_open<C: Clone, F: Future<Output = Result<C, TransportError>>>(
+    current: &Mutex<Option<C>>,
+    is_usable: impl FnOnce(&C) -> bool,
+    open: impl FnOnce() -> F,
+) -> Result<(C, bool), TransportError> {
+    let mut current = current.lock().await;
+    if let Some(connection) = current.as_ref().filter(|c| is_usable(c)) {
+        return Ok((connection.clone(), true));
+    }
+    let connection = Box::pin(open()).await?;
+    *current = Some(connection.clone());
+    Ok((connection, false))
 }
 
 /// Boxed for each kind of transport: one future for all of them would reserve

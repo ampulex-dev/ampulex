@@ -1,6 +1,6 @@
 //! DNS over TCP and TLS, with many queries sharing one connection.
 
-use super::{Connector, IDLE, MAX_SILENCE, TransportError};
+use super::{Connector, IDLE, MAX_SILENCE, TransportError, reuse_or_open};
 use crate::wire::{HEADER, Query, framed};
 use std::{
     collections::HashMap,
@@ -40,9 +40,8 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// No while someone else connects, too: that takes just as long.
     pub fn is_open(&self) -> bool {
-        self.current.try_lock().is_ok_and(|current| current.as_ref().is_some_and(Connection::is_open))
+        super::is_open(&self.current, Connection::is_open)
     }
 }
 
@@ -151,21 +150,14 @@ pub async fn exchange(
     // A reused connection may have been closed by the server just now, which
     // says nothing about its health. Try once more on a fresh one.
     for _ in 0..2 {
-        let (connection, reused) = {
-            let mut current = shared.current.lock().await;
-            match current.as_ref().filter(|c| c.is_open()) {
-                Some(connection) => (connection.clone(), true),
-                None => {
-                    let connection = if padded {
-                        Connection::start(Box::pin(connector.measured(connector.tls(&[b"dot"]))).await?)
-                    } else {
-                        Connection::start(Box::pin(connector.measured(connector.tcp())).await?)
-                    };
-                    *current = Some(connection.clone());
-                    (connection, false)
-                }
-            }
+        let open = || async {
+            Ok(if padded {
+                Connection::start(connector.measured(connector.tls(&[b"dot"])).await?)
+            } else {
+                Connection::start(connector.measured(connector.tcp()).await?)
+            })
         };
+        let (connection, reused) = reuse_or_open(&shared.current, Connection::is_open, open).await?;
         match connection.exchange(query, padded).await {
             Err(_) if reused && !connection.is_open() => {}
             result => return result,
