@@ -1,11 +1,11 @@
 # What is verified
 
-State of the acceptance criteria of the plan, with the evidence for each. A criterion is checked only when a test covers it
-or a measurement is recorded here. The open ones need hardware, devices or time that no automated test provides.
+What Ampulex has to meet, with the evidence for each criterion. A criterion is checked only when a test covers it or a
+measurement is recorded here. The open ones need hardware, devices or time that no automated test provides.
 
-Measured on 2026-12-24, the first table of phase 0 on 2026-12-28, and the router on 2026-12-30. "CI" means GitHub's x86-64 and ARM64 Linux runners; ARM64 there is a server, not a router.
+Measured on 2026-12-24, the first table below on 2026-12-28, and the router on 2026-12-30. "CI" means GitHub's x86-64 and ARM64 Linux runners; ARM64 there is a server, not a router.
 
-## Phase 0: assumptions
+## Assumptions
 
 - [x] RAM, CPU, latency and size on a real ARM64 router, see [below](#on-a-router).
 - [x] AdGuard Home on the same hardware: on x86-64 in [comparison.md](comparison.md), on the router [below](#on-a-router).
@@ -62,7 +62,7 @@ a second at most.
 Without a limit, Ampulex answered 6,900 queries per second from that computer, with 7.1 MiB. It was
 idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
 
-## Phase 1: DNS core
+## DNS core
 
 - [x] Outage, packet loss, slow upstream, recovery and total failure in simulated time: `ampulex-dns`, `upstream` tests.
 - [x] Losing the active upstream under load fails no query:
@@ -76,7 +76,7 @@ idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
   16.9 MiB at the end. The rate fell from 8,200 to about 7,000 queries per second after the first hour; a fresh daemon
   started after the run was no faster, so the machine had slowed down, not the daemon.
 
-## Phase 2: filtering, API and panel
+## Filtering, API and panel
 
 - [x] Every block shows list and rule: `resolves_blocks_explains_and_pauses`.
 - [x] Bad, oversized and interrupted updates keep the previous version: `bad_updates_keep_the_previous_version`,
@@ -92,7 +92,7 @@ idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
   crash, stop, what `sysupgrade` keeps and the dnsmasq commands of the guide in an OpenWrt container in CI.
 - [x] All three budget scenarios pass in CI.
 
-## Phase 3: explicit proxy and CA
+## Explicit proxy and CA
 
 - [x] Killing the proxy does not affect DNS: `runs_beside_dns_and_only_when_enabled`.
 - [ ] Enrollment on Windows, macOS, Linux, Android and iOS. Done on Linux: in Debian and Fedora, following the page's steps
@@ -104,7 +104,7 @@ idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
   without root, which the panel shows.
 - [x] Without the proxy there is no process or listener: `runs_beside_dns_and_only_when_enabled`.
 
-## Phase 4: cosmetics and compatibility
+## Cosmetics and compatibility
 
 - [x] Pinned apps recover without user action, after two failures: `refused_certificates_are_reported`,
   `repeated_failures_stop_inspection`, `pairs_survive_a_restart_without_waiting_for_the_disk`. *Not tried with a real pinned app.*
@@ -116,7 +116,7 @@ idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
   it. Run by hand, because it contacts the sites.
 - [x] Filtering can be turned off for one site: **Never inspect** in the query log and on the proxy page.
 
-## Phase 5: transparent mode
+## Transparent mode
 
 `crates/ampulexd/tests/gateway.sh` runs in CI on a simulated network and covers all of these.
 
@@ -125,7 +125,7 @@ idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
 - [x] Stopping removes every rule. After a crash, rules are inactive and disappear at the next start or reboot.
 - [x] Devices without the CA work at level 0 or 1.
 
-## Tests required for every phase
+## Parsers
 
 - [x] Parsers for DNS, lists, ClientHello and HTML are fuzzed (`fuzz/`, weekly in CI). First runs of 20 minutes each: 45
   million inputs for ClientHello, 7 for lists, 4 for compiled lists and 4 for pages without a finding. DNS messages had three
@@ -133,4 +133,4 @@ idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
 
 ## Not done
 
-- Clients (phase 6) are not part of this repository yet.
+- Clients are not part of this repository yet.

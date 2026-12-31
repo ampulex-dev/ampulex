@@ -127,8 +127,7 @@ a device that reaches the proxy by IPv4 cannot reach a public IPv6 address of th
 
 A public network behind another router is not attached to this one, so it counts as the internet.
 
-A connection that the daemon does not decide on within 10 seconds is closed. The redirection ends after a few seconds
-without the daemon, so later connections go directly.
+A connection that the daemon does not decide on within 10 seconds is closed.
 
 All rules are in the nftables table `inet ampulex` and depend on an entry that expires after five seconds unless Ampulex
 renews it. If the proxy or the daemon dies or freezes, traffic flows directly again in less than ten seconds. Stopping the
