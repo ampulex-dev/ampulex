@@ -481,6 +481,8 @@ impl App {
         write(&self.ignored_rules, ignored_rules);
         write(&self.document, new);
         self.configured.notify_waiters();
+        // Binding told the proxy before its rules were in place.
+        self.proxy.rules_changed.notify_one();
         // Compiles or downloads whatever the new settings need.
         self.lists.wake();
         warnings.extend(self.listener_warnings());

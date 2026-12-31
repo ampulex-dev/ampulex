@@ -60,7 +60,7 @@ impl Listeners {
 
     /// Stops the listeners that are not `wanted` any more and hold a port that
     /// other listeners have `claimed`, so that those can take it.
-    pub async fn release(&mut self, wanted: &[SocketAddr], claimed: &[SocketAddr]) {
+    async fn release(&mut self, wanted: &[SocketAddr], claimed: &[SocketAddr]) {
         let is_given_up =
             |old: &SocketAddr| !wanted.contains(old) && claimed.iter().any(|new| overlaps(*old, *new));
         let given_up: Vec<_> = self.active.keys().copied().filter(is_given_up).collect();
@@ -130,6 +130,18 @@ impl Listeners {
 impl Drop for Listeners {
     fn drop(&mut self) {
         self.active.values().for_each(JoinHandle::abort);
+    }
+}
+
+/// Frees the ports that pass from one group of listeners to another, before any
+/// group moves to the addresses it wants: two services can exchange their ports
+/// in one change.
+pub async fn release_claimed<const N: usize>(mut groups: [(&mut Listeners, &[SocketAddr]); N]) {
+    let wanted: [&[SocketAddr]; N] = std::array::from_fn(|n| groups[n].1);
+    for (n, (listeners, own)) in groups.iter_mut().enumerate() {
+        let others = wanted.iter().enumerate().filter(|(other, _)| *other != n);
+        let claimed: Vec<_> = others.flat_map(|(_, addresses)| addresses.iter().copied()).collect();
+        listeners.release(own, &claimed).await;
     }
 }
 
@@ -249,6 +261,21 @@ mod tests {
         listeners.release(&[], &[wildcard]).await;
         assert!(listeners.is_empty());
         tcp(wildcard).unwrap();
+    }
+
+    #[tokio::test]
+    async fn groups_can_exchange_their_ports() {
+        let address = async || SocketAddr::from(([127, 0, 0, 1], free_port().await));
+        let (one, two) = (address().await, address().await);
+        let (mut first, mut second) = (Listeners::default(), Listeners::default());
+        assert!(first.apply(&[one], serve).await.is_empty());
+        assert!(second.apply(&[two], serve).await.is_empty());
+        release_claimed([(&mut first, &[two]), (&mut second, &[one])]).await;
+        for (listeners, wanted) in [(&mut first, two), (&mut second, one)] {
+            let failures = listeners.apply(&[wanted], serve).await;
+            assert!(failures.is_empty(), "{wanted}: {failures:?} | expected: the port to be free");
+            assert_eq!(listeners.addresses().collect::<Vec<_>>(), [wanted]);
+        }
     }
 
     #[tokio::test]
