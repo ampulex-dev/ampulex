@@ -746,6 +746,13 @@ test('password managers see the change of the password as a form', async () => {
   expect(button(page.root, 'Change password').getAttribute('type')).toBe('submit');
 });
 
+test('a change leaves the errors of settings whose names begin the same', () => {
+  const issue = { path: 'dns.rate_limit_exempt[0]', message: 'not a network' };
+  store.issues = [issue, { path: 'dns.rate_limit', message: 'too many' }];
+  store.set('dns.rate_limit', 5);
+  expect(store.issues).toEqual([issue]);
+});
+
 test('lists of the draft grow, shrink and toggle, and errors inside them go', () => {
   store.issues = [{ path: 'filter.rules[0]', message: 'not a rule' }];
   store.append('filter.rules', 'a');
