@@ -1,24 +1,23 @@
 //! DNS over TCP and TLS, with many queries sharing one connection.
 
-use super::{Connector, IDLE, MAX_SILENCE, TransportError};
+use super::{Connector, IDLE, TransportError, reuse_or_open, silence::Silence};
 use crate::wire::{HEADER, Query, framed};
+use ampulex_platform::lock;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{Mutex as AsyncMutex, mpsc, oneshot},
-    time::{Instant, timeout},
+    time::timeout,
 };
 
 /// What an open connection waits for.
 #[derive(Default)]
 struct Unanswered {
     queries: HashMap<u16, oneshot::Sender<Vec<u8>>>,
-    /// When the oldest query since the last answer was sent. Queries that were
-    /// given up count too, because they tell the same about the connection.
-    silent_since: Option<Instant>,
+    silence: Silence,
 }
 
 /// `None` when the connection is closed.
@@ -40,9 +39,8 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// No while someone else connects, too: that takes just as long.
     pub fn is_open(&self) -> bool {
-        self.current.try_lock().is_ok_and(|current| current.as_ref().is_some_and(Connection::is_open))
+        super::is_open(&self.current, Connection::is_open)
     }
 }
 
@@ -58,7 +56,7 @@ impl Drop for Pending<'_> {
         // After an answer, another query may have the same id. Its entry still
         // has someone who listens; the own one has none from here on.
         self.answer.close();
-        if let Some(waiting) = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
+        if let Some(waiting) = lock(self.waiting).as_mut()
             && waiting.queries.get(&self.id).is_some_and(oneshot::Sender::is_closed)
         {
             waiting.queries.remove(&self.id);
@@ -95,12 +93,12 @@ impl Connection {
                         break;
                     }
                     let id = u16::from_be_bytes([message[0], message[1]]);
-                    let sender =
-                        shared.lock().unwrap_or_else(PoisonError::into_inner).as_mut().and_then(|waiting| {
-                            let sender = waiting.queries.remove(&id);
-                            waiting.silent_since = (!waiting.queries.is_empty()).then(Instant::now);
-                            sender
-                        });
+                    let sender = lock(&shared).as_mut().and_then(|waiting| {
+                        let sender = waiting.queries.remove(&id);
+                        // Also the answer to a query that was given up.
+                        waiting.silence.heard(!waiting.queries.is_empty());
+                        sender
+                    });
                     if let Some(sender) = sender {
                         let _ = sender.send(message);
                     }
@@ -108,22 +106,21 @@ impl Connection {
             };
             tokio::select! { () = write => {}, () = read => {} }
             // Dropping the senders tells every waiting query to retry.
-            shared.lock().unwrap_or_else(PoisonError::into_inner).take();
+            lock(&shared).take();
         });
         Self { outgoing, waiting }
     }
 
     fn is_open(&self) -> bool {
-        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_silent = |since: Instant| since.elapsed() >= MAX_SILENCE;
-        !self.outgoing.is_closed() && waiting.as_ref().is_some_and(|w| !w.silent_since.is_some_and(is_silent))
+        let waiting = lock(&self.waiting);
+        !self.outgoing.is_closed() && waiting.as_ref().is_some_and(|w| !w.silence.is_silent())
     }
 
     async fn exchange(&self, query: &Query, padded: bool) -> Result<Vec<u8>, TransportError> {
         let closed = || TransportError("connection closed".into());
         let (sender, receiver) = oneshot::channel();
         let id = {
-            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut waiting = lock(&self.waiting);
             let waiting = waiting.as_mut().ok_or_else(closed)?;
             if waiting.queries.len() >= MAX_PENDING {
                 return Err(TransportError("too many queries on one connection".into()));
@@ -133,7 +130,7 @@ impl Connection {
                 id = id.wrapping_add(1);
             }
             waiting.queries.insert(id, sender);
-            waiting.silent_since.get_or_insert_with(Instant::now);
+            waiting.silence.asked();
             id
         };
         let mut pending = Pending { waiting: &self.waiting, id, answer: receiver };
@@ -151,21 +148,14 @@ pub async fn exchange(
     // A reused connection may have been closed by the server just now, which
     // says nothing about its health. Try once more on a fresh one.
     for _ in 0..2 {
-        let (connection, reused) = {
-            let mut current = shared.current.lock().await;
-            match current.as_ref().filter(|c| c.is_open()) {
-                Some(connection) => (connection.clone(), true),
-                None => {
-                    let connection = if padded {
-                        Connection::start(Box::pin(connector.measured(connector.tls(&[b"dot"]))).await?)
-                    } else {
-                        Connection::start(Box::pin(connector.measured(connector.tcp())).await?)
-                    };
-                    *current = Some(connection.clone());
-                    (connection, false)
-                }
-            }
+        let open = || async {
+            Ok(if padded {
+                Connection::start(connector.measured(connector.tls(&[b"dot"])).await?)
+            } else {
+                Connection::start(connector.measured(connector.tcp()).await?)
+            })
         };
+        let (connection, reused) = reuse_or_open(&shared.current, Connection::is_open, open).await?;
         match connection.exchange(query, padded).await {
             Err(_) if reused && !connection.is_open() => {}
             result => return result,
@@ -191,7 +181,7 @@ pub async fn exchange_once(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::qtype;
+    use crate::{transport::MAX_SILENCE, wire::qtype};
     use tokio::time::{Duration, sleep};
 
     /// Sends a query and gives up after `patience`, as the resolver does.
@@ -254,6 +244,21 @@ mod tests {
         assert!(given_up.is_err());
         let entries = waiting.lock().unwrap().as_ref().map(|w| w.queries.len());
         assert_eq!(entries, Some(1), "expected: only the entry of the second query");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_to_a_query_that_was_given_up_ends_the_silence() {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(near);
+        tokio::spawn(async move {
+            let query = read_frame(&mut far).await.unwrap();
+            sleep(MAX_SILENCE / 2).await;
+            far.write_all(&framed(&query)).await.unwrap();
+            while read_frame(&mut far).await.is_ok() {}
+        });
+        assert!(!ask(&connection, Duration::from_secs(1)).await, "given up before the answer");
+        sleep(MAX_SILENCE * 2).await;
+        assert!(connection.is_open(), "silent since a query that got its answer late");
     }
 
     #[tokio::test(start_paused = true)]

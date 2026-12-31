@@ -1,5 +1,5 @@
 use super::{CONNECT_TIMEOUT, Connector, TransportError, random, stream};
-use crate::wire::{HEADER, Name, Query, code_name};
+use crate::wire::{HEADER, Name, Query, code_name, is_response, is_truncated, response_code};
 use ampulex_platform::udp::QuerySocket;
 use std::{future::pending, io, net::SocketAddr, slice::Iter, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -14,7 +14,7 @@ type Reply = Result<Vec<u8>, TransportError>;
 pub async fn exchange(connector: &Connector, query: &Query) -> Result<Vec<u8>, TransportError> {
     let addresses = connector.addresses().await?;
     let answer = exchange_with(&addresses, query).await?;
-    if answer[2] & 0x02 == 0 {
+    if !is_truncated(&answer) {
         return Ok(answer);
     }
     // Truncated: the full answer needs TCP.
@@ -138,13 +138,13 @@ fn send_to_next(servers: &mut Iter<'_, SocketAddr>, request: &[u8]) -> Result<Qu
 
 /// What a datagram means for this exchange; `None` if it is not for it.
 fn read_reply(datagram: &[u8], id: u16, query: &Query) -> Option<Reply> {
-    let is_reply = datagram.len() >= HEADER && datagram[..2] == id.to_be_bytes() && datagram[2] & 0x80 != 0;
+    let is_reply = datagram.len() >= HEADER && datagram[..2] == id.to_be_bytes() && is_response(datagram);
     if !is_reply {
         return None;
     }
     // Some servers, old ones above all, leave the question out of an error.
     // Such a reply only ends the exchange: it is no answer to pass on.
-    let code = datagram[3] & 0x0f;
+    let code = response_code(datagram);
     if datagram[4..6] == [0, 0] && code != 0 {
         let error = format!("answered {} without a question", code_name(code));
         return Some(Err(TransportError(error)));

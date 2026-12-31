@@ -60,6 +60,26 @@ pub(crate) fn framed(message: &[u8]) -> Vec<u8> {
     frame
 }
 
+/// Whether the header says that this is an answer, not a query.
+pub(crate) fn is_response(message: &[u8]) -> bool {
+    message.get(2).is_some_and(|flags| flags & 0x80 != 0)
+}
+
+/// Whether the sender left records out (the TC flag).
+pub(crate) fn is_truncated(message: &[u8]) -> bool {
+    message.get(2).is_some_and(|flags| flags & 0x02 != 0)
+}
+
+/// The response code in the header; SERVFAIL when the message ends before it.
+pub fn response_code(message: &[u8]) -> u8 {
+    message.get(3).map_or(rcode::SERVFAIL, |flags| flags & 0x0f)
+}
+
+/// Replaces the response code of a message with a whole header.
+pub(crate) fn set_response_code(message: &mut [u8], code: u8) {
+    message[3] = message[3] & 0xf0 | code;
+}
+
 pub fn type_name(qtype: u16) -> String {
     let name = match qtype {
         qtype::A => "A",
@@ -405,15 +425,14 @@ impl Query {
         if padded {
             // RFC 8467: pad queries to 128 bytes so their size reveals less.
             let missing = (128 - (out.len() + 4) % 128) % 128;
-            let at = out.len() - 2;
-            out[at..].copy_from_slice(&(missing as u16 + 4).to_be_bytes());
-            out.extend_from_slice(&[0, 12]);
-            out.extend_from_slice(&(missing as u16).to_be_bytes());
-            out.resize(out.len() + missing, 0);
+            write_padding(&mut out, missing);
         }
         out
     }
 }
+
+/// Length of the EDNS record that [`write_opt`] writes, which has no options.
+const OPT_LENGTH: usize = 11;
 
 fn write_opt(out: &mut Vec<u8>, dnssec_ok: bool) {
     out.extend_from_slice(&[0, 0, 41]);
@@ -526,8 +545,7 @@ impl Answer {
         if message.len() < HEADER {
             return Err(WireError::Truncated);
         }
-        let flags = u16_at(message, 2)?;
-        if flags & 0x8000 == 0 || u16_at(message, 4)? != 1 {
+        if !is_response(message) || u16_at(message, 4)? != 1 {
             return Err(WireError::Mismatch);
         }
         let (name, at) = Name::read(message, HEADER)?;
@@ -538,7 +556,7 @@ impl Answer {
             return Err(WireError::Mismatch);
         }
         let mut out = message.to_vec();
-        let code = (flags & 0xf) as u8;
+        let code = response_code(message);
         let mut answered = false;
         let mut negative = None;
         let (mut ttl, mut has_cname, mut bogus) = (u32::MAX, false, false);
@@ -588,7 +606,7 @@ impl Answer {
             rcode::NOERROR | rcode::NXDOMAIN => negative.unwrap_or(0).min(limits.negative).min(ttl),
             _ => 0,
         };
-        Ok(Self { message: out.into(), code, ttl, has_cname, truncated: flags & 0x0200 != 0, bogus })
+        Ok(Self { message: out.into(), code, ttl, has_cname, truncated: is_truncated(message), bogus })
     }
 
     pub fn addresses(&self) -> Vec<IpAddr> {
@@ -706,7 +724,7 @@ fn finish_reply(out: &mut Vec<u8>, request: &[u8], query: &Query, age: Option<Ag
             at = record.end;
         }
     }
-    let opt = if query.edns.is_some() { 11 } else { 0 };
+    let opt = if query.edns.is_some() { OPT_LENGTH } else { 0 };
     if out.len() + opt > limit {
         out.truncate((question_end + 4).min(out.len()));
         out[2] |= 0x02;
@@ -749,16 +767,24 @@ pub fn pad(reply: &mut Vec<u8>) {
         return;
     }
     let missing = ((ANSWER_BLOCK - (end + 4) % ANSWER_BLOCK) % ANSWER_BLOCK).min(MAX_MESSAGE - end - 4);
-    reply[end - 2..].copy_from_slice(&(missing as u16 + 4).to_be_bytes());
-    reply.extend_from_slice(&PADDING.to_be_bytes());
-    reply.extend_from_slice(&(missing as u16).to_be_bytes());
-    reply.resize(end + 4 + missing, 0);
+    write_padding(reply, missing);
+}
+
+/// Appends an option of `length` zeros to a message that ends with an EDNS
+/// record without options.
+fn write_padding(message: &mut Vec<u8>, length: usize) {
+    let end = message.len();
+    // The length of the record's data: this option alone.
+    message[end - 2..].copy_from_slice(&(length as u16 + 4).to_be_bytes());
+    message.extend_from_slice(&PADDING.to_be_bytes());
+    message.extend_from_slice(&(length as u16).to_be_bytes());
+    message.resize(end + 4 + length, 0);
 }
 
 /// Seconds a reply stays good, for caches that only see the message around it:
 /// its smallest TTL. 0 for errors and replies without records.
 pub fn freshness(reply: &[u8]) -> u32 {
-    if reply.len() < HEADER || !matches!(reply[3] & 0x0f, rcode::NOERROR | rcode::NXDOMAIN) {
+    if reply.len() < HEADER || !matches!(response_code(reply), rcode::NOERROR | rcode::NXDOMAIN) {
         return 0;
     }
     let Ok(records) = Records::new(reply) else { return 0 };
@@ -843,7 +869,7 @@ pub fn write_local(
 /// Error reply for a message that could not be parsed; `None` when even that
 /// would be unsafe, for example for another server's answer.
 pub fn write_format_error(out: &mut Vec<u8>, request: &[u8], error: WireError) -> Option<()> {
-    if request.len() < HEADER || request[2] & 0x80 != 0 {
+    if request.len() < HEADER || is_response(request) {
         return None;
     }
     let code = if error == WireError::Unsupported { rcode::NOTIMP } else { rcode::FORMERR };
@@ -1109,7 +1135,7 @@ mod tests {
         assert_eq!(freshness(&[0; 4]), 0);
         // The minimum of an SOA is smaller than its TTL.
         let mut negative = local(rcode::NOERROR, LocalData::Empty, 300);
-        let at = negative.len() - 11 - 4;
+        let at = negative.len() - OPT_LENGTH - 4;
         negative[at..at + 4].copy_from_slice(&30u32.to_be_bytes());
         assert_eq!(freshness(&negative), 30);
     }
@@ -1274,26 +1300,17 @@ mod tests {
     }
 
     #[test]
-    fn validation_errors_are_recognized() {
-        let query = query("bogus.example", qtype::A);
-        let mut raw = response(&query, rcode::SERVFAIL, &[], &[]);
-        assert!(!Answer::parse(&raw, &query, LIMITS).unwrap().bogus);
-        let length_at = raw.len() - 2;
-        raw[length_at..].copy_from_slice(&[0, 6]);
-        raw.extend_from_slice(&[0, 15, 0, 2, 0, 6]);
-        assert!(Answer::parse(&raw, &query, LIMITS).unwrap().bogus);
-    }
-
-    #[test]
     fn validation_errors_count_only_with_servfail() {
         let query = query("example.com", qtype::A);
-        for code in [rcode::NOERROR, rcode::NXDOMAIN] {
-            // Resolvers add them to answers they did not validate, as asked.
+        let is_bogus = |raw: &[u8]| Answer::parse(raw, &query, LIMITS).unwrap().bogus;
+        // Resolvers also add them to answers they did not validate, as asked.
+        for (code, expected) in [(rcode::SERVFAIL, true), (rcode::NOERROR, false), (rcode::NXDOMAIN, false)] {
             let mut raw = response(&query, code, &[], &[]);
+            assert!(!is_bogus(&raw), "{} without an error", code_name(code));
             let length_at = raw.len() - 2;
             raw[length_at..].copy_from_slice(&[0, 6]);
             raw.extend_from_slice(&[0, 15, 0, 2, 0, 6]);
-            assert!(!Answer::parse(&raw, &query, LIMITS).unwrap().bogus, "{}", code_name(code));
+            assert_eq!(is_bogus(&raw), expected, "{}", code_name(code));
         }
     }
 

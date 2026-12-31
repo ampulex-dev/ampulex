@@ -5,6 +5,7 @@ use crate::{
     transport::{Resources, Transport, TransportError, random},
     wire::{Answer, Name, Query, TtlLimits, qtype, rcode},
 };
+use ampulex_platform::lock;
 use ampulex_protocol::{
     api::{HealthState, UpstreamStatus},
     config::{DnsConfig, NO_FALLBACK, Strategy, UpstreamDetail, UpstreamUrl},
@@ -16,7 +17,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc, LazyLock, Mutex, PoisonError,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::Poll,
@@ -83,7 +84,7 @@ impl Upstream {
     }
 
     fn health<T>(&self, use_health: impl FnOnce(&mut Health) -> T) -> T {
-        use_health(&mut self.health.lock().unwrap_or_else(PoisonError::into_inner))
+        use_health(&mut lock(&self.health))
     }
 
     fn record(&self, outcome: Outcome) {
@@ -95,7 +96,7 @@ impl Upstream {
 
     fn note_error(&self, error: String) {
         self.failures.fetch_add(1, Ordering::Relaxed);
-        *self.last_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        *lock(&self.last_error) = Some(error);
     }
 
     /// Measures the upstream with a neutral query that reveals nothing.
@@ -132,9 +133,7 @@ fn check_probe(raw: &[u8], query: &Query) -> Result<(), String> {
         Judgement::Accept(_) => Ok(()),
         Judgement::Servfail(_) => Err("answered SERVFAIL".into()),
         Judgement::Bogus => Err("answered that DNSSEC validation failed".into()),
-        Judgement::Reject(error) if error == crate::wire::code_name(rcode::REFUSED) => {
-            Err("reachable, but does not resolve public names (answered REFUSED)".into())
-        }
+        Judgement::Refused => Err("reachable, but does not resolve public names (answered REFUSED)".into()),
         Judgement::Reject(error) => Err(format!("answered {error}")),
     }
 }
@@ -232,6 +231,8 @@ enum Judgement {
     Accept(Answer),
     Servfail(Answer),
     Bogus,
+    Refused,
+    /// No answer for another reason.
     Reject(String),
 }
 
@@ -242,6 +243,7 @@ fn judge(raw: &[u8], query: &Query, limits: TtlLimits) -> Judgement {
         Ok(answer) => match answer.code {
             rcode::NOERROR | rcode::NXDOMAIN => Judgement::Accept(answer),
             rcode::SERVFAIL => Judgement::Servfail(answer),
+            rcode::REFUSED => Judgement::Refused,
             code => Judgement::Reject(crate::wire::code_name(code).into()),
         },
     }
@@ -488,6 +490,7 @@ impl Upstreams {
                     servfail.get_or_insert(Resolved { answer, upstream: upstream.url.clone() });
                     continue;
                 }
+                Ok(Judgement::Refused) => "REFUSED".into(),
                 Ok(Judgement::Reject(error)) => error,
                 Err(error) => error.0,
             };
@@ -542,7 +545,7 @@ impl Upstreams {
                     p95_us: health.p95_us(),
                     queries: upstream.queries.load(Ordering::Relaxed),
                     failures: upstream.failures.load(Ordering::Relaxed),
-                    last_error: upstream.last_error.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+                    last_error: lock(&upstream.last_error).clone(),
                 }
             })
             .collect()
@@ -590,6 +593,7 @@ fn finish_in_background(attempts: Vec<Attempt>, query: &Arc<Query>, deadline: In
                         return upstream.record(Outcome::Success { latency_us: micros(started) });
                     }
                     Judgement::Servfail(_) | Judgement::Bogus => return upstream.record(Outcome::Servfail),
+                    Judgement::Refused => "REFUSED".into(),
                     Judgement::Reject(error) => error,
                 },
                 Ok(Err(error)) => error.0,

@@ -1,7 +1,7 @@
 //! DNS over HTTPS (RFC 8484) on one shared HTTP/2 connection.
 
 use super::{
-    Connector, IDLE, TransportError,
+    Connector, IDLE, TransportError, reuse_or_open,
     silence::{Owed, Silence},
 };
 use crate::wire::{HEADER, MAX_MESSAGE, Query};
@@ -64,10 +64,8 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// No while someone else connects, too: that takes just as long.
     pub fn is_open(&self) -> bool {
-        let is_open = |c: &Connection| c.activity.is_usable();
-        self.current.try_lock().is_ok_and(|current| current.as_ref().is_some_and(is_open))
+        super::is_open(&self.current, |c| c.activity.is_usable())
     }
 
     fn request(&self, connector: &Connector, length: usize) -> Result<http::Request<()>, TransportError> {
@@ -157,19 +155,8 @@ pub async fn exchange(
     query: &Query,
 ) -> Result<Vec<u8>, TransportError> {
     for _ in 0..2 {
-        let (connection, reused) = {
-            let mut current = shared.current.lock().await;
-            match current.as_ref().filter(|c| c.activity.is_usable()) {
-                Some(connection) => (connection.clone(), true),
-                None => {
-                    let connection =
-                        Box::pin(connector.measured(connect(connector, Arc::downgrade(&shared.current))))
-                            .await?;
-                    *current = Some(connection.clone());
-                    (connection, false)
-                }
-            }
-        };
+        let open = || connector.measured(connect(connector, Arc::downgrade(&shared.current)));
+        let (connection, reused) = reuse_or_open(&shared.current, |c| c.activity.is_usable(), open).await?;
         let owed = connection.activity.send();
         let result = request(connector, shared, connection.sender, query, owed).await;
         match result {

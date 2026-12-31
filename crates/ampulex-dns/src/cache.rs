@@ -4,12 +4,13 @@
 //! newest one. A hit only sets a flag, so one-time names leave before popular ones.
 
 use crate::wire::{Answer, HEADER, Query};
+use ampulex_platform::lock;
 use hashbrown::HashTable;
 use std::{
     borrow::Borrow,
     collections::VecDeque,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -436,7 +437,7 @@ impl Cache {
 
     fn shard(&self, hash: u64) -> MutexGuard<'_, Shard> {
         // The index uses the lowest and the highest bits.
-        self.shards[(hash >> 48) as usize % SHARDS].lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.shards[(hash >> 48) as usize % SHARDS])
     }
 
     /// In tenths of a second.
@@ -519,7 +520,7 @@ impl Cache {
     /// Changes the size, evicting entries when it shrinks.
     pub fn resize(&self, limit: usize) {
         for shard in &self.shards {
-            shard.lock().unwrap_or_else(PoisonError::into_inner).resize(shard_limit(limit));
+            lock(shard).resize(shard_limit(limit));
         }
     }
 
@@ -527,13 +528,13 @@ impl Cache {
     pub fn clear(&self) {
         self.cleared.fetch_add(1, Ordering::AcqRel);
         for shard in &self.shards {
-            let mut shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut shard = lock(shard);
             *shard = Shard::new(shard.limit, shard.seed);
         }
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().unwrap_or_else(PoisonError::into_inner).used()).sum()
+        self.shards.iter().map(|s| lock(s).used()).sum()
     }
 }
 

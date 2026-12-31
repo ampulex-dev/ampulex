@@ -8,7 +8,7 @@
 //! With one, a query that has to wait for an earlier answer counts from the time
 //! at which it was due, so the latency includes what a slow server holds up.
 
-use ampulex_dns::wire::{Name, Query, qtype};
+use ampulex_dns::wire::{Name, Query, qtype, rcode, response_code};
 use std::{
     net::{SocketAddr, UdpSocket},
     sync::Arc,
@@ -68,7 +68,8 @@ fn client(
         if answered {
             outcome.latencies.push(started.elapsed().as_micros() as u32);
             // SERVFAIL and REFUSED are failures; NXDOMAIN is an answer.
-            outcome.failed += u32::from(matches!(buffer[3] & 15, 2 | 5));
+            let code = response_code(&buffer);
+            outcome.failed += u32::from(matches!(code, rcode::SERVFAIL | rcode::REFUSED));
         } else {
             outcome.lost += 1;
         }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     server::tests::{resolver, resolver_with},
-    wire::{Answer, Query, TtlLimits, qtype},
+    wire::{Answer, Query, TtlLimits, framed, qtype},
 };
 use rustls::{
     ClientConfig, HandshakeKind, RootCertStore,
@@ -89,9 +89,7 @@ fn answer(reply: &[u8], name: &str) -> Answer {
 
 /// Sends one query over DNS over TLS and returns the reply.
 async fn ask(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), query: &[u8]) -> Vec<u8> {
-    let mut frame = (query.len() as u16).to_be_bytes().to_vec();
-    frame.extend_from_slice(query);
-    stream.write_all(&frame).await.unwrap();
+    stream.write_all(&framed(query)).await.unwrap();
     stream.flush().await.unwrap();
     let mut reply = vec![0; usize::from(stream.read_u16().await.unwrap())];
     stream.read_exact(&mut reply).await.unwrap();

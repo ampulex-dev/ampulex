@@ -1,11 +1,12 @@
 use super::{CONNECT_TIMEOUT, TransportError, clock::IssuedMeansStarted, udp};
 use crate::wire::{Answer, Name, Query, TtlLimits, qtype};
+use ampulex_platform::lock;
 use ampulex_protocol::config::UpstreamUrl;
 use rustls::{ClientConfig, RootCertStore, client::WebPkiServerVerifier, pki_types::ServerName};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
     time::Duration,
@@ -25,10 +26,6 @@ const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(2);
 const REFRESH_WAIT: Duration = Duration::from_millis(500);
 /// How long old addresses serve again after no new ones were found.
 const REFRESH_AGAIN_AFTER: Duration = Duration::from_secs(300);
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Shared by all transports of a configuration.
 #[derive(Clone)]

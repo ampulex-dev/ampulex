@@ -4,7 +4,10 @@
 //! the root key can move offline while inspection keeps working. Only the
 //! proxy process opens these files.
 
-use ampulex_platform::files::{create_private_directory, write_private};
+use ampulex_platform::{
+    files::{create_private_directory, write_private},
+    lock,
+};
 use aws_lc_rs::digest;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -20,7 +23,7 @@ use std::{
     fs,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use time::OffsetDateTime;
@@ -419,7 +422,7 @@ impl Authority {
 
     fn cached(&self, key: &str, hosts: &[String]) -> Result<Arc<CertifiedKey>, CaError> {
         let now = OffsetDateTime::now_utc();
-        let mut leaves = self.leaves.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut leaves = lock(&self.leaves);
         // One made while the clock was ahead is not valid yet.
         let is_current = |leaf: &&Leaf| leaf.starts <= now && leaf.expires - now > DAY;
         if let Some(leaf) = leaves.get(key).filter(is_current) {

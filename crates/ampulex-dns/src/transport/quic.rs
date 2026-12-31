@@ -3,6 +3,7 @@
 use super::{
     CONNECT_TIMEOUT, Connector, IDLE, TransportError,
     connect::staggered,
+    reuse_or_open,
     silence::{Owed, Silence},
 };
 use crate::wire::{HEADER, MAX_MESSAGE, Query, framed};
@@ -24,9 +25,8 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// No while someone else connects, too: that takes just as long.
     pub fn is_open(&self) -> bool {
-        self.current.try_lock().is_ok_and(|current| current.as_ref().is_some_and(is_usable))
+        super::is_open(&self.current, is_usable)
     }
 }
 
@@ -97,19 +97,12 @@ pub async fn exchange(
     query: &Query,
 ) -> Result<Vec<u8>, TransportError> {
     for _ in 0..2 {
-        let (connection, silence, reused) = {
-            let mut current = shared.current.lock().await;
-            match current.as_ref().filter(|current| is_usable(current)) {
-                Some((_, connection, silence)) => (connection.clone(), silence.clone(), true),
-                None => {
-                    let (endpoint, connection) = Box::pin(connector.measured(connect(connector))).await?;
-                    tokio::spawn(drop_when_closed(endpoint.clone(), Arc::downgrade(&shared.current)));
-                    let silence = Arc::new(Silence::default());
-                    *current = Some((endpoint, connection.clone(), silence.clone()));
-                    (connection, silence, false)
-                }
-            }
+        let open = || async {
+            let (endpoint, connection) = connector.measured(connect(connector)).await?;
+            tokio::spawn(drop_when_closed(endpoint.clone(), Arc::downgrade(&shared.current)));
+            Ok((endpoint, connection, Arc::default()))
         };
+        let ((_, connection, silence), reused) = reuse_or_open(&shared.current, is_usable, open).await?;
         match request(&connection, query, silence.send()).await {
             Err(_) if reused && connection.close_reason().is_some() => {}
             result => return result,

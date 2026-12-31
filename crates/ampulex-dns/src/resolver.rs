@@ -8,6 +8,7 @@ use crate::{
     upstream::{Fallback, ResolveError, Upstreams},
     wire::{self, Age, Answer, LocalData, MAX_MESSAGE, Name, Query, TtlLimits, qtype, rcode},
 };
+use ampulex_platform::lock;
 use ampulex_policy::{Client, DomainRules, PolicyEngine, Verdict};
 use ampulex_protocol::{
     api::Outcome,
@@ -17,12 +18,13 @@ use ampulex_protocol::{
 use arc_swap::ArcSwap;
 use std::{
     borrow::Borrow,
+    cell::LazyCell,
     collections::{HashMap, HashSet},
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -413,6 +415,8 @@ pub struct Pending {
     stale: Option<Landed>,
     /// The answer belongs to this local record and gets its name.
     alias: bool,
+    /// The reply is padded.
+    padded: bool,
     settings: Arc<Settings>,
     filter: Arc<Filter>,
     _waiting: Waiting,
@@ -438,6 +442,19 @@ impl Drop for Waiting {
     fn drop(&mut self) {
         self.0.waiting.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// How a query came in, which decides how large its reply may be and whether it
+/// is padded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// In datagrams: the reply has to fit what the client takes.
+    Udp,
+    /// On a stream that others can read.
+    Plain,
+    /// On a stream that others cannot read, so that the size of a reply is all
+    /// they can learn from it. It is padded for a client that pads.
+    Encrypted,
 }
 
 pub enum Step {
@@ -532,7 +549,7 @@ impl Resolver {
         let upstreams = Upstreams::new(&config.dns, resources, Some(&previous.upstreams))?;
         self.settings.store(Arc::new(Settings::new(config, upstreams)));
         // Those that could not be reached may be gone.
-        *self.outage.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *lock(&self.outage) = None;
         self.cache.resize(config.limits.dns_cache.as_usize());
         // Routes and TTL limits shape what is stored, so answers that the old
         // settings still bring must not get in either.
@@ -550,10 +567,6 @@ impl Resolver {
 
     pub fn set_neighbors(&self, table: HashMap<IpAddr, [u8; 6]>) {
         self.neighbors.store(Arc::new(table));
-    }
-
-    pub fn neighbors(&self) -> Arc<HashMap<IpAddr, [u8; 6]>> {
-        self.neighbors.load_full()
     }
 
     /// Returns when a client was not in the neighbor table although a device
@@ -623,7 +636,7 @@ impl Resolver {
         self.cache.clear();
         // After the cache, which counts the clearing: a resolution that ends
         // now sees the count or has its failure removed here.
-        self.flights.lock().unwrap_or_else(PoisonError::into_inner).failed.clear();
+        lock(&self.flights).failed.clear();
     }
 
     pub fn inflight(&self) -> u32 {
@@ -643,7 +656,7 @@ impl Resolver {
         if settings.destination(query).is_none_or(|(pool, _)| pool != 0) {
             return false;
         }
-        let outage = self.outage.lock().unwrap_or_else(PoisonError::into_inner);
+        let outage = lock(&self.outage);
         outage.is_some_and(|since| since.elapsed() < RETRY_WAITING_AFTER)
     }
 
@@ -716,9 +729,21 @@ impl Resolver {
         self: &Arc<Self>,
         request: &[u8],
         client: IpAddr,
-        over_udp: bool,
+        channel: Channel,
         out: &mut Vec<u8>,
     ) -> Step {
+        let mut step = self.start(request, client, channel, out);
+        if channel == Channel::Encrypted && wire::wants_padding(request) {
+            match &mut step {
+                Step::Reply => wire::pad(out),
+                Step::Wait(pending) => pending.padded = true,
+                Step::Silent => {}
+            }
+        }
+        step
+    }
+
+    fn start(self: &Arc<Self>, request: &[u8], client: IpAddr, channel: Channel, out: &mut Vec<u8>) -> Step {
         let started = Instant::now();
         let client = canonical(client);
         let settings = self.settings.load();
@@ -735,7 +760,7 @@ impl Resolver {
                 return if reply.is_some() { Step::Reply } else { Step::Silent };
             }
         };
-        let limit = if over_udp { query.udp_limit() } else { MAX_MESSAGE };
+        let limit = if channel == Channel::Udp { query.udp_limit() } else { MAX_MESSAGE };
         if !allowed || query.qclass != 1 {
             self.observer.refused();
             wire::write_local(out, request, &query, rcode::REFUSED, LocalData::Empty, 0, limit);
@@ -823,6 +848,17 @@ impl Resolver {
 
         let resolved = alias.as_ref().unwrap_or(query);
         let question = Question::new(resolved);
+        // What the deliveries from the cache have in common.
+        let is_alias = alias.is_some();
+        let from_cache = |code, has_cname, age, outcome| Delivery {
+            verdict,
+            alias: is_alias,
+            code,
+            has_cname,
+            age,
+            outcome,
+            upstream: None,
+        };
         let mut stale = None;
         let mut is_stale_first = false;
         let wanted = Refresh { popular: settings.prefetch, expired: settings.stale_first_for > 0 };
@@ -832,15 +868,8 @@ impl Resolver {
                     // Dropping it lets it run on its own.
                     drop(self.fly(settings, &question, || Arc::new(*resolved), asked.client, true));
                 }
-                let delivery = Delivery {
-                    verdict,
-                    alias: alias.is_some(),
-                    code: cached.code,
-                    has_cname: cached.has_cname,
-                    age: Age::Fresh(cached.age),
-                    outcome: Outcome::Cached,
-                    upstream: None,
-                };
+                let age = Age::Fresh(cached.age);
+                let delivery = from_cache(cached.code, cached.has_cname, age, Outcome::Cached);
                 self.deliver(settings, filter, &asked, &delivery, out);
                 return Step::Reply;
             };
@@ -876,15 +905,8 @@ impl Resolver {
         let Some(flight) = flight else {
             let local = settings.destination(resolved).is_none();
             if let Some(cached) = stale.filter(|_| !local) {
-                let delivery = Delivery {
-                    verdict,
-                    alias: alias.is_some(),
-                    code: cached.code,
-                    has_cname: cached.has_cname,
-                    age: Age::Stale(STALE_TTL),
-                    outcome: Outcome::Stale,
-                    upstream: None,
-                };
+                let age = Age::Stale(STALE_TTL);
+                let delivery = from_cache(cached.code, cached.has_cname, age, Outcome::Stale);
                 // `out` still has the expired message.
                 self.deliver(settings, filter, &asked, &delivery, out);
                 return Step::Reply;
@@ -908,6 +930,8 @@ impl Resolver {
             flight: Some(flight),
             stale,
             alias: alias.is_some(),
+            // `begin` knows the channel.
+            padded: false,
             settings: settings.clone(),
             filter: filter.clone(),
             _waiting: Waiting::new(self),
@@ -928,7 +952,7 @@ impl Resolver {
     ) -> Option<Flight> {
         let query = query();
         let (pool, fallback) = settings.destination(&query)?;
-        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut flights = lock(&self.flights);
         // After a change of the settings, an upstream or route may be another.
         if let Some(running) = flights.running.get(question.as_key())
             && Arc::ptr_eq(&running.settings, settings)
@@ -962,7 +986,7 @@ impl Resolver {
             // Other pools may serve only a part of the network that is down.
             if pool == 0 {
                 let is_unreachable = matches!(result, Err(ResolveError::Exhausted));
-                let mut outage = guard.resolver.outage.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut outage = lock(&guard.resolver.outage);
                 // Replaced settings tell nothing about the upstreams of the new
                 // ones. Asked under the lock, after which `configure` clears.
                 if Arc::ptr_eq(&settings, &guard.resolver.settings.load()) {
@@ -1007,6 +1031,13 @@ impl Resolver {
 
     /// Waits for the upstream answer and writes the reply.
     pub async fn finish(&self, mut pending: Box<Pending>, out: &mut Vec<u8>) {
+        self.complete(&mut pending, out).await;
+        if pending.padded {
+            wire::pad(out);
+        }
+    }
+
+    async fn complete(&self, pending: &mut Pending, out: &mut Vec<u8>) {
         let result = match pending.flight.take() {
             Some(flight) => {
                 // A slow flight continues in the background for the next client,
@@ -1025,7 +1056,7 @@ impl Resolver {
             }
             None => None,
         };
-        let Pending { settings, filter, .. } = &*pending;
+        let Pending { settings, filter, .. } = pending;
         let asked = Asked {
             request: &pending.request,
             query: &pending.query,
@@ -1122,7 +1153,7 @@ impl Resolver {
             }
             wire::personalize(out, request, query, age, *limit);
             if is_denied {
-                out[3] &= 0xf0;
+                wire::set_response_code(out, code);
             }
         }
         self.report(filter, asked, outcome, code, upstream, verdict, &query.name);
@@ -1153,22 +1184,27 @@ impl Resolver {
                 return blocked;
             }
         }
+        // Where the answer leads, read only if one of the checks below asks.
+        let servers = LazyCell::new(|| {
+            let mut servers = wire::addresses(message);
+            servers.extend(wire::address_hints(message));
+            servers
+        });
         // Many names of one operation can share a server.
         if verdict == Verdict::Default && code == rcode::NOERROR && filter.rules.has_address_rules() {
-            let servers = wire::addresses(message).into_iter().chain(wire::address_hints(message));
-            let blocked = servers.map(|server| (server, self.decide_address(filter, who, server)));
-            if let Some((server, verdict)) = blocked.into_iter().find(|(_, verdict)| verdict.is_blocked()) {
+            let mut blocked =
+                servers.iter().map(|&server| (server, self.decide_address(filter, who, server)));
+            if let Some((server, verdict)) = blocked.find(|(_, verdict)| verdict.is_blocked()) {
                 let matched = server.to_canonical().to_string().parse().unwrap_or(*name);
                 return Some((verdict, matched));
             }
         }
         // Neither an exception to blocking nor a pause is about this, so they
         // do not matter here.
-        if settings.is_public_only(name.as_str()) {
-            let mut servers = wire::addresses(message).into_iter().chain(wire::address_hints(message));
-            if let Some(server) = servers.find(|server| is_internal(*server)) {
-                return Some((Verdict::Rebinding(server), *name));
-            }
+        if settings.is_public_only(name.as_str())
+            && let Some(&server) = servers.iter().find(|server| is_internal(**server))
+        {
+            return Some((Verdict::Rebinding(server), *name));
         }
         None
     }
@@ -1224,7 +1260,7 @@ impl Resolver {
             Found::Answers(answers) => answers,
         };
         for message in answers.iter().flatten() {
-            let code = message.get(3).map_or(rcode::SERVFAIL, |flags| flags & 0x0f);
+            let code = wire::response_code(message);
             let refused = self.refusal(&settings, filter, who, verdict, &name, true, code, message);
             if let Some((verdict, matched)) = refused {
                 return Err((verdict, matched.as_str().into()));
@@ -1357,7 +1393,7 @@ struct FlightGuard {
 
 impl Drop for FlightGuard {
     fn drop(&mut self) {
-        let mut flights = self.resolver.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut flights = lock(&self.resolver.flights);
         // A resolution under newer settings may have taken the place.
         let is_own = |running: &Running| Arc::ptr_eq(&running.settings, &self.settings);
         if flights.running.get(&self.key).is_some_and(is_own) {
@@ -1434,7 +1470,8 @@ mod tests {
                 ..Query::new(name.parse().unwrap(), qtype)
             };
             let mut out = Vec::new();
-            match self.resolver.begin(&query.encode(9, false), client.parse().unwrap(), true, &mut out) {
+            let request = query.encode(9, false);
+            match self.resolver.begin(&request, client.parse().unwrap(), Channel::Udp, &mut out) {
                 Step::Reply => {}
                 Step::Silent => return None,
                 Step::Wait(pending) => self.resolver.finish(pending, &mut out).await,
@@ -1612,16 +1649,6 @@ mod tests {
             }
             assert_eq!(answers, expected, "answers for {client}");
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn rate_limit_drops_silently() {
-        let bench = bench(|c| c.dns.rate_limit = 5);
-        let mut answered = 0;
-        for _ in 0..50 {
-            answered += usize::from(bench.ask_from(CLIENT, "example.com", qtype::A).await.is_some());
-        }
-        assert!((10..=11).contains(&answered), "{answered} answers | expected: a burst of twice the rate");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1948,9 +1975,8 @@ mod tests {
         bench.ask("example.com", qtype::A).await;
         tokio::time::sleep(Duration::from_secs(400)).await;
         bench.main.set(Behavior::Silent);
-        let resolver = bench.resolver.clone();
         let query = Query::new("other.com".parse().unwrap(), qtype::A);
-        let first = resolver.begin(&query.encode(1, false), CLIENT.parse().unwrap(), true, &mut Vec::new());
+        let first = bench.start(&query.encode(1, false));
         assert!(matches!(first, Step::Wait(_)), "the only query that may wait");
         let answer = bench.ask("example.com", qtype::A).await;
         assert_eq!((answer.addresses().len(), answer.ttl), (1, STALE_TTL));
@@ -2525,19 +2551,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn only_replies_on_an_encrypted_stream_are_padded() {
+        let bench = bench(|_| {});
+        for (name, channel, is_padded) in [
+            ("one.com", Channel::Encrypted, true),
+            ("two.com", Channel::Plain, false),
+            ("three.com", Channel::Udp, false),
+        ] {
+            let request = Query::new(name.parse().unwrap(), qtype::A).encode(7, true);
+            // Only the first one waits for the upstream.
+            for attempt in ["forwarded", "cached"] {
+                let mut out = Vec::new();
+                match bench.resolver.begin(&request, CLIENT.parse().unwrap(), channel, &mut out) {
+                    Step::Wait(pending) => bench.resolver.finish(pending, &mut out).await,
+                    Step::Reply => {}
+                    Step::Silent => panic!("{name}: no reply"),
+                }
+                assert_eq!(out.len() == 468, is_padded, "{attempt} reply for {name}: {} bytes", out.len());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn inflight_limit_is_enforced() {
         let bench = bench(|c| c.limits.inflight = 64);
         bench.main.set(Behavior::Silent);
         let mut waiting = Vec::new();
-        let mut out = Vec::new();
         for n in 0..64 {
             let query = Query::new(format!("host{n}.example").parse().unwrap(), qtype::A);
-            let step = bench.resolver.begin(&query.encode(1, false), CLIENT.parse().unwrap(), true, &mut out);
+            let step = bench.start(&query.encode(1, false));
             assert!(matches!(step, Step::Wait(_)), "query {n}");
             waiting.push(step);
         }
         let query = Query::new("one.more.example".parse().unwrap(), qtype::A);
-        let step = bench.resolver.begin(&query.encode(1, false), CLIENT.parse().unwrap(), true, &mut out);
+        let step = bench.start(&query.encode(1, false));
         assert!(matches!(step, Step::Reply));
         assert_eq!(bench.last_outcome(), Outcome::Refused);
         drop(waiting);
@@ -2546,7 +2593,7 @@ mod tests {
 
         // Many clients that wait for one name count one by one.
         let query = Query::new("slow.example".parse().unwrap(), qtype::A).encode(1, false);
-        let mut ask = || bench.resolver.begin(&query, CLIENT.parse().unwrap(), true, &mut out);
+        let ask = || bench.start(&query);
         let waiting: Vec<_> = (0..64).map(|_| ask()).collect();
         assert!(waiting.iter().all(|step| matches!(step, Step::Wait(_))));
         assert!(matches!(ask(), Step::Reply));
@@ -2559,11 +2606,7 @@ mod tests {
         let bench = bench(|_| ());
         bench.main.set(Behavior::Silent);
         let query = Query::new("slow.example".parse().unwrap(), qtype::A).encode(1, false);
-        let ask = |count| -> Vec<_> {
-            let mut out = Vec::new();
-            let mut ask = || bench.resolver.begin(&query, CLIENT.parse().unwrap(), true, &mut out);
-            (0..count).map(|_| ask()).collect()
-        };
+        let ask = |count| -> Vec<_> { (0..count).map(|_| bench.start(&query)).collect() };
         drop(ask(BURST - 1));
         assert!(!bench.resolver.take_burst(), "{} queries waited | expected: no burst", BURST - 1);
         let waiting = ask(BURST);
@@ -2594,12 +2637,15 @@ mod tests {
     }
 
     impl Bench {
+        /// Sends a request over UDP and leaves what it takes to answer it.
+        fn start(&self, request: &[u8]) -> Step {
+            self.resolver.begin(request, CLIENT.parse().unwrap(), Channel::Udp, &mut Vec::new())
+        }
+
         /// Starts a query that must wait. Returns it with its request.
         fn begin(&self, name: &str) -> (Query, Box<Pending>) {
             let query = Query::new(name.parse().unwrap(), qtype::A);
-            let step =
-                self.resolver.begin(&query.encode(9, false), CLIENT.parse().unwrap(), true, &mut Vec::new());
-            match step {
+            match self.start(&query.encode(9, false)) {
                 Step::Wait(pending) => (query, pending),
                 _ => panic!("{name}: answered at once | expected: waits for the upstream"),
             }

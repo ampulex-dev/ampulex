@@ -2,7 +2,7 @@
 //! cookies and no CORS headers, so a web page cannot read an answer.
 
 use crate::{
-    resolver::{Resolver, Step},
+    resolver::{Channel, Resolver, Step},
     server::{TCP_IDLE, TCP_PIPELINE},
     wire::{self, HEADER, MAX_MESSAGE},
 };
@@ -272,16 +272,13 @@ async fn answer(connection: &Connection, request: Request<Incoming>) -> Result<V
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut reply = Vec::new();
-    match connection.resolver.begin(&message, connection.client, false, &mut reply) {
+    match connection.resolver.begin(&message, connection.client, Channel::Encrypted, &mut reply) {
         Step::Reply => {}
         // Only the rate limit drops a query. Anything else gets no reply over
         // plain DNS because it is not a query.
-        Step::Silent if message[2] & 0x80 == 0 => return Err(StatusCode::TOO_MANY_REQUESTS),
+        Step::Silent if !wire::is_response(&message) => return Err(StatusCode::TOO_MANY_REQUESTS),
         Step::Silent => return Err(StatusCode::BAD_REQUEST),
         Step::Wait(pending) => connection.resolver.finish(pending, &mut reply).await,
-    }
-    if wire::wants_padding(&message) {
-        wire::pad(&mut reply);
     }
     Ok(reply)
 }
