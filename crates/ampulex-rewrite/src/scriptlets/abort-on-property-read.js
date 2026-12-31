@@ -23,7 +23,13 @@ function ampulexAbortOnRead(path) {
     for (let next = owner; next && !before; next = Object.getPrototypeOf(next)) {
       before = Object.getOwnPropertyDescriptor(next, key);
     }
-    let current = owner[key];
+    let current;
+    try {
+      current = owner[key];
+    } catch {
+      // Another rule aborts reads of it, or a getter of the page does. It stays in charge.
+      return;
+    }
     if (isHolder(current)) {
       trap(current, rest);
       return;

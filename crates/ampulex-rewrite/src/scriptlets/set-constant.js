@@ -32,7 +32,13 @@ function ampulexSetConstant(path, text) {
     for (let next = owner; next && !old; next = Object.getPrototypeOf(next)) {
       old = Object.getOwnPropertyDescriptor(next, key);
     }
-    let current = owner[key];
+    let current;
+    try {
+      current = owner[key];
+    } catch {
+      // Another rule aborts reads of it, or a getter of the page does. It stays in charge.
+      return;
+    }
     if (isHolder(current)) {
       define(current, rest);
       return;

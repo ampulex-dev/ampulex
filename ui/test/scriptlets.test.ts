@@ -91,6 +91,21 @@ for (const name of ['set-constant', 'abort-on-property-read', 'abort-on-property
   });
 }
 
+// A rule reads what is above its target, where another rule may abort reads.
+for (const [name, ...args] of [
+  ['set-constant', 'lib.ads.show', 'false'],
+  ['abort-on-property-read', 'lib.ads.show'],
+  ['abort-on-property-write', 'lib.ads.show'],
+] as const) {
+  test(`${name} lets the page assign what is above a property that another rule aborts`, async () => {
+    const page = await fakePage('abort-on-property-read', 'lib.ads');
+    page.install();
+    page.run(`(${await sourceOf(name)})(...${JSON.stringify(args)})`);
+    expect(() => page.run('window.lib = {};')).not.toThrow();
+    expect(() => page.run('lib.ads')).toThrow('ampulex-');
+  });
+}
+
 describe('objects that take no accessor', () => {
   // What the page assigns to `window.lib`, which the rules for `lib.ads.show` cannot change.
   const objects = [
