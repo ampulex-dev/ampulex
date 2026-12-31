@@ -11,6 +11,7 @@ mod tests;
 
 use ampulex_api::QueryFilter;
 use ampulex_dns::{Event, Observer};
+use ampulex_platform::lock;
 #[cfg(feature = "proxy")]
 use ampulex_protocol::api::Reason;
 use ampulex_protocol::{
@@ -28,7 +29,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -146,10 +147,6 @@ pub struct Journal {
     disk: DiskLog,
     /// Entries in files with a smaller id are from before the start.
     restore_before: u64,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The /24 or /48 network of a client.
@@ -352,11 +349,7 @@ impl Journal {
                     let minute = entry.id / 60_000_000;
                     let shape = &block.shapes()[entry.shape];
                     if (first_minute..=last_minute).contains(&minute) && shape.is_query() {
-                        let slot = &mut minutes[(minute % BUCKETS as u64) as usize];
-                        if slot.minute != minute {
-                            *slot = Minute { minute, ..Minute::default() };
-                        }
-                        slot.count(shape.outcome);
+                        Minute::count(&mut minutes, minute, shape.outcome);
                     }
                 }
             }
@@ -499,15 +492,7 @@ impl Observer for Journal {
             totals.queries.fetch_add(1, Ordering::Relaxed);
         }
         self.note_seen(event.client, blocked);
-        {
-            let minute = unix_seconds() / 60;
-            let mut recent = lock(&self.recent);
-            let slot = &mut recent.minutes[(minute % BUCKETS as u64) as usize];
-            if slot.minute != minute {
-                *slot = Minute { minute, ..Minute::default() };
-            }
-            slot.count(event.outcome);
-        }
+        Minute::count(&mut lock(&self.recent).minutes, unix_seconds() / 60, event.outcome);
         let matched = event.matched.as_str();
         let is_reason_excluded = {
             let settings = lock(&self.settings);

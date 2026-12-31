@@ -3,8 +3,9 @@
 use super::{
     Age,
     block::{Block, Entry, MAX_BLOCK, OpenBlock, Wanted},
-    lock, pieces,
+    pieces,
 };
+use ampulex_platform::lock;
 use ampulex_protocol::api::QueryEntry;
 use std::{
     collections::VecDeque,
@@ -163,17 +164,20 @@ impl DiskLog {
         lock(&self.files).last_id()
     }
 
+    /// The files that begin before an id, newest first. Reading them holds no lock.
+    fn files_before(&self, before: u64) -> impl Iterator<Item = PathBuf> {
+        let files = lock(&self.files);
+        let (directory, segments) = (files.directory.clone(), files.segments.clone());
+        let older = segments.into_iter().rev().filter(move |segment| segment.first_id < before);
+        older.map(move |segment| segment.path(&directory))
+    }
+
     /// Adds matching entries older than `before`, newest first, until there are
     /// as many as the filter wants.
     pub(super) fn search(&self, wanted: &Wanted<'_>, before: u64, entries: &mut Vec<QueryEntry>) {
         self.flush();
-        let (directory, segments) = {
-            let files = lock(&self.files);
-            (files.directory.clone(), files.segments.clone())
-        };
-        // Newest first. What was read of a file before an error still counts.
-        let older = segments.iter().rev().filter(|segment| segment.first_id < before);
-        for mut file in older.filter_map(|segment| File::open(segment.path(&directory)).ok()) {
+        // What was read of a file before an error still counts.
+        for mut file in self.files_before(before).filter_map(|path| File::open(path).ok()) {
             if wanted.is_done(entries.len()) {
                 break;
             }
@@ -185,13 +189,9 @@ impl DiskLog {
     /// `before`, newest first, until it returns `false`. Stops at a file that
     /// cannot be read, so that none is left out in between.
     pub(super) fn blocks_backwards(&self, before: u64, mut visit: impl FnMut(Block) -> bool) {
-        let (directory, segments) = {
-            let files = lock(&self.files);
-            (files.directory.clone(), files.segments.clone())
-        };
         let mut goes_on = true;
-        for segment in segments.iter().rev().filter(|segment| segment.first_id < before) {
-            let read = File::open(segment.path(&directory)).and_then(|mut file| {
+        for path in self.files_before(before) {
+            let read = File::open(path).and_then(|mut file| {
                 pieces::blocks_backwards(&mut file, before, |block| {
                     goes_on = visit(block);
                     goes_on

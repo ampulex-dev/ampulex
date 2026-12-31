@@ -12,13 +12,14 @@ use crate::{
 use ampulex_api::{Access, ApiFailure, ApiResult, Assets, Auth, Backend, Panel, QueryFilter};
 use ampulex_dns::{Filter, Resolver, Resources, server::TcpSlots, upstream};
 use ampulex_filter::DomainSet;
-use ampulex_platform::{interfaces, memory, neighbors};
+use ampulex_platform::{files, interfaces, memory, neighbors};
 use ampulex_policy::{PolicyEngine, normalize_host};
 use ampulex_protocol::{
     Config,
     api::*,
-    config::{ConfigIssue, Profile, TlsMode, UpstreamDetail, is_host_name},
+    config::{ConfigIssue, Profile, TlsMode, UpstreamDetail, host_name},
     net::{InterfaceAddress, format_mac},
+    paths::{DNS_ADDRESS, LOCAL_ACCESS, program_data},
 };
 use std::{
     io,
@@ -198,15 +199,15 @@ impl From<ConfigError> for ApiFailure {
 impl App {
     /// Loads everything and binds the listeners. `initial` is written on first start.
     pub async fn start(paths: Paths, initial: Config, launcher: Launcher) -> Result<Arc<Self>, String> {
-        ampulex_platform::files::create_private_directory(&paths.data)
+        files::create_private_directory(&paths.data)
             .map_err(|e| format!("cannot create {}: {e}", paths.data.display()))?;
-        ampulex_platform::files::create_private_directory(paths.cache())
+        files::create_private_directory(paths.cache())
             .map_err(|e| format!("cannot create {}: {e}", paths.cache().display()))?;
         let file = ConfigFile::new(&paths.config);
         let document = file.load(&initial).map_err(|e| format!("{}:\n{e}", paths.config.display()))?;
         let config = &*document.config;
         let journal = Journal::new(paths.cache().join("log"), config);
-        let has_disk = !ampulex_platform::files::is_in_memory(paths.cache());
+        let has_disk = !files::is_in_memory(paths.cache());
         let lists = Lists::open(paths.cache().join("lists"), has_disk)
             .map_err(|e| format!("cannot open the list directory: {e}"))?;
         let resolver = Resolver::new(
@@ -361,31 +362,29 @@ impl App {
     /// Tells the `ampulex` command where the API is. Only the owner of the data
     /// directory can read it.
     fn write_local_access(&self, address: Option<SocketAddr>) {
-        let path = self.paths.data.join("local.json");
-        let Some(address) = address else {
-            let _ = std::fs::remove_file(path);
-            return;
-        };
-        let content = serde_json::json!({ "address": address.to_string(), "token": self.auth.local_token() });
-        if std::fs::read(&path).is_ok_and(|old| old == content.to_string().as_bytes()) {
-            return;
-        }
-        if let Err(error) = ampulex_platform::files::write_private(&path, content.to_string().as_bytes()) {
-            eprintln!("ampulexd: cannot write {}: {error}", path.display());
-        }
+        let content = address.map(
+            |address| serde_json::json!({ "address": address.to_string(), "token": self.auth.local_token() }),
+        );
+        self.publish(LOCAL_ACCESS, content.map(|content| content.to_string()), files::write_private);
     }
 
     /// Tells `ampulexd health` where to ask.
     fn write_dns_address(&self, address: Option<SocketAddr>) {
-        let path = self.paths.data.join(crate::DNS_ADDRESS_FILE);
-        let Some(address) = address.map(|address| address.to_string()) else {
+        self.publish(DNS_ADDRESS, address.map(|address| address.to_string()), files::write_atomic);
+    }
+
+    /// Keeps a file in the data directory for other programs of this machine.
+    /// Without content there is none.
+    fn publish(&self, name: &str, content: Option<String>, write: fn(&Path, &[u8]) -> io::Result<()>) {
+        let path = self.paths.data.join(name);
+        let Some(content) = content else {
             let _ = std::fs::remove_file(path);
             return;
         };
-        if std::fs::read_to_string(&path).is_ok_and(|old| old == address) {
+        if std::fs::read(&path).is_ok_and(|old| old == content.as_bytes()) {
             return;
         }
-        if let Err(error) = ampulex_platform::files::write_atomic(&path, address.as_bytes()) {
+        if let Err(error) = write(&path, content.as_bytes()) {
             eprintln!("ampulexd: cannot write {}: {error}", path.display());
         }
     }
@@ -660,8 +659,8 @@ impl App {
 
     pub fn shutdown(&self) {
         self.journal.flush();
-        let _ = std::fs::remove_file(self.paths.data.join("local.json"));
-        let _ = std::fs::remove_file(self.paths.data.join(crate::DNS_ADDRESS_FILE));
+        self.write_local_access(None);
+        self.write_dns_address(None);
     }
 
     fn limit_uses(&self, config: &Config) -> Vec<LimitUse> {
@@ -903,12 +902,7 @@ impl Backend for App {
 
     fn check(&self, request: CheckRequest) -> ApiResult<CheckResult> {
         let domain = normalize_host(request.domain.trim());
-        if !is_host_name(&domain) {
-            return Err(ApiFailure::new(
-                422,
-                format!("invalid domain: {domain:?} | expected: a name such as example.com"),
-            ));
-        }
+        host_name(&domain).map_err(|error| ApiFailure::new(422, error))?;
         let client = match request.client.as_deref().filter(|c| !c.is_empty()) {
             None => IpAddr::from([127, 0, 0, 1]),
             Some(text) => text.parse().map_err(|_| {
@@ -998,14 +992,8 @@ impl Backend for App {
 /// Default places for the configuration and the data directory.
 pub fn default_paths() -> Paths {
     let from_env = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    let config = if cfg!(windows) {
-        from_env("ProgramData")
-            .unwrap_or_else(|| "C:\\ProgramData".into())
-            .join("Ampulex")
-            .join("ampulex.toml")
-    } else {
-        "/etc/ampulex/ampulex.toml".into()
-    };
+    let config =
+        if cfg!(windows) { program_data().join("ampulex.toml") } else { "/etc/ampulex/ampulex.toml".into() };
     Paths {
         config: from_env("AMPULEX_CONFIG").unwrap_or(config),
         data: ampulex_protocol::paths::default_data(),

@@ -2,6 +2,7 @@
 //! encrypted DNS: the user's own, or a self-signed one.
 
 use ampulex_dns::encrypted::Certificate;
+use ampulex_platform::lock;
 use ampulex_protocol::{
     Config,
     config::{PanelConfig, TlsMode},
@@ -13,7 +14,7 @@ use rustls::{
 use std::{
     fs,
     path::Path,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 use time::OffsetDateTime;
@@ -254,7 +255,7 @@ impl Encrypted {
             Prepared::Loaded(server, written) => (Some(*server), written),
             // The hourly check goes on to try, and may know more already.
             Prepared::Kept(error) => {
-                let mut problem = self.problem.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut problem = lock(&self.problem);
                 problem.get_or_insert_with(|| {
                     let new = format!("{KEPT_ENCRYPTED}: {error}");
                     eprintln!("ampulexd: {new}");
@@ -264,8 +265,8 @@ impl Encrypted {
             }
         };
         self.certificate.set(server);
-        *self.written.lock().unwrap_or_else(PoisonError::into_inner) = written;
-        *self.problem.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *lock(&self.written) = written;
+        *lock(&self.problem) = None;
     }
 
     /// Like `load` and `take`, but a certificate that cannot be used is
@@ -288,7 +289,7 @@ impl Encrypted {
             other => other,
         });
         let problem = format!("Encrypted DNS uses a self-signed certificate: {error}");
-        *self.problem.lock().unwrap_or_else(PoisonError::into_inner) = Some(problem);
+        *lock(&self.problem) = Some(problem);
         Ok(())
     }
 
@@ -299,16 +300,16 @@ impl Encrypted {
             return;
         }
         let files = dns_files(config);
-        let mut loaded = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut loaded = lock(&self.written);
         let load = || server(files, data, &config.panel.hosts, &config.server.name);
-        let mut problem = self.problem.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut problem = lock(&self.problem);
         if let Some(server) = renewed(files, &mut loaded, &mut problem, KEPT_ENCRYPTED, load) {
             self.certificate.set(Some(server));
         }
     }
 
     pub fn problem(&self) -> Option<String> {
-        self.problem.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        lock(&self.problem).clone()
     }
 }
 

@@ -4,7 +4,7 @@
 //! a few seconds. Whoever owns the rules has to renew them, so if the proxy,
 //! the core or this process dies or hangs, traffic flows directly again.
 
-use ampulex_protocol::net::{Cidr, is_interface_name, parse_mac};
+use ampulex_protocol::net::{Cidr, format_mac, is_interface_name, parse_mac};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::Write as _,
@@ -61,8 +61,7 @@ pub struct DeviceRule {
 
 fn condition(matches: &str) -> Result<String, String> {
     if let Some(mac) = parse_mac(matches) {
-        let mac: Vec<_> = mac.iter().map(|b| format!("{b:02x}")).collect();
-        return Ok(format!("ether saddr {}", mac.join(":")));
+        return Ok(format!("ether saddr {}", format_mac(mac)));
     }
     let network: Cidr = matches.parse().map_err(|_| {
         format!("invalid device: {matches:?} | expected: an address, a network or a MAC address")
@@ -433,7 +432,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn renewal_without_nft_restarts_the_timeout() {
-        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = crate::lock(&TURN);
         let Some(mut firewall) = Firewall::open() else { return };
         let plan = Plan { interfaces: vec!["br-lan".into(), "a-name-15-chars".into()], ..plan() };
         let renew = || crate::netlink::renew_interfaces("ampulex", ACTIVE, &plan.interfaces);
@@ -455,7 +454,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn nft_can_renew_the_same_entries() {
-        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = crate::lock(&TURN);
         let Some(mut firewall) = Firewall::open() else { return };
         firewall.apply(plan()).unwrap();
         for _ in 0..3 {
@@ -470,7 +469,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_renewal_brings_flushed_rules_back() {
-        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = crate::lock(&TURN);
         let Some(mut firewall) = Firewall::open() else { return };
         firewall.apply(plan()).unwrap();
         Firewall::remove().unwrap();
@@ -483,7 +482,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn rules_expire_without_renewal() {
-        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = crate::lock(&TURN);
         let Some(mut firewall) = Firewall::open() else { return };
         firewall.apply(plan()).unwrap();
         for _ in 0..3 {

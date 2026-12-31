@@ -2,11 +2,12 @@
 //! oversized update never replaces a working one.
 
 use crate::{
-    fetch::{self, Fetched, Lookup, Validators},
+    fetch::{self, Lookup, Validators},
     journal::unix_seconds,
     store::{self, Limits, Stored},
 };
 use ampulex_filter::{Compiler, DomainSet, PARSER_REVISION};
+use ampulex_platform::lock;
 use ampulex_protocol::{
     api::ListStatus,
     config::{Config, ListConfig, ListKind},
@@ -18,7 +19,7 @@ use std::{
     fs::{self, File},
     io::BufRead,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use tokio::sync::Notify;
@@ -197,7 +198,7 @@ impl Lists {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
 
     /// Whether the text of a list stays after its domain rules were compiled. On
@@ -315,7 +316,7 @@ impl Lists {
             let meta = state.index.meta(list).cloned().unwrap_or_default();
             ListStatus {
                 id: list.id.clone(),
-                name: if list.name.is_empty() { list.id.clone() } else { list.name.clone() },
+                name: shown_name(list).to_owned(),
                 url: list.url.clone(),
                 enabled: list.enabled,
                 kind: list.kind,
@@ -330,13 +331,12 @@ impl Lists {
     }
 
     pub fn warnings(&self, config: &Config) -> Vec<String> {
-        let mut warnings: Vec<_> = self.state().compile_error.iter().cloned().collect();
-        for list in self.status(config).into_iter().filter(|l| l.enabled) {
-            if let Some(error) = list.error {
-                warnings.push(format!("List \"{}\" was not updated: {error}", list.name));
-            }
-        }
-        warnings
+        let state = self.state();
+        let failed = config.filter.list.iter().filter(|list| list.enabled).filter_map(|list| {
+            let error = state.index.meta(list)?.error.as_ref()?;
+            Some(format!("List \"{}\" was not updated: {error}", shown_name(list)))
+        });
+        state.compile_error.iter().cloned().chain(failed).collect()
     }
 
     /// The enabled lists that have rules, in their files or among the `compiled`
@@ -742,10 +742,7 @@ impl Lists {
         temporary: &Path,
     ) -> Result<Option<(Validators, Stored)>, String> {
         if is_web_address(&list.url) {
-            return Ok(match fetch::fetch(lookup, tls, &list.url, validators, limits, temporary).await? {
-                Fetched::NotModified => None,
-                Fetched::Saved(validators, stored) => Some((validators, stored)),
-            });
+            return fetch::fetch(lookup, tls, &list.url, validators, limits, temporary).await;
         }
         let read = |error| format!("cannot read {}: {error}", list.url);
         let metadata = fs::metadata(&list.url).map_err(read)?;
@@ -797,6 +794,10 @@ impl Lists {
         let seconds = self.next_due(config, unix_seconds());
         tokio::time::timeout(Duration::from_secs(seconds), self.wake.notified()).await.is_ok()
     }
+}
+
+fn shown_name(list: &ListConfig) -> &str {
+    if list.name.is_empty() { &list.id } else { &list.name }
 }
 
 /// A failed write of the index costs downloads after the next start.

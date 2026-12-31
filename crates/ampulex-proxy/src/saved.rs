@@ -8,13 +8,13 @@
 
 use crate::state::random_token;
 use ampulex_filter::url::{CompiledRules, RulesKey, Scriptlet, UrlEngine};
-use ampulex_platform::files;
+use ampulex_platform::{files, lock};
 use aws_lc_rs::digest;
 use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -69,7 +69,7 @@ impl SavedRules {
     /// Two builds can run at once. Hold this from saving or opening a file
     /// until the others are removed, so that no one removes a file that is new.
     pub fn lock(&self) -> MutexGuard<'_, ()> {
-        self.in_use.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.in_use)
     }
 
     /// Writes rules to a new file and uses them from there. Without a file, for

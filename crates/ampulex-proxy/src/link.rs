@@ -1,12 +1,13 @@
 //! The proxy's side of the connection to the core.
 
 use crate::ipc::{self, Decision, ToCore, ToProxy};
+use ampulex_platform::lock;
 use std::{
     collections::HashMap,
     io,
     net::IpAddr,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -67,19 +68,19 @@ impl Link {
     ) -> Option<Decision> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
-        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).insert(id, sender);
+        lock(&self.waiting).insert(id, sender);
         let question = ToCore::Ask { id, client, host: host.into(), resolve, filter, secure };
         let answer = async {
             self.outgoing.send(question).await.ok()?;
             receiver.await.ok()
         };
         let decision = timeout(DECISION_TIMEOUT, answer).await.ok().flatten();
-        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        lock(&self.waiting).remove(&id);
         decision
     }
 
     pub fn answer(&self, id: u64, decision: Decision) {
-        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        let waiting = lock(&self.waiting).remove(&id);
         if let Some(sender) = waiting {
             let _ = sender.send(decision);
         }

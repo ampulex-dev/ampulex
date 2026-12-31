@@ -695,7 +695,8 @@ fn identifier(id: &str) -> Result<(), String> {
         .ok_or_else(|| format!("invalid name: {id:?} | expected: 1 to 64 letters, digits, '-' or '_'"))
 }
 
-fn host_name(name: &str) -> Result<(), String> {
+/// Says what is wrong with a name that is not one of a host.
+pub fn host_name(name: &str) -> Result<(), String> {
     is_host_name(name)
         .then_some(())
         .ok_or_else(|| format!("invalid domain: {name:?} | expected: a name such as example.com"))

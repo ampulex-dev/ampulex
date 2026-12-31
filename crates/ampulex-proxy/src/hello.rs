@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, ReadBuf},
     net::TcpStream,
     time::{Instant, timeout_at},
 };
@@ -177,32 +177,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Rewind<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(context, bytes)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(context)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(context)
-    }
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffers: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(context, buffers)
-    }
-    /// Without this, rustls sends every record with a system call of its own.
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-}
+ampulex_platform::forward_writes!(Rewind, stream);
 
 /// Whether these first bytes can begin an HTTP request: a method in capitals,
 /// complete or not. Servers skip empty lines ahead of it.
@@ -246,7 +221,7 @@ pub(crate) mod tests {
     use super::*;
     use rustls::{ClientConfig, ClientConnection, RootCertStore};
     use std::sync::Arc;
-    use tokio::net::TcpListener;
+    use tokio::{io::AsyncWrite, net::TcpListener};
 
     /// A real ClientHello from rustls.
     pub fn client_hello(name: &str, alpn: &[&[u8]]) -> Vec<u8> {

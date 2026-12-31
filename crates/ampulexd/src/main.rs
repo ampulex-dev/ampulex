@@ -19,6 +19,7 @@ mod supervisor;
 use ampulex_protocol::{
     Config,
     config::{Profile, TlsMode},
+    paths::DNS_ADDRESS,
 };
 use app::{App, Paths, default_paths};
 use proxy::Launcher;
@@ -186,14 +187,11 @@ fn load(path: &Path) -> Result<Config, String> {
     config_file::parse(&text).map_err(|e| format!("{}:\n{e}", path.display()))
 }
 
-/// In the data directory, where the running daemon answers DNS.
-const DNS_ADDRESS_FILE: &str = "dns.addr";
-
 /// For the health check of a container. The panel may be off and the image has
 /// no shell, so this asks the DNS port, where the running daemon says it is:
 /// the configuration file may have changed since it was loaded.
 fn health(data: &Path) -> Result<(), String> {
-    let path = data.join(DNS_ADDRESS_FILE);
+    let path = data.join(DNS_ADDRESS);
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {e}. Is ampulexd running?", path.display()))?;
     let server = text
@@ -265,10 +263,7 @@ fn set_password(data: &Path) -> Result<(), String> {
         ampulex_platform::files::create_private_directory(data).map_err(|e| e.to_string())?;
     }
     let auth = ampulex_api::Auth::open(data.join("auth.json")).map_err(|e| e.to_string())?;
-    auth.set_password(password.trim_end_matches(['\r', '\n'])).map_err(|error| match error {
-        ampulex_api::auth::AuthError::Weak => "invalid password | expected: 8 to 1024 characters".to_owned(),
-        other => format!("{other:?}"),
-    })?;
+    auth.set_password(password.trim_end_matches(['\r', '\n'])).map_err(|error| error.to_string())?;
     println!("Password changed. Restart ampulexd if it is running.");
     Ok(())
 }

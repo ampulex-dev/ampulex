@@ -4,7 +4,11 @@
 //! one-time token that only its parent process knows. Frames are a 32-bit
 //! length followed by JSON.
 
-use ampulex_protocol::{api::CaStatus, config::OverLimit};
+use ampulex_protocol::{
+    api::CaStatus,
+    config::OverLimit,
+    net::{Cidr, Network},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io,
@@ -35,7 +39,7 @@ pub struct Bootstrap {
 }
 
 /// Everything the proxy needs to know from the configuration.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub name: String,
     pub explicit: Vec<SocketAddr>,
@@ -44,9 +48,10 @@ pub struct Settings {
     pub enroll_test: Vec<SocketAddr>,
     pub proxy_port: u16,
     pub enroll_test_port: u16,
-    /// Networks that may use the proxy, in configuration syntax.
-    pub allow: Vec<String>,
-    pub on_link: Vec<String>,
+    /// Networks that may use the proxy.
+    pub allow: Vec<Network>,
+    /// Networks attached to this machine.
+    pub on_link: Vec<Cidr>,
     /// All addresses of this machine, to which no redirected connection goes.
     pub own_addresses: Vec<IpAddr>,
     pub max_connections: u32,

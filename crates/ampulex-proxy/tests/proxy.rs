@@ -1,6 +1,6 @@
 //! The whole proxy between real clients and origins, with a scripted core.
 
-use ampulex_protocol::config::OverLimit;
+use ampulex_protocol::{config::OverLimit, net::Network};
 use ampulex_proxy::ipc::{self, Action, Bootstrap, Decision, Report, RuleSet, Settings, ToCore, ToProxy};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::UnsyncBoxBody};
@@ -17,7 +17,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -74,6 +74,11 @@ impl FakeAuthority {
         Arc::new(config)
     }
 }
+
+/// The one that signs the origins, and that the proxy and its devices trust.
+static AUTHORITY: LazyLock<FakeAuthority> = LazyLock::new(FakeAuthority::new);
+/// The answers of a core that has `site.example` inspected.
+const INSPECT_SITE: &[(&str, Action)] = &[("site.example", Action::Inspect)];
 
 /// How much of the endless download the origin managed to send.
 static ENDLESS: AtomicUsize = AtomicUsize::new(0);
@@ -252,19 +257,14 @@ fn begin_rules(generation: u64, lists: usize, inputs: &str) -> ToProxy {
 }
 
 impl FakeCore {
-    async fn start(
-        authority: &FakeAuthority,
-        actions: &[(&str, Action)],
-        change: impl FnOnce(&mut Settings),
-    ) -> Self {
-        let core = Self::start_with_ca(authority, actions, change, |_| {}).await;
+    async fn start(actions: &[(&str, Action)], change: impl FnOnce(&mut Settings)) -> Self {
+        let core = Self::start_with_ca(actions, change, |_| {}).await;
         assert_eq!(core.report.lock().unwrap().failures, Vec::<String>::new());
         core
     }
 
     /// Like `start`, with `prepare` putting files where the proxy keeps its CA.
     async fn start_with_ca(
-        authority: &FakeAuthority,
         actions: &[(&str, Action)],
         change: impl FnOnce(&mut Settings),
         prepare: impl FnOnce(&std::path::Path),
@@ -274,22 +274,18 @@ impl FakeCore {
         let mut settings = Settings {
             name: "Home".into(),
             explicit: vec![proxy],
-            transparent: Vec::new(),
             enroll: vec![enroll],
             enroll_test: vec![test],
             proxy_port: proxy.port(),
             enroll_test_port: test.port(),
-            allow: vec!["private".into()],
-            on_link: Vec::new(),
-            own_addresses: Vec::new(),
+            allow: vec![Network::Private],
             max_connections: 100,
             over_limit: OverLimit::Refuse,
             body_buffer: 1 << 20,
             cosmetics: true,
             scriptlets: true,
             full_urls: true,
-            local_names: Vec::new(),
-            record_names: Vec::new(),
+            ..Settings::default()
         };
         change(&mut settings);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -344,7 +340,7 @@ impl FakeCore {
         let directory = std::env::temp_dir().join(format!("ampulex-proxy-{}-{id}", std::process::id()));
         prepare(&directory);
         let mut roots = RootCertStore::empty();
-        roots.add(authority.der.clone()).unwrap();
+        roots.add(AUTHORITY.der.clone()).unwrap();
         let bootstrap = Bootstrap {
             port,
             token: "secret".into(),
@@ -412,9 +408,9 @@ impl FakeCore {
     }
 
     /// Roots of a device that trusts the public authority and maybe the proxy.
-    fn device_roots(&self, authority: &FakeAuthority, enrolled: bool) -> RootCertStore {
+    fn device_roots(&self, enrolled: bool) -> RootCertStore {
         let mut roots = RootCertStore::empty();
-        roots.add(authority.der.clone()).unwrap();
+        roots.add(AUTHORITY.der.clone()).unwrap();
         if enrolled {
             let pem = self.report.lock().unwrap().ca_pem.clone();
             roots.add(CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()).unwrap();
@@ -500,8 +496,7 @@ const RULES: &str =
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_idle_proxy_repeats_only_that_it_is_alive() {
-    let authority = FakeAuthority::new();
-    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut core = FakeCore::start(&[], |_| {}).await;
     // Would be overwritten by another report.
     core.report.lock().unwrap().pid = 1;
     for _ in 0..100 {
@@ -521,26 +516,19 @@ async fn an_idle_proxy_repeats_only_that_it_is_alive() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn passes_blocks_and_inspects() {
-    let authority = FakeAuthority::new();
-    let port = origin(Some(authority.server("site.example", false, &[b"h2", b"http/1.1"]))).await;
-    let mut core = FakeCore::start(
-        &authority,
-        &[("site.example", Action::Inspect), ("bad.example", Action::Block)],
-        |_| {},
-    )
-    .await;
+    let port = origin(Some(AUTHORITY.server("site.example", false, &[b"h2", b"http/1.1"]))).await;
+    let mut core =
+        FakeCore::start(&[("site.example", Action::Inspect), ("bad.example", Action::Block)], |_| {}).await;
     core.load(RULES).await;
 
     // A blocked tunnel is refused, and so is a blocked name inside another tunnel.
     assert_eq!(core.tunnel("bad.example", port).await.0, 403);
     let (_, stream) = core.tunnel("other.example", port).await;
-    assert!(connect_tls(stream, core.device_roots(&authority, true), "bad.example", &[]).await.is_err());
+    assert!(connect_tls(stream, core.device_roots(true), "bad.example", &[]).await.is_err());
 
     // HTTP/2 end to end, with a rewritten page.
-    let stream = core
-        .tls(core.device_roots(&authority, true), "site.example", port, &[b"h2", b"http/1.1"])
-        .await
-        .unwrap();
+    let stream =
+        core.tls(core.device_roots(true), "site.example", port, &[b"h2", b"http/1.1"]).await.unwrap();
     assert!(is_ours(&stream));
     assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
     let (mut sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
@@ -585,10 +573,9 @@ async fn passes_blocks_and_inspects() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn untouched_hosts_keep_their_own_certificate() {
-    let authority = FakeAuthority::new();
-    let port = origin(Some(authority.server("bank.example", false, &[b"http/1.1"]))).await;
-    let core = FakeCore::start(&authority, &[], |_| {}).await;
-    let stream = core.tls(core.device_roots(&authority, false), "bank.example", port, &[]).await.unwrap();
+    let port = origin(Some(AUTHORITY.server("bank.example", false, &[b"http/1.1"]))).await;
+    let core = FakeCore::start(&[], |_| {}).await;
+    let stream = core.tls(core.device_roots(false), "bank.example", port, &[]).await.unwrap();
     assert!(!is_ours(&stream));
     let answer = http1(stream).await.send_request(get("/hello", "empty")).await.unwrap();
     assert_eq!(text(answer).await, "/hello for site.example");
@@ -596,15 +583,15 @@ async fn untouched_hosts_keep_their_own_certificate() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invalid_origin_certificates_still_fail_for_the_client() {
-    let (authority, stranger) = (FakeAuthority::new(), FakeAuthority::new());
+    let stranger = FakeAuthority::new();
     for (problem, server) in [
-        ("expired", authority.server("site.example", true, &[])),
+        ("expired", AUTHORITY.server("site.example", true, &[])),
         ("unknown issuer", stranger.server("site.example", false, &[])),
-        ("wrong name", authority.server("else.example", false, &[])),
+        ("wrong name", AUTHORITY.server("else.example", false, &[])),
     ] {
         let port = origin(Some(server)).await;
-        let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
-        let result = core.tls(core.device_roots(&authority, true), "site.example", port, &[]).await;
+        let core = FakeCore::start(INSPECT_SITE, |_| {}).await;
+        let result = core.tls(core.device_roots(true), "site.example", port, &[]).await;
         let error = result.map(|_| ()).expect_err(problem).to_string();
         assert!(error.contains("invalid peer certificate"), "{problem}: {error}");
     }
@@ -612,11 +599,10 @@ async fn invalid_origin_certificates_still_fail_for_the_client() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn protocols_other_than_http_pass_through() {
-    let authority = FakeAuthority::new();
-    let port = origin(Some(authority.server("site.example", false, &[b"imap", b"http/1.1"]))).await;
-    let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    let port = origin(Some(AUTHORITY.server("site.example", false, &[b"imap", b"http/1.1"]))).await;
+    let core = FakeCore::start(INSPECT_SITE, |_| {}).await;
     for (protocol, inspected) in [(&b"imap"[..], false), (b"http/1.1", true)] {
-        let roots = core.device_roots(&authority, true);
+        let roots = core.device_roots(true);
         let stream = core.tls(roots, "site.example", port, &[protocol]).await.unwrap();
         let name = protocol.escape_ascii();
         assert_eq!(is_ours(&stream), inspected, "whether a connection for {name} was inspected");
@@ -626,10 +612,9 @@ async fn protocols_other_than_http_pass_through() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_certificates_are_reported() {
-    let authority = FakeAuthority::new();
-    let port = origin(Some(authority.server("site.example", false, &[]))).await;
-    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
-    assert!(core.tls(core.device_roots(&authority, false), "site.example", port, &[]).await.is_err());
+    let port = origin(Some(AUTHORITY.server("site.example", false, &[]))).await;
+    let mut core = FakeCore::start(INSPECT_SITE, |_| {}).await;
+    assert!(core.tls(core.device_roots(false), "site.example", port, &[]).await.is_err());
     match core.next_event().await {
         ToCore::HandshakeFailed { client, host } => {
             assert_eq!((client, host.as_str()), (LOCALHOST, "site.example"))
@@ -640,12 +625,10 @@ async fn refused_certificates_are_reported() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn websockets_work_through_inspection() {
-    let authority = FakeAuthority::new();
-    let port = origin(Some(authority.server("site.example", false, &[b"http/1.1"]))).await;
-    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    let port = origin(Some(AUTHORITY.server("site.example", false, &[b"http/1.1"]))).await;
+    let mut core = FakeCore::start(INSPECT_SITE, |_| {}).await;
     core.load(RULES).await;
-    let stream =
-        core.tls(core.device_roots(&authority, true), "site.example", port, &[b"http/1.1"]).await.unwrap();
+    let stream = core.tls(core.device_roots(true), "site.example", port, &[b"http/1.1"]).await.unwrap();
     let request = Request::builder()
         .uri("/socket")
         .header("host", "site.example")
@@ -671,8 +654,7 @@ async fn websockets_work_through_inspection() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_client_cannot_use_all_connections() {
-    let authority = FakeAuthority::new();
-    let core = FakeCore::start(&authority, &[], |s| s.max_connections = 64).await;
+    let core = FakeCore::start(&[], |s| s.max_connections = 64).await;
     let mut open = Vec::new();
     for _ in 0..32 {
         let mut stream = TcpStream::connect(core.proxy).await.unwrap();
@@ -687,10 +669,9 @@ async fn one_client_cannot_use_all_connections() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sites_cannot_compare_the_path_of_the_page_script() {
-    let authority = FakeAuthority::new();
     let port = origin(None).await;
     let hosts = [("one.example", Action::Inspect), ("two.example", Action::Inspect)];
-    let mut core = FakeCore::start(&authority, &hosts, |_| {}).await;
+    let mut core = FakeCore::start(&hosts, |_| {}).await;
     core.load("##.generic-ad\n").await;
     let mut paths = Vec::new();
     for host in ["one.example", "two.example", "one.example"] {
@@ -706,11 +687,9 @@ async fn sites_cannot_compare_the_path_of_the_page_script() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn slow_clients_do_not_make_the_proxy_buffer() {
-    let authority = FakeAuthority::new();
-    let port = origin(Some(authority.server("site.example", false, &[b"http/1.1"]))).await;
-    let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
-    let stream =
-        core.tls(core.device_roots(&authority, true), "site.example", port, &[b"http/1.1"]).await.unwrap();
+    let port = origin(Some(AUTHORITY.server("site.example", false, &[b"http/1.1"]))).await;
+    let core = FakeCore::start(INSPECT_SITE, |_| {}).await;
+    let stream = core.tls(core.device_roots(true), "site.example", port, &[b"http/1.1"]).await.unwrap();
     let mut sender = http1(stream).await;
     let response = sender.send_request(get("/endless", "empty")).await.unwrap();
     // Nobody reads the body, so the origin must come to a halt.
@@ -722,10 +701,9 @@ async fn slow_clients_do_not_make_the_proxy_buffer() {
 /// there are.
 #[tokio::test(flavor = "multi_thread")]
 async fn slow_http2_downloads_do_not_make_the_proxy_buffer() {
-    let authority = FakeAuthority::new();
-    let port = origin(Some(authority.server("site.example", false, &[b"h2"]))).await;
-    let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
-    let stream = core.tls(core.device_roots(&authority, true), "site.example", port, &[b"h2"]).await.unwrap();
+    let port = origin(Some(AUTHORITY.server("site.example", false, &[b"h2"]))).await;
+    let core = FakeCore::start(INSPECT_SITE, |_| {}).await;
+    let stream = core.tls(core.device_roots(true), "site.example", port, &[b"h2"]).await.unwrap();
     let (mut sender, connection) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.unwrap();
     tokio::spawn(connection);
@@ -740,9 +718,8 @@ async fn slow_http2_downloads_do_not_make_the_proxy_buffer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redirects_are_not_rewritten() {
-    let authority = FakeAuthority::new();
     let port = origin(None).await;
-    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    let mut core = FakeCore::start(INSPECT_SITE, |_| {}).await;
     core.load(RULES).await;
     let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
     let request = get(&format!("http://site.example:{port}/moved"), "document");
@@ -755,9 +732,8 @@ async fn redirects_are_not_rewritten() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redirect_statuses_that_browsers_show_are_rewritten() {
-    let authority = FakeAuthority::new();
     let port = origin(None).await;
-    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    let mut core = FakeCore::start(INSPECT_SITE, |_| {}).await;
     core.load(RULES).await;
     let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
     for status in [300, 302] {
@@ -817,10 +793,9 @@ async fn windows_origin(tls: Arc<ServerConfig>) -> (u16, mpsc::UnboundedReceiver
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_stream_leaves_an_http2_origin_room_for_others() {
-    let authority = FakeAuthority::new();
-    let (port, mut windows) = windows_origin(authority.server("site.example", false, &[b"h2"])).await;
-    let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
-    let roots = core.device_roots(&authority, true);
+    let (port, mut windows) = windows_origin(AUTHORITY.server("site.example", false, &[b"h2"])).await;
+    let core = FakeCore::start(INSPECT_SITE, |_| {}).await;
+    let roots = core.device_roots(true);
     let _stream = core.tls(roots, "site.example", port, &[b"h2"]).await.unwrap();
     let found = timeout(Duration::from_secs(5), windows.recv()).await.expect("the windows in time").unwrap();
     assert_eq!(found, (1 << 20, 2 << 20), "expected: 1 MiB for a stream and 2 MiB for the connection");
@@ -828,14 +803,9 @@ async fn a_stalled_stream_leaves_an_http2_origin_room_for_others() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_http_is_filtered_and_forwarded() {
-    let authority = FakeAuthority::new();
     let port = origin(None).await;
-    let mut core = FakeCore::start(
-        &authority,
-        &[("site.example", Action::Inspect), ("bad.example", Action::Block)],
-        |_| {},
-    )
-    .await;
+    let mut core =
+        FakeCore::start(&[("site.example", Action::Inspect), ("bad.example", Action::Block)], |_| {}).await;
     core.load(RULES).await;
     let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
     let page =
@@ -853,9 +823,8 @@ async fn plain_http_is_filtered_and_forwarded() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pages_are_asked_compressed_only_for_clients_that_take_it() {
-    let authority = FakeAuthority::new();
     let port = origin(None).await;
-    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    let mut core = FakeCore::start(INSPECT_SITE, |_| {}).await;
     core.load(RULES).await;
     let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
     for (accepted, expected) in
@@ -874,9 +843,8 @@ async fn pages_are_asked_compressed_only_for_clients_that_take_it() {
 /// Written by hand, as HTTP libraries add the missing `/` themselves.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_address_with_only_a_query_reaches_the_origin() {
-    let authority = FakeAuthority::new();
     let port = origin(None).await;
-    let core = FakeCore::start(&authority, &[], |_| {}).await;
+    let core = FakeCore::start(&[], |_| {}).await;
     let mut stream = TcpStream::connect(core.proxy).await.unwrap();
     let host = format!("other.example:{port}");
     let request = format!("GET http://{host}?x=1 HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n");
@@ -889,10 +857,9 @@ async fn an_address_with_only_a_query_reaches_the_origin() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rules_for_websockets_match_their_scheme() {
-    let authority = FakeAuthority::new();
-    let tls = origin(Some(authority.server("site.example", false, &[b"http/1.1"]))).await;
+    let tls = origin(Some(AUTHORITY.server("site.example", false, &[b"http/1.1"]))).await;
     let plain = origin(None).await;
-    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    let mut core = FakeCore::start(INSPECT_SITE, |_| {}).await;
     core.load("|wss://site.example^\n|ws://$domain=page.example\n").await;
     let socket = |uri: String| {
         Request::builder()
@@ -904,8 +871,7 @@ async fn rules_for_websockets_match_their_scheme() {
             .body(Empty::<Bytes>::new())
             .unwrap()
     };
-    let stream =
-        core.tls(core.device_roots(&authority, true), "site.example", tls, &[b"http/1.1"]).await.unwrap();
+    let stream = core.tls(core.device_roots(true), "site.example", tls, &[b"http/1.1"]).await.unwrap();
     let secure = http1(stream).await.send_request(socket("/socket".into())).await.unwrap();
     assert_eq!(secure.status(), StatusCode::FORBIDDEN, "expected: blocked by the wss rule");
     let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
@@ -916,8 +882,7 @@ async fn rules_for_websockets_match_their_scheme() {
 /// A container sees another address than the one that the browser used.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_trust_test_holds_under_the_address_of_the_page() {
-    let authority = FakeAuthority::new();
-    let core = FakeCore::start(&authority, &[], |_| {}).await;
+    let core = FakeCore::start(&[], |_| {}).await;
     let mut sender = http1(TcpStream::connect(core.enroll).await.unwrap()).await;
     for host in ["192.0.2.55:8081", "[2001:db8::55]:8081"] {
         let request = Request::builder().uri("/").header("host", host).body(Empty::new()).unwrap();
@@ -926,21 +891,20 @@ async fn the_trust_test_holds_under_the_address_of_the_page() {
     }
     for address in ["192.0.2.55", "2001:db8::55", "127.0.0.1"] {
         let stream = TcpStream::connect(core.settings.enroll_test[0]).await.unwrap();
-        let result = connect_tls(stream, core.device_roots(&authority, true), address, &[]).await;
+        let result = connect_tls(stream, core.device_roots(true), address, &[]).await;
         assert!(result.is_ok(), "{address}: {:?} | expected: a certificate for it", result.err());
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn connections_above_the_limit() {
-    let authority = FakeAuthority::new();
-    let port = origin(Some(authority.server("site.example", false, &[]))).await;
+    let port = origin(Some(AUTHORITY.server("site.example", false, &[]))).await;
     for (over_limit, expected) in [(OverLimit::Refuse, None), (OverLimit::Passthrough, Some(false))] {
-        let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |s| {
+        let core = FakeCore::start(INSPECT_SITE, |s| {
             (s.max_connections, s.over_limit) = (1, over_limit);
         })
         .await;
-        let roots = || core.device_roots(&authority, true);
+        let roots = || core.device_roots(true);
         let first = core.tls(roots(), "site.example", port, &[]).await.unwrap();
         assert!(is_ours(&first));
         let mut second = TcpStream::connect(core.proxy).await.unwrap();
@@ -961,8 +925,7 @@ async fn connections_above_the_limit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn enrollment_page_and_trust_test() {
-    let authority = FakeAuthority::new();
-    let core = FakeCore::start(&authority, &[], |_| {}).await;
+    let core = FakeCore::start(&[], |_| {}).await;
     let mut sender = http1(TcpStream::connect(core.enroll).await.unwrap()).await;
     let host = core.enroll.to_string();
     let mut fetch = async |path: &str| {
@@ -988,15 +951,14 @@ async fn enrollment_page_and_trust_test() {
 
     for (enrolled, trusted) in [(true, true), (false, false)] {
         let stream = TcpStream::connect(core.settings.enroll_test[0]).await.unwrap();
-        let result = connect_tls(stream, core.device_roots(&authority, enrolled), "127.0.0.1", &[]).await;
+        let result = connect_tls(stream, core.device_roots(enrolled), "127.0.0.1", &[]).await;
         assert_eq!(result.is_ok(), trusted);
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_proxy_configuration_knows_the_names_of_this_network() {
-    let authority = FakeAuthority::new();
-    let core = FakeCore::start(&authority, &[], |settings| {
+    let core = FakeCore::start(&[], |settings| {
         settings.local_names = vec!["home.arpa".into()];
         // The core validates names; the script must not depend on that.
         settings.record_names =
@@ -1042,11 +1004,9 @@ fn write_root(directory: &std::path::Path, starts_in_days: i64) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_root_outside_its_validity_is_reported_and_kept() {
-    let authority = FakeAuthority::new();
     for (starts_in_days, expected) in [(30, "is valid only from"), (-400, "expired on")] {
         let mut written = String::new();
         let core = FakeCore::start_with_ca(
-            &authority,
             &[],
             |_| {},
             |directory| {
@@ -1068,8 +1028,7 @@ async fn a_root_outside_its_validity_is_reported_and_kept() {
 /// Two updates in quick succession, with their messages mixed in the queue.
 #[tokio::test(flavor = "multi_thread")]
 async fn overlapping_rule_updates_keep_every_list_of_the_latest() {
-    let authority = FakeAuthority::new();
-    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut core = FakeCore::start(&[], |_| {}).await;
     let begin = |generation| begin_rules(generation, 2, "");
     let list = |generation, name: &str, rules: usize| ToProxy::List {
         generation,
@@ -1099,8 +1058,7 @@ async fn overlapping_rule_updates_keep_every_list_of_the_latest() {
 /// must not take their lists.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_earlier_build_leaves_the_lists_of_newer_rules_alone() {
-    let authority = FakeAuthority::new();
-    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut core = FakeCore::start(&[], |_| {}).await;
     let set = |inputs: &str| RuleSet { lists: 1, inputs: inputs.into(), used_by: vec![None] };
     let begin = |generation, sets| ToProxy::BeginRules { generation, sets, resources: None };
     let asked = async |core: &FakeCore, question: (u64, usize)| {
@@ -1138,8 +1096,7 @@ async fn status_of_a_visit(address: SocketAddr) -> Option<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_proxy_and_the_enrollment_page_can_exchange_their_ports() {
-    let authority = FakeAuthority::new();
-    let core = FakeCore::start(&authority, &[], |_| {}).await;
+    let core = FakeCore::start(&[], |_| {}).await;
     let (proxy, enroll) = (core.proxy, core.enroll);
     let mut settings = core.settings.clone();
     (settings.explicit, settings.enroll, settings.proxy_port) = (vec![enroll], vec![proxy], enroll.port());
@@ -1160,9 +1117,8 @@ async fn the_proxy_and_the_enrollment_page_can_exchange_their_ports() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn saved_rules_replace_the_transfer_until_an_input_changes() {
-    let authority = FakeAuthority::new();
     let port = origin(None).await;
-    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    let mut core = FakeCore::start(INSPECT_SITE, |_| {}).await;
     assert!(core.offer(1, "a", "/one/*$script\n/two/*$script\n").await, "the first set has to be sent");
     let first = core.saved();
     assert_eq!(first.len(), 1, "files: {first:?} | expected: one");
@@ -1193,8 +1149,7 @@ async fn saved_rules_replace_the_transfer_until_an_input_changes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn builds_at_the_same_time_leave_only_the_file_of_the_latest() {
-    let authority = FakeAuthority::new();
-    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut core = FakeCore::start(&[], |_| {}).await;
     // The last set is the smallest, so earlier builds tend to finish later.
     for generation in 1..=6 {
         let rules = if generation == 6 { 3 } else { 2_000 };
@@ -1216,10 +1171,9 @@ async fn builds_at_the_same_time_leave_only_the_file_of_the_latest() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_choice_of_lists_has_its_own_rules() {
-    let authority = FakeAuthority::new();
     let port = origin(None).await;
     let hosts = [("all.example", Action::Inspect), ("few.example", Action::Inspect)];
-    let core = FakeCore::start(&authority, &hosts, |_| {}).await;
+    let core = FakeCore::start(&hosts, |_| {}).await;
     core.chosen.lock().unwrap().insert("few.example".into(), vec!["few".into()]);
     // One connection for the whole test, so its rules change while it is open.
     let sender = tokio::sync::Mutex::new(http1(TcpStream::connect(core.proxy).await.unwrap()).await);
@@ -1291,8 +1245,7 @@ async fn each_choice_of_lists_has_its_own_rules() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn incomplete_rules_are_not_kept_for_later() {
-    let authority = FakeAuthority::new();
-    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut core = FakeCore::start(&[], |_| {}).await;
     let begin = begin_rules(1, 2, "a");
     let list = ToProxy::List { generation: 1, text: "/one/*$script\n".into() };
     for message in [begin, list, ToProxy::DropList { generation: 1 }] {
@@ -1304,8 +1257,7 @@ async fn incomplete_rules_are_not_kept_for_later() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rules_work_without_a_place_for_the_file() {
-    let authority = FakeAuthority::new();
-    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut core = FakeCore::start(&[], |_| {}).await;
     std::fs::write(core.directory.join("url-rules"), "not a directory").unwrap();
     assert!(core.offer(1, "a", "/one/*$script\n").await);
     assert!(core.offer(2, "", "").await);
@@ -1315,8 +1267,7 @@ async fn rules_work_without_a_place_for_the_file() {
 /// Long lists arrive in parts, and one of them breaks off.
 #[tokio::test(flavor = "multi_thread")]
 async fn lists_in_parts_count_only_when_they_are_complete() {
-    let authority = FakeAuthority::new();
-    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut core = FakeCore::start(&[], |_| {}).await;
     let begin = |generation| begin_rules(generation, 3, "");
     let part = |generation, text: &str| ToProxy::ListPart { generation, text: text.into() };
     let list = |generation, text: &str| ToProxy::List { generation, text: text.into() };
@@ -1346,15 +1297,14 @@ async fn lists_in_parts_count_only_when_they_are_complete() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn settings_change_while_running_and_the_process_ends_with_the_core() {
-    let authority = FakeAuthority::new();
-    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut core = FakeCore::start(&[], |_| {}).await;
     let old = core.report.lock().unwrap().ca.clone().unwrap().fingerprint;
     core.to_proxy.send(ToProxy::RotateCa).unwrap();
     core.wait("a new CA", |r| r.ca.as_ref().unwrap().fingerprint != old).await;
 
     let mut settings = core.settings.clone();
     settings.enroll.clear();
-    settings.allow = vec!["203.0.113.0/24".into()];
+    settings.allow = vec!["203.0.113.0/24".parse().unwrap()];
     core.to_proxy.send(ToProxy::Configure(Box::new(settings))).unwrap();
     for _ in 0..100 {
         if TcpStream::connect(core.enroll).await.is_err() {
@@ -1376,10 +1326,9 @@ async fn settings_change_while_running_and_the_process_ends_with_the_core() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ca_that_cannot_be_replaced_is_told_apart_from_listener_failures() {
-    let authority = FakeAuthority::new();
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = taken.local_addr().unwrap();
-    let mut core = FakeCore::start_with_ca(&authority, &[], |s| s.explicit.push(address), |_| {}).await;
+    let mut core = FakeCore::start_with_ca(&[], |s| s.explicit.push(address), |_| {}).await;
     let listening = core.report.lock().unwrap().failures.clone();
     assert_eq!(listening.len(), 1, "failures: {listening:?} | expected: the one of {address}");
     // A file where the new authority would be written makes that fail.
@@ -1393,10 +1342,9 @@ async fn a_ca_that_cannot_be_replaced_is_told_apart_from_listener_failures() {
 
 #[tokio::test]
 async fn a_listener_that_failed_is_tried_again() {
-    let authority = FakeAuthority::new();
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = taken.local_addr().unwrap();
-    let mut core = FakeCore::start_with_ca(&authority, &[], |s| s.explicit.push(address), |_| {}).await;
+    let mut core = FakeCore::start_with_ca(&[], |s| s.explicit.push(address), |_| {}).await;
     assert_eq!(core.report.lock().unwrap().failures.len(), 1, "expected: a failure for {address}");
     drop(taken);
     // The time until the next try need not really pass.
@@ -1447,9 +1395,8 @@ async fn closing_origin() -> (u16, Arc<Mutex<Vec<String>>>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_crossing_an_http1_close_is_sent_again() {
-    let authority = FakeAuthority::new();
     let (port, received) = closing_origin().await;
-    let core = FakeCore::start(&authority, &[], |_| {}).await;
+    let core = FakeCore::start(&[], |_| {}).await;
     let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
     let mut status = async |method: &str, path: &str| {
         let mut request = get(&format!("http://site.example:{port}{path}"), "empty");
@@ -1541,12 +1488,11 @@ async fn unprocessing_origin(tls: Arc<ServerConfig>, behaviour: Unprocessed) -> 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_that_an_http2_origin_did_not_process_are_sent_again_once() {
-    let authority = FakeAuthority::new();
     for behaviour in [Unprocessed::GoAway, Unprocessed::RefuseStream] {
-        let tls = authority.server("site.example", false, &[b"h2"]);
+        let tls = AUTHORITY.server("site.example", false, &[b"h2"]);
         let (port, received) = unprocessing_origin(tls, behaviour).await;
-        let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
-        let roots = core.device_roots(&authority, true);
+        let core = FakeCore::start(INSPECT_SITE, |_| {}).await;
+        let roots = core.device_roots(true);
         let stream = core.tls(roots, "site.example", port, &[b"h2"]).await.unwrap();
         let (mut sender, connection) =
             hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.unwrap();
@@ -1606,13 +1552,12 @@ async fn raw_origin(tls: Option<Arc<ServerConfig>>, answer: Vec<u8>) -> u16 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sloppy_response_headers_are_accepted() {
-    let authority = FakeAuthority::new();
     let many: String = (0..150).map(|n| format!("x-many-{n}: 1\r\n")).collect();
     let answer = format!(
         "HTTP/1.1 200 OK\r\nx-space : 1\r\nx-folded: a\r\n b\r\nnot a header\r\n{many}content-length: 2\r\n\r\nok"
     );
     let port = raw_origin(None, answer.into_bytes()).await;
-    let core = FakeCore::start(&authority, &[], |_| {}).await;
+    let core = FakeCore::start(&[], |_| {}).await;
     let stream = TcpStream::connect(core.proxy).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .max_headers(200)
@@ -1631,13 +1576,12 @@ async fn sloppy_response_headers_are_accepted() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_close_without_close_notify_ends_only_complete_bodies() {
-    let authority = FakeAuthority::new();
     for (framing, expected) in [("connection: close", Some("body")), ("content-length: 9", None)] {
-        let tls = authority.server("site.example", false, &[b"http/1.1"]);
+        let tls = AUTHORITY.server("site.example", false, &[b"http/1.1"]);
         let answer = format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\nbody");
         let port = raw_origin(Some(tls), answer.into_bytes()).await;
-        let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
-        let roots = core.device_roots(&authority, true);
+        let core = FakeCore::start(INSPECT_SITE, |_| {}).await;
+        let roots = core.device_roots(true);
         let stream = core.tls(roots, "site.example", port, &[b"http/1.1"]).await.unwrap();
         let response = http1(stream).await.send_request(get("/", "empty")).await.unwrap();
         let body = response.into_body().collect().await.ok().map(|body| body.to_bytes());
@@ -1666,9 +1610,8 @@ async fn silent_origin() -> (u16, mpsc::UnboundedReceiver<()>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_goes_while_the_origin_is_silent_gives_up_its_slot() {
-    let authority = FakeAuthority::new();
     let (port, mut requests) = silent_origin().await;
-    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut core = FakeCore::start(&[], |_| {}).await;
     let mut stream = TcpStream::connect(core.proxy).await.unwrap();
     let request = format!("GET http://site.example:{port}/x HTTP/1.1\r\nhost: site.example:{port}\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -1700,11 +1643,10 @@ async fn recording_origin(tls: Arc<ServerConfig>) -> (u16, Arc<Mutex<Vec<Option<
 
 #[tokio::test(flavor = "multi_thread")]
 async fn later_connections_to_an_origin_resume_its_session() {
-    let authority = FakeAuthority::new();
-    let (port, handshakes) = recording_origin(authority.server("site.example", false, &[b"http/1.1"])).await;
-    let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    let (port, handshakes) = recording_origin(AUTHORITY.server("site.example", false, &[b"http/1.1"])).await;
+    let core = FakeCore::start(INSPECT_SITE, |_| {}).await;
     for _ in 0..2 {
-        let roots = core.device_roots(&authority, true);
+        let roots = core.device_roots(true);
         let stream = core.tls(roots, "site.example", port, &[b"http/1.1"]).await.unwrap();
         assert!(is_ours(&stream), "expected: an inspected connection");
         // The origin's tickets arrive with its first answer.
@@ -1721,16 +1663,15 @@ async fn later_connections_to_an_origin_resume_its_session() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn origins_that_ask_for_a_client_certificate_are_not_inspected() {
-    let authority = FakeAuthority::new();
     let mut roots = RootCertStore::empty();
-    roots.add(authority.der.clone()).unwrap();
+    roots.add(AUTHORITY.der.clone()).unwrap();
     let roots = Arc::new(roots);
     // A resumed TLS 1.2 session skips the question, so both versions count.
     let versions = [&rustls::version::TLS12, &rustls::version::TLS13];
     for (version, is_required) in versions.into_iter().flat_map(|v| [(v, false), (v, true)]) {
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone(), provider());
         let verifier = if is_required { verifier } else { verifier.allow_unauthenticated() };
-        let plain = authority.server("site.example", false, &[b"http/1.1"]);
+        let plain = AUTHORITY.server("site.example", false, &[b"http/1.1"]);
         let mut config = ServerConfig::builder_with_provider(provider())
             .with_protocol_versions(&[version])
             .unwrap()
@@ -1738,16 +1679,16 @@ async fn origins_that_ask_for_a_client_certificate_are_not_inspected() {
             .with_cert_resolver(plain.cert_resolver.clone());
         config.alpn_protocols = plain.alpn_protocols.clone();
         let port = origin(Some(Arc::new(config))).await;
-        let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+        let mut core = FakeCore::start(INSPECT_SITE, |_| {}).await;
         for connection in 1..=3 {
             // The device has the certificate that the origin asks for.
             let key = KeyPair::generate().unwrap();
             let params = CertificateParams::new(vec!["device.example".to_owned()]).unwrap();
-            let certificate = params.signed_by(&key, &authority.issuer).unwrap();
+            let certificate = params.signed_by(&key, &AUTHORITY.issuer).unwrap();
             let config = ClientConfig::builder_with_provider(provider())
                 .with_safe_default_protocol_versions()
                 .unwrap()
-                .with_root_certificates(core.device_roots(&authority, true))
+                .with_root_certificates(core.device_roots(true))
                 .with_client_auth_cert(
                     vec![certificate.der().clone()],
                     PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
@@ -1772,11 +1713,10 @@ async fn origins_that_ask_for_a_client_certificate_are_not_inspected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reset_during_the_handshake_is_no_refusal() {
-    let authority = FakeAuthority::new();
-    let port = origin(Some(authority.server("site.example", false, &[]))).await;
+    let port = origin(Some(AUTHORITY.server("site.example", false, &[]))).await;
     let hosts = [("site.example", Action::Inspect), ("other.example", Action::Inspect)];
-    let mut core = FakeCore::start(&authority, &hosts, |_| {}).await;
-    let other = origin(Some(authority.server("other.example", false, &[]))).await;
+    let mut core = FakeCore::start(&hosts, |_| {}).await;
+    let other = origin(Some(AUTHORITY.server("other.example", false, &[]))).await;
 
     let (_, mut stream) = core.tunnel("site.example", port).await;
     let config = ClientConfig::builder_with_provider(provider())
@@ -1792,10 +1732,22 @@ async fn a_reset_during_the_handshake_is_no_refusal() {
     stream.peek(&mut [0]).await.unwrap();
     drop(stream);
 
-    let roots = core.device_roots(&authority, false);
+    let roots = core.device_roots(false);
     assert!(core.tls(roots, "other.example", other, &[]).await.is_err());
     match core.next_event().await {
         ToCore::HandshakeFailed { host, .. } => assert_eq!(host, "other.example", "the refusing host"),
         other => panic!("expected: HandshakeFailed | received: {other:?}"),
+    }
+}
+
+/// Their number is limited like that of all others.
+#[tokio::test(flavor = "multi_thread")]
+async fn visitors_of_the_enrollment_page_count_as_connections() {
+    let mut core = FakeCore::start(&[], |_| {}).await;
+    for address in [core.enroll, core.settings.enroll_test[0]] {
+        let visitor = TcpStream::connect(address).await.unwrap();
+        core.wait("the visitor", |r| r.connections == 1).await;
+        drop(visitor);
+        core.wait("the end of the visit", |r| r.connections == 0).await;
     }
 }
