@@ -1,12 +1,15 @@
-use super::{Connector, TransportError, random, stream};
-use crate::wire::{HEADER, Name, Query};
+use super::{CONNECT_TIMEOUT, Connector, TransportError, random, stream};
+use crate::wire::{HEADER, Name, Query, code_name};
 use ampulex_platform::udp::QuerySocket;
 use std::{future::pending, io, net::SocketAddr, slice::Iter, time::Duration};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 /// UDP loses packets. Without a second try, one lost packet would cost the
 /// whole timeout when there is no other upstream to ask.
 const RESEND_AFTER: Duration = Duration::from_secs(1);
+
+/// The answer of a server, or why it has none.
+type Reply = Result<Vec<u8>, TransportError>;
 
 pub async fn exchange(connector: &Connector, query: &Query) -> Result<Vec<u8>, TransportError> {
     let addresses = connector.addresses().await?;
@@ -15,7 +18,14 @@ pub async fn exchange(connector: &Connector, query: &Query) -> Result<Vec<u8>, T
         return Ok(answer);
     }
     // Truncated: the full answer needs TCP.
-    Box::pin(async { stream::exchange_once(connector.tcp().await?, query).await }).await
+    let over_tcp = async { stream::exchange_once(connector.tcp().await?, query).await };
+    let full = Box::pin(timeout(CONNECT_TIMEOUT, over_tcp)).await;
+    // Without it, the client still learns what there is, and that there is more.
+    // The flag keeps such an answer out of the cache.
+    Ok(match full {
+        Ok(Ok(full)) => full,
+        _ => answer,
+    })
 }
 
 /// Sends to the first address, and to the next one when that does not answer
@@ -29,11 +39,11 @@ pub async fn exchange_with(servers: &[SocketAddr], query: &Query) -> Result<Vec<
     let mut resend_after = RESEND_AFTER;
     let mut resend_at = Instant::now() + resend_after;
     // Anything that does not match may be forged, so keep listening.
-    let read = |datagram: &[u8]| is_answer(datagram, id, query).then(|| datagram.to_vec());
+    let read = |datagram: &[u8]| read_reply(datagram, id, query);
     loop {
         // The caller limits the whole exchange, so this ends in any case.
         match timeout_at(resend_at, first.receive(read)).await {
-            Ok(Ok(Some(answer))) => return Ok(answer),
+            Ok(Ok(Some(reply))) => return reply,
             Ok(Ok(None)) => {}
             // For example, nobody listens at that address.
             Ok(Err(error)) => first = send_to_next(&mut others, &request).map_err(|_| error)?,
@@ -67,8 +77,8 @@ async fn on_two_sockets(
     mut others: Iter<'_, SocketAddr>,
     request: &[u8],
     (mut resend_at, mut resend_after): (Instant, Duration),
-    read: impl Fn(&[u8]) -> Option<Vec<u8>> + Copy,
-) -> Result<Vec<u8>, TransportError> {
+    read: impl Fn(&[u8]) -> Option<Reply> + Copy,
+) -> Reply {
     loop {
         let either = async {
             tokio::select! {
@@ -77,7 +87,7 @@ async fn on_two_sockets(
             }
         };
         match timeout_at(resend_at, either).await {
-            Ok((_, Ok(Some(answer)))) => return Ok(answer),
+            Ok((_, Ok(Some(reply)))) => return reply,
             Ok((_, Ok(None))) => {}
             Ok((is_first, Err(error))) => {
                 let next = send_to_next(&mut others, request).ok();
@@ -126,11 +136,21 @@ fn send_to_next(servers: &mut Iter<'_, SocketAddr>, request: &[u8]) -> Result<Qu
     Err(error)
 }
 
-fn is_answer(datagram: &[u8], id: u16, query: &Query) -> bool {
-    datagram.len() > HEADER
-        && datagram[..2] == id.to_be_bytes()
-        && datagram[2] & 0x80 != 0
-        && Name::read(datagram, HEADER).is_ok_and(|(name, _)| name == query.name)
+/// What a datagram means for this exchange; `None` if it is not for it.
+fn read_reply(datagram: &[u8], id: u16, query: &Query) -> Option<Reply> {
+    let is_reply = datagram.len() >= HEADER && datagram[..2] == id.to_be_bytes() && datagram[2] & 0x80 != 0;
+    if !is_reply {
+        return None;
+    }
+    // Some servers, old ones above all, leave the question out of an error.
+    // Such a reply only ends the exchange: it is no answer to pass on.
+    let code = datagram[3] & 0x0f;
+    if datagram[4..6] == [0, 0] && code != 0 {
+        let error = format!("answered {} without a question", code_name(code));
+        return Some(Err(TransportError(error)));
+    }
+    let is_answer = Name::read(datagram, HEADER).is_ok_and(|(name, _)| name == query.name);
+    is_answer.then(|| Ok(datagram.to_vec()))
 }
 
 #[cfg(test)]
@@ -201,6 +221,81 @@ mod tests {
         assert_eq!(again.expect("no query at the second address").0, query);
         first.send_to(&answer_to(&query), client).await.unwrap();
         assert_eq!(exchange.await.unwrap().unwrap(), answer_to(&query));
+    }
+
+    /// An answer that is cut short: the TC flag is set.
+    fn truncated_answer_to(request: &[u8]) -> Vec<u8> {
+        let mut answer = answer_to(request);
+        answer[2] |= 0x02;
+        answer
+    }
+
+    #[tokio::test]
+    async fn a_truncated_answer_is_returned_when_tcp_fails() {
+        // Nobody accepts TCP connections on this port.
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let exchange = ask(&["127.0.0.1"], server.local_addr().unwrap().port());
+        let (query, client) = received(&server).await;
+        server.send_to(&truncated_answer_to(&query), client).await.unwrap();
+        let answer = exchange.await.unwrap().map_err(|e| e.0);
+        assert_eq!(answer, Ok(truncated_answer_to(&query)), "expected: the truncated answer");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_answer_is_returned_when_tcp_stays_silent() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        // Takes the connection and the query, and never answers.
+        let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let exchange = ask(&["127.0.0.1"], port);
+        let (query, client) = received(&server).await;
+        server.send_to(&truncated_answer_to(&query), client).await.unwrap();
+        let _silent = tcp.accept().await.unwrap();
+        tokio::time::pause();
+        let started = Instant::now();
+        let answer = exchange.await.unwrap().map_err(|e| e.0);
+        assert_eq!(answer, Ok(truncated_answer_to(&query)), "expected: the truncated answer");
+        let waited = started.elapsed();
+        assert!(
+            waited < CONNECT_TIMEOUT + RESEND_AFTER,
+            "waited {waited:?} | expected: about {CONNECT_TIMEOUT:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_without_a_question_ends_the_exchange() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let exchange = ask(&["127.0.0.1"], server.local_addr().unwrap().port());
+        let (query, client) = received(&server).await;
+        let mut reply = [0; HEADER];
+        reply[..2].copy_from_slice(&query[..2]);
+        reply[2] = 0x80;
+        reply[3] = rcode::FORMERR;
+        server.send_to(&reply, client).await.unwrap();
+        let ended = tokio::time::timeout(RESEND_AFTER / 2, exchange).await;
+        let error = ended.expect("still waiting | expected: an error at once").unwrap().map_err(|e| e.0);
+        assert_eq!(error, Err("answered FORMERR without a question".to_owned()));
+    }
+
+    #[test]
+    fn only_an_error_with_the_right_id_counts_without_a_question() {
+        let query = Query::new("example.com".parse().unwrap(), qtype::A);
+        let header = |id: u16, flags: u8, code: u8| {
+            let mut reply = vec![0; HEADER];
+            reply[..2].copy_from_slice(&id.to_be_bytes());
+            (reply[2], reply[3]) = (flags, code);
+            reply
+        };
+        let failed = |reply: &[u8]| read_reply(reply, 7, &query).map(|reply| reply.is_err());
+        assert_eq!(failed(&header(7, 0x80, rcode::REFUSED)), Some(true));
+        for (reply, what) in [
+            (header(8, 0x80, rcode::REFUSED), "another id"),
+            (header(7, 0, rcode::REFUSED), "a query"),
+            (header(7, 0x80, rcode::NOERROR), "no error and no question"),
+            (header(7, 0x80, rcode::REFUSED)[..HEADER - 1].to_vec(), "less than a header"),
+        ] {
+            assert_eq!(failed(&reply), None, "{what}: {reply:?} | expected: ignored");
+        }
     }
 
     #[tokio::test(start_paused = true)]
