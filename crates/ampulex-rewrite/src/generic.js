@@ -1,7 +1,9 @@
 (url) => {
   // Generic cosmetic rules depend on the classes and ids of the page. New ones
   // are sent to the proxy, which answers with the selectors to hide.
+  // Before the scriptlets, which can replace these.
   const send = window.fetch.bind(window);
+  const later = window.setTimeout.bind(window);
   const seen = new Set();
   let classes = [];
   let ids = [];
@@ -39,7 +41,7 @@
     if (classes.length + ids.length > 0) schedule();
   };
   const schedule = () => {
-    timer ||= setTimeout(flush, 50);
+    timer ||= later(flush, 50);
   };
   new MutationObserver((changes) => {
     for (const change of changes) {
