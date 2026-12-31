@@ -27,7 +27,12 @@ pub struct Rule<'a> {
     pub cancels: bool,
 }
 
-impl Rule<'_> {
+impl<'a> Rule<'a> {
+    /// A rule without options.
+    pub fn blocking(domain: &'a str, scope: Scope) -> Self {
+        Self { domain, scope, allow: false, important: false, cancels: false }
+    }
+
     /// Canonical text of the rule, shown as the reason for a decision.
     pub fn describe(domain: &str, scope: Scope, allow: bool, important: bool) -> String {
         let body = match scope {
@@ -110,7 +115,7 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     if let Some(domain) = line.strip_prefix("||").and_then(|rest| rest.strip_suffix('^'))
         && is_domain(domain)
     {
-        emit(Rule { domain, scope: Scope::Suffix, allow: false, important: false, cancels: false });
+        emit(Rule::blocking(domain, Scope::Suffix));
         return true;
     }
     let line = line.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{feff}');
@@ -141,7 +146,7 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
             if !is_domain(domain) {
                 return false;
             }
-            emit(Rule { domain, scope: Scope::Suffix, allow, important: false, cancels: false });
+            emit(Rule { allow, ..Rule::blocking(domain, Scope::Suffix) });
             return true;
         }
     }
@@ -161,7 +166,7 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
                 continue;
             }
             if blocks(address) && is_domain(domain) {
-                emit(Rule { domain, scope: Scope::Exact, allow: false, important: false, cancels: false });
+                emit(Rule::blocking(domain, Scope::Exact));
             } else {
                 valid = false;
             }
@@ -185,7 +190,7 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     if !is_name {
         return false;
     }
-    emit(Rule { domain, scope, allow: false, important: false, cancels: false });
+    emit(Rule::blocking(domain, scope));
     true
 }
 

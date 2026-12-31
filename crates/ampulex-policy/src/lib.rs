@@ -4,7 +4,7 @@
 use ampulex_filter::{Compiler, DomainSet, Hit, Rule, Scope, parse_line};
 use ampulex_protocol::{
     api::Reason,
-    config::{Config, DEFAULT_POLICY, Level, ListKind},
+    config::{Config, DEFAULT_POLICY, Level, ListConfig, ListKind},
     net::{Cidr, canonical, parse_mac},
 };
 use std::{collections::HashMap, fmt, net::IpAddr, sync::Arc};
@@ -25,10 +25,7 @@ fn suffix_set<'a>(domains: impl IntoIterator<Item = &'a str>) -> DomainSet {
     let mut compiler = Compiler::new(0, vec![CUSTOM_LIST.into()]);
     for domain in domains {
         let domain = domain.strip_suffix('.').unwrap_or(domain);
-        compiler.add_rule(
-            0,
-            Rule { domain, scope: Scope::Suffix, allow: false, important: false, cancels: false },
-        );
+        compiler.add_rule(0, Rule::blocking(domain, Scope::Suffix));
     }
     compiler.build().unwrap_or_default()
 }
@@ -143,14 +140,12 @@ impl PolicyEngine {
     /// Expects a configuration that passed validation; invalid parts are ignored.
     pub fn new(config: &Config) -> Self {
         // The proxy does not use lists of exceptions.
-        let has_urls = |id: &&str| {
-            config.filter.list.iter().any(|l| l.id == **id && l.enabled && l.kind == ListKind::Block)
-        };
-        let all_url_lists = config.filter.list.iter().map(|l| l.id.as_str()).filter(has_urls).count();
+        let has_urls = |list: &&ListConfig| list.enabled && list.kind == ListKind::Block;
+        let all_url_lists: Vec<_> = config.filter.list.iter().filter(has_urls).map(|l| &l.id).collect();
         let url_lists = |lists: &[String]| {
-            let ids = config.filter.list.iter().map(|l| l.id.as_str()).filter(has_urls);
-            let chosen: Vec<_> = ids.filter(|id| lists.iter().any(|l| l == id)).map(str::to_owned).collect();
-            (!lists.is_empty() && chosen.len() < all_url_lists).then_some(chosen)
+            let chosen: Vec<_> =
+                all_url_lists.iter().copied().filter(|id| lists.contains(id)).cloned().collect();
+            (!lists.is_empty() && chosen.len() < all_url_lists.len()).then_some(chosen)
         };
         let mut policies: Vec<Policy> = config
             .policy

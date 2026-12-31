@@ -1402,13 +1402,7 @@ mod tests {
         for mask in groups() {
             let domain = format!("host{mask}.example");
             for list in (0..64).filter(|list| mask >> list & 1 == 1) {
-                let rule = Rule {
-                    domain: &domain,
-                    scope: Scope::Suffix,
-                    allow: false,
-                    important: false,
-                    cancels: false,
-                };
+                let rule = Rule::blocking(&domain, Scope::Suffix);
                 compiler.add_rule(list, rule);
             }
         }
@@ -1433,13 +1427,7 @@ mod tests {
         let mut compiler = Compiler::new(1, (0..17).map(|n| format!("list{n}")).collect());
         for mask in 1u64..70_000 {
             let domain = format!("host{mask}.example");
-            let rule = Rule {
-                domain: &domain,
-                scope: Scope::Suffix,
-                allow: false,
-                important: false,
-                cancels: false,
-            };
+            let rule = Rule::blocking(&domain, Scope::Suffix);
             (0..17).filter(|list| mask >> list & 1 == 1).for_each(|list| compiler.add_rule(list, rule));
         }
         let plan = compiler.plan().unwrap();
@@ -1491,10 +1479,7 @@ mod tests {
     #[test]
     fn damaged_files_are_rejected_without_panicking() {
         let mut compiler = Compiler::new(3, vec!["a".into(), "b".into()]);
-        compiler.add_rule(
-            0,
-            Rule { domain: "x.com", scope: Scope::Suffix, allow: false, important: false, cancels: false },
-        );
+        compiler.add_rule(0, Rule::blocking("x.com", Scope::Suffix));
         let bytes = compiler.plan().unwrap().into_bytes().unwrap();
         assert!(DomainSet::from_bytes(bytes.clone().into()).is_ok());
         for at in 0..bytes.len() {
@@ -1525,13 +1510,7 @@ mod tests {
         let mut compiler = Compiler::new(3, vec!["a".into(), "b".into()]);
         for n in 0..100 {
             let domain = format!("host{n}.example");
-            let rule = Rule {
-                domain: &domain,
-                scope: Scope::Suffix,
-                allow: false,
-                important: false,
-                cancels: false,
-            };
+            let rule = Rule::blocking(&domain, Scope::Suffix);
             (0..2).filter(|list| (n % 3 + 1) >> list & 1 == 1).for_each(|list| compiler.add_rule(list, rule));
         }
         compiler.add_list(1, false, &b"||ho*1.example^\n||a*.b.example^"[..]).unwrap();
