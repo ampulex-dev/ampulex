@@ -108,8 +108,8 @@ fn merge(old: &mut Table, new: &Table, current: Option<&Table>) {
         match (old.get_mut(key), as_tables(value)) {
             (Some(existing), _) => merge_item(existing, value, current),
             (None, _) if current.is_some_and(|c| same(c, value)) => {}
-            // In a new entry, an empty list says nothing.
-            (None, _) if current.is_none() && is_empty_array(value) => {}
+            // In a new entry, an empty list says nothing, except that a policy uses no lists.
+            (None, _) if current.is_none() && is_empty_array(value) && key != "lists" => {}
             (None, Some(tables)) => drop(old.insert(key, Item::ArrayOfTables(tables))),
             (None, None) => match value.as_table_like() {
                 Some(table) => {
@@ -420,6 +420,19 @@ dns_cache = "2MiB"
         assert!(text.contains("[dns.cache]\nmin_ttl = 60"), "{text}");
         assert!(text.contains("[[dns.record]]\nname = \"nas.lan\""), "{text}");
         assert!(!text.contains("max_ttl") && !text.contains("[proxy]"), "{text}");
+    }
+
+    #[test]
+    fn a_policy_without_lists_is_not_one_with_all() {
+        use ampulex_protocol::config::PolicyConfig;
+        let mut text = String::new();
+        // A new policy, and then changes of it.
+        for (lists, line) in [(Some(Vec::new()), true), (None, false), (Some(Vec::new()), true)] {
+            text = edit(&text, |c| {
+                c.policy = vec![PolicyConfig { name: "kids".into(), lists, ..PolicyConfig::default() }];
+            });
+            assert_eq!(text.contains("lists = []"), line, "{text}");
+        }
     }
 
     #[test]

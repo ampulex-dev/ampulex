@@ -124,7 +124,7 @@ function asksBeforeLeaving() {
   return event.defaultPrevented;
 }
 
-const policy = (name: string, lists: string[] = []) => ({
+const policy = (name: string, lists?: string[]) => ({
   name,
   blocking: true,
   lists,
@@ -464,37 +464,33 @@ test('leaving asks first while the text of the file is edited', async () => {
 describe('lists that policies use', () => {
   const list = (id: string, name: string) =>
     ({ id, name, url: `https://${id}.example/list`, enabled: true, kind: 'block' }) as const;
-  const policies = () => store.value<{ lists: string[] }[]>('policy').map((p) => p.lists);
-  let questions: ReturnType<typeof confirms>;
+  const policies = () => store.value<{ lists?: string[] }[]>('policy').map((p) => p.lists);
 
-  async function filters(...used: string[][]) {
+  async function filters(...used: (string[] | undefined)[]) {
     const draft = config();
     draft.filter.list = [list('ads', 'Ads'), list('adult', 'Adult')];
     draft.policy = used.map((lists, n) => policy(`p${n}`, lists));
     store.draft = store.saved = draft;
     page.daemon.empty('/lists');
     await show(page, <Filters />);
-    questions = confirms(page, true);
   }
 
   test('a removed list leaves them', async () => {
-    await filters(['ads', 'adult'], []);
+    await filters(['ads', 'adult'], ['ads'], undefined);
     await click(button(page.root, 'Remove'));
-    expect(policies()).toEqual([['adult'], []]);
-    expect(questions.asked).toEqual([]);
+    // Without its only list, a policy uses none, not all of them.
+    expect(policies()).toEqual([['adult'], [], undefined]);
   });
 
-  test('removing the only list of a policy asks first', async () => {
-    await filters(['ads']);
-    questions.agree = false;
-    await click(button(page.root, 'Remove'));
-    expect(questions.asked).toEqual([
-      'This is the only list of: p0. Without it, all lists apply there. Remove it?',
-    ]);
-    expect([policies(), store.value<unknown[]>('filter.list').length]).toEqual([[['ads']], 2]);
-    questions.agree = true;
-    await click(button(page.root, 'Remove'));
-    expect([policies(), store.value<unknown[]>('filter.list').length]).toEqual([[[]], 1]);
+  test('all of them is another choice than none', async () => {
+    await filters(undefined);
+    const chip = (name: string) => button(find(page.root, '[data-path="policy.*.lists"]'), name);
+    await click(chip('Ads'));
+    expect(policies()).toEqual([['ads']]);
+    await click(chip('Ads'));
+    expect(policies()).toEqual([[]]);
+    await click(chip('All'));
+    expect(store.value<{ lists: unknown }[]>('policy')[0]?.lists).toBeNull();
   });
 
   test('a new id reaches them once it is typed', async () => {

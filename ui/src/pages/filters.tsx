@@ -69,11 +69,11 @@ const sharedId = (id: string, index: number) => currentLists().some((l, n) => n 
 /** Changes the lists of every policy that names `id`: to `next`, or without it. */
 function changePolicyLists(id: string, next: string | null) {
   const policies = currentPolicies();
-  if (!policies.some((p) => p.lists.includes(id))) return;
+  if (!policies.some((p) => p.lists?.includes(id))) return;
   store.set(
     'policy',
     policies.map((policy) => {
-      if (!policy.lists.includes(id)) return policy;
+      if (!policy.lists?.includes(id)) return policy;
       const lists = policy.lists.flatMap((l) => (l !== id ? [l] : next === null ? [] : [next]));
       return { ...policy, lists: [...new Set(lists)] };
     }),
@@ -121,14 +121,7 @@ function removePolicy(index: number) {
 /** Removes a list, also from the policies that use it, or the daemon would refuse to save. */
 function removeList(index: number) {
   const id = currentLists()[index]?.id ?? '';
-  if (!sharedId(id, index)) {
-    // A policy without lists uses all of them, which may be more than was meant.
-    const widened = currentPolicies().filter((p) => p.lists.length === 1 && p.lists[0] === id);
-    const names = widened.map((p) => p.name).join(', ');
-    const question = `This is the only list of: ${names}. Without it, all lists apply there. Remove it?`;
-    if (widened.length > 0 && !window.confirm(question)) return;
-    changePolicyLists(id, null);
-  }
+  if (!sharedId(id, index)) changePolicyLists(id, null);
   store.removeAt('filter.list', index);
 }
 
@@ -324,7 +317,6 @@ function Policies() {
         policies.map((p) => p.name),
       ),
       blocking: true,
-      lists: [],
       block: [],
       allow: [],
     });
@@ -362,6 +354,7 @@ function Policy({ index }: { index: number }) {
       moveDevices(before, after);
   };
   const toggle = (id: string) => store.toggle(`${path}.lists`, id);
+  const chosen = policy.lists ?? [];
   return (
     <li>
       <details>
@@ -369,9 +362,9 @@ function Policy({ index }: { index: number }) {
           <strong>{policy.name}</strong>{' '}
           <span class="help">
             {policy.blocking
-              ? policy.lists.length === 0
-                ? 'All lists'
-                : `${policy.lists.length} of ${lists.length} lists`
+              ? policy.lists
+                ? `${chosen.length} of ${lists.length} lists`
+                : 'All lists'
               : 'Blocks nothing'}
           </span>
         </summary>
@@ -381,16 +374,16 @@ function Policy({ index }: { index: number }) {
           <fieldset class="field wide" data-path="policy.*.lists">
             <legend>Lists</legend>
             <div class="chips">
-              <Chip on={policy.lists.length === 0} onClick={() => store.set(`${path}.lists`, [])}>
+              <Chip on={!policy.lists} onClick={() => store.set(`${path}.lists`, null)}>
                 All
               </Chip>
               {lists.map(([id, name]) => (
-                <Chip key={id} on={policy.lists.includes(id)} onClick={() => toggle(id)}>
+                <Chip key={id} on={chosen.includes(id)} onClick={() => toggle(id)}>
                   {name}
                 </Chip>
               ))}
               {/* From a file edited by hand; the daemon refuses to save it. */}
-              {policy.lists
+              {chosen
                 .filter((id) => !lists.some(([known]) => known === id))
                 .map((id) => (
                   <Chip
