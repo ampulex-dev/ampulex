@@ -183,6 +183,8 @@ impl Launcher {
     }
 
     async fn stop(&self) {
+        // The answer was about the rules of the process that ends.
+        self.forget_redirect();
         match self {
             Self::Supervised { requests, .. } => {
                 let _ = requests.send(Request::StopRedirect).await;
@@ -1208,6 +1210,9 @@ mod tests {
         assert_eq!(launcher.redirect_result(), Some(Ok(())));
         launcher.forget_redirect();
         assert_eq!(launcher.redirect_result(), None, "after the rules expired");
+        *lock(&redirect) = Some(Ok(()));
+        launcher.stop().await;
+        assert_eq!(launcher.redirect_result(), None, "for the next process");
     }
 
     /// The next request to the supervisor, and when it came.

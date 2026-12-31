@@ -607,7 +607,8 @@ impl Resolver {
     }
 
     /// Networks in which the firewall redirects connections of devices above
-    /// level `dns` to the proxy and rejects their HTTP/3.
+    /// level `dns` to the proxy and rejects their HTTP/3. Clients behind another
+    /// router are not in them. They only try HTTP/3 in vain.
     pub fn set_redirected(&self, networks: &[Cidr]) {
         if **self.redirected.load() != networks {
             self.redirected.store(Arc::new(networks.to_vec()));
