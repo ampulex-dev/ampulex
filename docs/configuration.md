@@ -420,6 +420,11 @@ matched by MAC address is recognized on a new address within about a second of i
 file block their names only with an address that leads nowhere, such as `0.0.0.0`, `::` or `127.0.0.1`. One with another
 address has no effect: give a name an address with `[[dns.record]]`.
 
+Lines for dnsmasq block a name and its subdomains: `address=/example.com/` with nothing, `#`, `0.0.0.0`, `::` or
+`127.0.0.1` behind it, and `local=/example.com/` or `server=/example.com/` with nothing behind it. `server=/example.com/#`
+and `local=/example.com/#`, which ask the usual servers, are exceptions. With another server or address, they have no
+effect.
+
 | Rule | Names |
 |---|---|
 | `\|\|example.com^` | `example.com` and its subdomains |
