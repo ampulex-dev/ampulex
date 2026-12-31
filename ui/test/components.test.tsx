@@ -72,6 +72,16 @@ beforeEach(() => {
 
 const input = (selector = 'input') => find<HTMLInputElement>(page.root, selector);
 
+/** Types into the first field with this label and leaves it, as a browser reports it. */
+async function retype(label: string, ...values: string[]) {
+  const found = [...page.root.querySelectorAll('label')].find((l) => l.textContent === label);
+  const element = page.window.document.getElementById(found?.getAttribute('for') ?? '') as unknown;
+  const box = element as HTMLInputElement;
+  await act(() => void box.dispatchEvent(new Event('focus')));
+  for (const value of values) await type(box, value);
+  await act(() => void box.dispatchEvent(new Event('change', { bubbles: true })));
+}
+
 describe('number fields', () => {
   test('can be emptied and typed again', async () => {
     await show(page, <Num path="dns.port" label="Port" min={1} />);
@@ -348,6 +358,40 @@ describe('the configuration file as text', () => {
     expect(asked).toHaveLength(3);
   });
 
+  for (const [name, route, press] of [
+    ['a saved file', 'PUT /config/raw', 'Save file'],
+    ['a reload', 'POST /config/reload', 'Reload from disk'],
+  ] as const) {
+    test(`links to the new address when ${name} moves the panel`, async () => {
+      await edit();
+      agree = true;
+      page.daemon.on(route, () => ({
+        revision: 'r2',
+        warnings: [],
+        panel: { ...config().panel, port: 9000 },
+      }));
+      // Nothing answers at the old address any more.
+      page.daemon.on('GET /config', () => {
+        throw new TypeError('connection refused');
+      });
+      await act(() => store.set('server.name', 'given up'));
+      await type(text(), '# new');
+      await click(button(page.root, press));
+      expect(find(page.root, '.savebar a').getAttribute('href')).toBe('https://192.168.1.2:9000/');
+      expect(page.root.querySelector('[role="alert"]')).toBeNull();
+      expect([store.dirty, store.fileEdited]).toEqual([false, false]);
+    });
+  }
+
+  test('a reload asks about the text and the settings when both would be lost', async () => {
+    await edit();
+    await type(text(), '# new');
+    await act(() => store.set('server.name', 'not saved'));
+    await click(button(page.root, 'Reload from disk'));
+    expect(asked).toEqual(['Unsaved changes of the text and of the settings above are lost. Continue?']);
+    expect([text().value, store.value('server.name')]).toEqual(['# new', 'not saved']);
+  });
+
   test('stays while another page is shown', async () => {
     await edit();
     await type(text(), '# new');
@@ -403,16 +447,6 @@ describe('lists that policies use', () => {
     });
   }
 
-  /** Types an id character by character and leaves the field, as a browser reports it. */
-  async function retype(...values: string[]) {
-    const field = [...page.root.querySelectorAll('.items > li label')].find((l) => l.textContent === 'Id');
-    const id = page.window.document.getElementById(field?.getAttribute('for') ?? '') as unknown;
-    const box = id as HTMLInputElement;
-    await act(() => void box.dispatchEvent(new Event('focus')));
-    for (const value of values) await type(box, value);
-    await act(() => void box.dispatchEvent(new Event('change', { bubbles: true })));
-  }
-
   test('a removed list leaves them', async () => {
     await filters(['ads', 'adult'], []);
     await click(button(page.root, 'Remove'));
@@ -434,13 +468,13 @@ describe('lists that policies use', () => {
   test('a new id reaches them once it is typed', async () => {
     await filters(['ads', 'adult']);
     // On the way it is the id of the other list, which must stay apart.
-    await retype('adul', 'adult', 'adult-ads');
+    await retype('Id', 'adul', 'adult', 'adult-ads');
     expect(policies()).toEqual([['adult-ads', 'adult']]);
   });
 
   test('an id of another list takes nothing over', async () => {
     await filters(['ads']);
-    await retype('adult');
+    await retype('Id', 'adult');
     expect(policies()).toEqual([['ads']]);
   });
 
@@ -451,6 +485,162 @@ describe('lists that policies use', () => {
     await click(chip);
     expect(policies()).toEqual([['ads']]);
     expect(page.root.textContent).not.toContain('no such list');
+  });
+});
+
+describe('policies that devices use', () => {
+  const asked: string[] = [];
+  let agree = true;
+
+  async function policies(names: string[], ...used: string[]) {
+    asked.length = 0;
+    agree = true;
+    const draft = config();
+    // Lists have a “Name” too, which would come first.
+    draft.filter.list = [];
+    draft.policy = names.map((name) => ({ name, blocking: true, lists: [], block: [], allow: [] }));
+    draft.device = used.map((policy, n) => ({
+      id: `d${n}`,
+      name: n === 0 ? 'TV' : '',
+      match: [`10.0.0.${n}`],
+      policy,
+      level: null,
+    }));
+    store.draft = store.saved = draft;
+    page.daemon.on('GET /lists', () => []);
+    await show(page, <Filters />);
+    Object.assign(page.window, {
+      confirm: (message: string) => {
+        asked.push(message);
+        return agree;
+      },
+    });
+  }
+  const used = () => store.value<{ policy: string }[]>('device').map((d) => d.policy);
+  const count = () => store.value<unknown[]>('policy').length;
+
+  test('a new name reaches them once it is typed', async () => {
+    await policies(['kid', 'kids-old'], 'kid', 'kid', 'kids-old');
+    // On the way it is the name of the other policy.
+    await retype('Name', 'kids-ol', 'kids-old', 'children');
+    expect(used()).toEqual(['children', 'children', 'kids-old']);
+  });
+
+  test('devices on “default” stay there when that policy gets another name', async () => {
+    await policies(['default'], 'default');
+    await retype('Name', 'kids');
+    expect(used()).toEqual(['default']);
+  });
+
+  test('removing one in use names the devices and moves them to the default', async () => {
+    await policies(['kids'], 'kids', 'kids', 'default');
+    agree = false;
+    await click(button(page.root, 'Remove policy'));
+    expect(asked).toEqual(['Used by: TV, d1. They move to the policy “default”. Remove it?']);
+    expect([used(), count()]).toEqual([['kids', 'kids', 'default'], 1]);
+    agree = true;
+    await click(button(page.root, 'Remove policy'));
+    expect([used(), count()]).toEqual([['default', 'default', 'default'], 0]);
+  });
+
+  test('removing the default in use says what applies then', async () => {
+    await policies(['default'], 'default');
+    await click(button(page.root, 'Remove policy'));
+    expect(asked).toEqual([
+      'Used by: TV. Without it, the built-in “default” applies every list to them. Remove it?',
+    ]);
+    expect([used(), count()]).toEqual([['default'], 0]);
+  });
+
+  test('removing one that nothing uses asks nothing', async () => {
+    await policies(['kids'], 'default');
+    await click(button(page.root, 'Remove policy'));
+    expect([asked, count()]).toEqual([[], 0]);
+  });
+});
+
+describe('pools that are used', () => {
+  const pool = (name: string, fallback: string | null = null) => ({
+    name,
+    strategy: 'strict' as const,
+    upstreams: ['udp://9.9.9.9'],
+    fallback,
+  });
+
+  async function pools() {
+    const draft = config();
+    draft.dns.pool = [pool('main', 'lan'), pool('lan'), pool('spare')];
+    draft.dns.route = [
+      { domains: ['home.arpa', 'lan'], pool: 'lan', fallback: 'none' },
+      { domains: ['corp.example'], pool: 'main', fallback: 'lan' },
+    ];
+    store.draft = store.saved = draft;
+    page.daemon.on('GET /upstreams', () => []);
+    page.daemon.on('GET /interfaces', () => []);
+    await show(page, <Dns />);
+  }
+  const references = () => {
+    const { pool, route } = store.draft?.dns ?? { pool: [], route: [] };
+    return [pool.map((p) => p.fallback), route.map((r) => [r.pool, r.fallback])];
+  };
+  /** The button of the pool at `index`. */
+  const remove = (index: number) =>
+    button(page.root.querySelectorAll('.pool')[index] as HTMLElement, 'Remove pool');
+  const names = () => store.value<{ name: string }[]>('dns.pool').map((p) => p.name);
+
+  /** Renames the second pool. */
+  async function rename(...values: string[]) {
+    const second = page.root.querySelectorAll('.pool')[1] as HTMLElement;
+    const box = second.querySelector('input') as HTMLInputElement;
+    await act(() => void box.dispatchEvent(new Event('focus')));
+    for (const value of values) await type(box, value);
+    await act(() => void box.dispatchEvent(new Event('change', { bubbles: true })));
+  }
+
+  test('a new name reaches the routes and both kinds of fallback', async () => {
+    await pools();
+    // On the way it is the name of another pool.
+    await rename('spar', 'spare', 'home');
+    expect(references()).toEqual([
+      ['home', null, null],
+      [
+        ['home', 'none'],
+        ['main', 'home'],
+      ],
+    ]);
+  });
+
+  test('the reserved name takes nothing over', async () => {
+    await pools();
+    const before = references();
+    await rename('none');
+    await rename('lan2');
+    expect(references()).toEqual(before);
+  });
+
+  test('one in use is not removed, and what uses it is named', async () => {
+    await pools();
+    const before = references();
+    await click(remove(1));
+    expect(names()).toEqual(['main', 'lan', 'spare']);
+    expect(references()).toEqual(before);
+    expect(find(page.root, '.pool [role="alert"]').textContent).toBe(
+      'Not removed. Still used by: the route for home.arpa, lan; the route for corp.example; the fallback of pool main.',
+    );
+    // Freed, it goes.
+    await act(() => {
+      store.set('dns.route', []);
+      store.set('dns.pool.0.fallback', null);
+    });
+    expect(page.root.querySelector('.pool [role="alert"]')).toBeNull();
+    await click(remove(1));
+    expect(names()).toEqual(['main', 'spare']);
+  });
+
+  test('one that nothing uses is removed', async () => {
+    await pools();
+    await click(remove(2));
+    expect(names()).toEqual(['main', 'lan']);
   });
 });
 
@@ -959,6 +1149,26 @@ describe('the query log', () => {
     await click(button(page.root, 'Always block'));
     expect(note()).toContain('filtering is off or paused, or policy guests blocks nothing.');
   });
+
+  for (const [family, network] of [
+    ['IPv4', '10.0.0.0'],
+    ['IPv6', '2001:db8:1::'],
+  ]) {
+    test(`does not judge another device for an anonymized ${family} entry`, async () => {
+      page.daemon.on('GET /queries', () => ({ entries: [entry(1, { client: network })] }));
+      page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: [] }));
+      page.daemon.on('GET /config', () => document_(config(), 'r2'));
+      page.daemon.on('POST /check', () => ({ blocked: true, policy: 'default' }));
+      await show(page, <Queries />);
+      await settle(200);
+      await click(button(page.root, 'd1.example'));
+      await click(button(page.root, 'Always block'));
+      expect(page.daemon.requests).not.toContain('POST /check');
+      expect(find(page.root, 'tr.details [role="status"]').textContent).toBe(
+        'Saved. The log hides which device this was, so it cannot tell whether the rule changes anything there. “Check a domain” can, with the address of the device.',
+      );
+    });
+  }
 
   test('offers no rule for a name that none can express', async () => {
     const entries = [entry(1, { domain: 'my printer.lan' }), entry(2, { domain: 'ads.example' })];

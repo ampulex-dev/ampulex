@@ -552,6 +552,7 @@ mod tests {
         let applied = ampulex_protocol::api::Applied {
             revision: "1".into(),
             warnings: vec!["server.workers takes effect after a restart".into()],
+            panel: Default::default(),
         };
         assert_eq!(
             reload_report(Ok(applied)),

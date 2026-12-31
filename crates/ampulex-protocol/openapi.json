@@ -42,6 +42,10 @@
       },
       "Applied": {
         "properties": {
+          "panel": {
+            "$ref": "#/components/schemas/PanelConfig",
+            "description": "The panel settings in effect now. A change of the whole file may\nmove the panel to where the old page cannot ask for them."
+          },
           "revision": {
             "type": "string"
           },
@@ -55,7 +59,8 @@
         },
         "required": [
           "revision",
-          "warnings"
+          "warnings",
+          "panel"
         ],
         "type": "object"
       },

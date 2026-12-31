@@ -284,6 +284,8 @@ function Raw() {
   // Saving or reloading the file loads the configuration, which drops what was not saved.
   const lost = dirty ? 'Unsaved changes of the settings above are lost. Continue?' : '';
   const dropped = edited ? 'Unsaved changes of the text are lost. Continue?' : '';
+  // Reloading drops both.
+  const both = 'Unsaved changes of the text and of the settings above are lost. Continue?';
   return (
     <Card title="Configuration file" help="Everything above in one file. Invalid content is never applied.">
       {file === null ? (
@@ -310,7 +312,7 @@ function Raw() {
             >
               Close
             </button>
-            <Action confirm={dropped || lost} run={() => store.reloadFile()}>
+            <Action confirm={edited && dirty ? both : dropped || lost} run={() => store.reloadFile()}>
               Reload from disk
             </Action>
           </div>

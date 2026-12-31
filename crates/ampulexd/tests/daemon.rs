@@ -529,6 +529,19 @@ fn configuration_changes_are_atomic() {
     assert_eq!(daemon.config_text(), edited);
     assert_eq!(daemon.api("POST", "/config/reload", None).status, 200);
     assert_eq!(edit(&|c| c["filter"]["rules"] = json!([])).status, 200);
+
+    // A change of the file can move the panel, and the answer says where to.
+    let mut raw = daemon.api("GET", "/config/raw", None).json();
+    let port = free_port();
+    let text = raw["toml"].as_str().unwrap();
+    raw["toml"] = json!(text.replace(&format!("port = {}", daemon.panel), &format!("port = {port}")));
+    let applied = daemon.api("PUT", "/config/raw", Some(&raw));
+    assert_eq!(
+        (applied.status, &applied.json()["panel"]["port"]),
+        (200, &json!(port)),
+        "expected: the new panel port | received: {}",
+        applied.body
+    );
 }
 
 #[test]
