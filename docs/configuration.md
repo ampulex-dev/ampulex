@@ -148,6 +148,9 @@ port = 8443
 | `if:eth0` | The addresses of one interface |
 | `192.168.1.2` | One address |
 
+A change that would leave a service without any address is refused. At a start, Ampulex waits for the address, for example
+until a VPN is up, and the overview page shows what cannot listen.
+
 `dns.allow` and `panel.allow` say which clients get an answer: `private`, `onlink` (networks attached to this machine),
 `any`, or a network such as `203.0.113.0/24`. The proxy follows `dns.allow`.
 
@@ -182,7 +185,7 @@ upstreams = [
 | `strict` | In the listed order; the next one only after a failure |
 | `weighted` | Random, in proportion to the weights |
 | `parallel` | All at once; the first answer wins |
-| `sticky` | Each client keeps its upstream |
+| `sticky` | Each device keeps its upstream. Ampulex knows it by its MAC address if it can tell, otherwise by its address |
 
 Ampulex tries the addresses of an upstream in the listed order and does not wait for a slow one before it starts the
 next. The default `reserve` pool has an IPv4 and an IPv6 address for each server, so that it works on either network.
@@ -287,6 +290,9 @@ protocol `TLS` with `ServerName`, or `HTTPS` with `ServerURL`.
 The OpenWrt and other minimal builds have DNS over TLS only.
 
 ## OpenWrt
+
+The package is for ARMv6 and newer, x86, 64-bit MIPS, PowerPC and RISC-V, and LoongArch. Processors without 64-bit atomic
+operations, such as the 32-bit MIPS of many older routers, are not supported.
 
 As installed, Ampulex listens on port 5354 of the router itself, and dnsmasq can send its queries there. Ampulex then sees
 only the router as client:
@@ -420,6 +426,11 @@ matched by MAC address is recognized on a new address within about a second of i
 file block their names only with an address that leads nowhere, such as `0.0.0.0`, `::` or `127.0.0.1`. One with another
 address has no effect: give a name an address with `[[dns.record]]`.
 
+Lines for dnsmasq block a name and its subdomains: `address=/example.com/` with nothing, `#`, `0.0.0.0`, `::` or
+`127.0.0.1` behind it, and `local=/example.com/` or `server=/example.com/` with nothing behind it. `server=/example.com/#`
+and `local=/example.com/#`, which ask the usual servers, are exceptions. With another server or address, they have no
+effect.
+
 | Rule | Names |
 |---|---|
 | `\|\|example.com^` | `example.com` and its subdomains |
@@ -496,6 +507,9 @@ addresses has to be in `panel.hosts`. A reverse proxy also has to pass on the or
 client renewed them, Ampulex loads them without a restart; if it cannot, it keeps the previous certificate and shows a
 warning. With every setting, the `ampulex` command reaches the daemon over plain HTTP from the
 same machine; it needs the panel to be enabled.
+
+A change of `panel.allow` or `panel.tls` also counts for connections that are open: their next request is refused or sent
+to HTTPS, and live events stop within seconds.
 
 `ampulexd health` exits successfully if the running daemon answers DNS, with or without the panel. The container uses it as
 its health check. The command asks where the running daemon says in its data directory, not where the configuration file

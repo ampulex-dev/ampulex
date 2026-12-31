@@ -30,40 +30,93 @@ pub fn is_root() -> bool {
     false
 }
 
+/// Creates missing directories that every user can pass through, whatever the
+/// umask is. That of the systemd unit would make them private to root.
+#[cfg(target_os = "linux")]
+fn create_passable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        create_passable(parent)?;
+    }
+    match std::fs::create_dir(path) {
+        // Through the open directory, because `path` can lead elsewhere by now.
+        Ok(()) => open_directory(path)?.set_permissions(std::fs::Permissions::from_mode(0o755)),
+        Err(_) if path.is_dir() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Opens a directory, but no link to one.
+#[cfg(target_os = "linux")]
+fn open_directory(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_NOFOLLOW | libc::O_DIRECTORY;
+    // With a slash at the end, the kernel follows a link in spite of the flag.
+    let path: std::path::PathBuf = path.components().collect();
+    std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)
+}
+
+/// The content of an open directory. The paths stay in it, whatever happens to
+/// the path that led to it.
+#[cfg(target_os = "linux")]
+fn entries(directory: &std::fs::File) -> io::Result<std::fs::ReadDir> {
+    use std::os::fd::AsRawFd;
+    let held = format!("/proc/self/fd/{}", directory.as_raw_fd());
+    std::fs::read_dir(&held).map_err(|e| io::Error::new(e.kind(), format!("cannot list {held}: {e}")))
+}
+
+/// Whether an open file is the one at `path` and has no other name. A second
+/// name may have led to a file from elsewhere and be gone by now. One look
+/// after opening that finds this file with one name, here, rules that out.
+#[cfg(target_os = "linux")]
+fn is_only_at(opened: &std::fs::Metadata, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|named| {
+        named.is_file() && named.nlink() == 1 && (named.dev(), named.ino()) == (opened.dev(), opened.ino())
+    })
+}
+
 /// Creates a directory that belongs to `user` alone. All its content changes
 /// hands only when the directory still belongs to someone else, that is,
 /// before `user` could ever have planted links in it. Later only the files
 /// directly in it that still belong to root do.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn give_directory(path: &Path, user: User) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, lchown};
+    use std::os::unix::fs::DirBuilderExt;
     // Only the directory itself is private. With a private parent of root, such
     // as a new /var/lib, the user could not reach it.
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        create_passable(parent)?;
     }
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_dir() {
-        return Err(io::Error::other(format!("{} is not a directory", path.display())));
-    }
-    if metadata.uid() == user.uid {
-        #[cfg(target_os = "linux")]
-        give_restored_files(path, user)?;
-        return Ok(());
-    }
-    fn give_content(path: &Path, user: User) -> io::Result<()> {
-        for entry in std::fs::read_dir(path)? {
+    let directory = open_directory(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{} is not a directory: {e}", path.display())))?;
+    hand_over(&directory, path, user)
+}
+
+/// Hands an open directory over. On OpenWrt its parent belongs to `user`, who
+/// can put something else at `path` at any time, so that is only for messages.
+#[cfg(target_os = "linux")]
+fn hand_over(directory: &std::fs::File, path: &Path, user: User) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, fchown, lchown};
+    fn give_content(directory: &std::fs::File, user: User) -> io::Result<()> {
+        for entry in entries(directory)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
-                give_content(&entry.path(), user)?;
+                give_content(&open_directory(&entry.path())?, user)?;
             }
             lchown(entry.path(), Some(user.uid), Some(user.gid))?;
         }
         Ok(())
     }
-    give_content(path, user)?;
-    lchown(path, Some(user.uid), Some(user.gid))
+    if directory.metadata()?.uid() == user.uid {
+        return give_restored_files(directory, path, user);
+    }
+    give_content(directory, user)?;
+    fchown(directory, Some(user.uid), Some(user.gid))
 }
 
 /// Hands the files directly in `user`'s directory that belong to root to
@@ -73,37 +126,18 @@ pub fn give_directory(path: &Path, user: User) -> io::Result<()> {
 /// open files, and only a file whose one name is in this directory changes
 /// hands. Links, other names of a file and subdirectories stay as they are.
 #[cfg(target_os = "linux")]
-fn give_restored_files(directory: &Path, user: User) -> io::Result<()> {
-    use std::os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, fchown},
-    };
-    let open = |path: &Path, flags| {
-        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | flags).open(path)
-    };
-    let held = open(directory, libc::O_DIRECTORY)?;
-    if held.metadata()?.uid() != user.uid {
-        return Ok(());
-    }
-    // Names below this stay in the directory that is open, whatever happens to
-    // the path that led to it.
-    let held_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
-    for entry in std::fs::read_dir(&held_path)? {
+fn give_restored_files(directory: &std::fs::File, shown: &Path, user: User) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
+    for entry in entries(directory)? {
         let path = entry?.path();
         // Fails for a link, a socket or a name that is gone by now.
-        let Ok(file) = open(&path, libc::O_NONBLOCK | libc::O_NOCTTY) else { continue };
+        let opened = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(&path);
+        let Ok(file) = opened else { continue };
         let opened = file.metadata()?;
-        // Looked up again, after opening: a second name may have led to a file
-        // from elsewhere and be gone by now. One look that finds this file with
-        // one name, here, rules that out.
-        let Ok(named) = std::fs::symlink_metadata(&path) else { continue };
-        if named.is_file()
-            && named.nlink() == 1
-            && named.uid() == 0
-            && (named.dev(), named.ino()) == (opened.dev(), opened.ino())
-        {
+        if opened.uid() == 0 && is_only_at(&opened, &path) {
             fchown(&file, Some(user.uid), Some(user.gid)).map_err(|e| {
-                let name = directory.join(path.file_name().unwrap_or_default());
+                let name = shown.join(path.file_name().unwrap_or_default());
                 io::Error::new(e.kind(), format!("cannot hand over {}: {e}", name.display()))
             })?;
         }
@@ -113,11 +147,14 @@ fn give_restored_files(directory: &Path, user: User) -> io::Result<()> {
 
 /// Lets `user` replace a configuration file. The directory changes hands only
 /// when it is Ampulex's own, never `/etc` or a home directory.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn give_config(file: &Path, user: User) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown, lchown};
     let Some(directory) = file.parent().filter(|d| !d.as_os_str().is_empty()) else { return Ok(()) };
     let is_new = !directory.exists();
+    if let Some(parent) = directory.parent() {
+        create_passable(parent)?;
+    }
     std::fs::create_dir_all(directory)?;
     if is_new || directory.file_name().is_some_and(|n| n == "ampulex") {
         lchown(directory, Some(user.uid), Some(user.gid))?;
@@ -128,7 +165,7 @@ pub fn give_config(file: &Path, user: User) -> io::Result<()> {
         std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(file);
     let Ok(open) = open else { return Ok(()) };
     let metadata = open.metadata()?;
-    if metadata.is_file() && metadata.nlink() == 1 && metadata.uid() != user.uid {
+    if metadata.uid() != user.uid && is_only_at(&metadata, file) {
         fchown(&open, Some(user.uid), Some(user.gid))?;
     }
     Ok(())
@@ -248,6 +285,21 @@ mod tests {
     #[test]
     fn missing_parents_of_a_directory_stay_open_to_its_user() {
         use std::os::unix::fs::MetadataExt;
+        // The umask counts for the whole process, so another one runs this
+        // test, with the strict one of the systemd unit.
+        if std::env::var_os("AMPULEX_TEST_UMASK").is_none() {
+            let name = "privileges::tests::missing_parents_of_a_directory_stay_open_to_its_user";
+            let output = std::process::Command::new("sh")
+                .args(["-c", "umask 077; exec \"$0\" --exact \"$1\""])
+                .arg(std::env::current_exe().unwrap())
+                .arg(name)
+                .env("AMPULEX_TEST_UMASK", "077")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && text.contains("1 passed"), "with umask 077: {text}");
+            return;
+        }
         let root = std::env::temp_dir().join(format!("ampulex-parents-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let own = std::fs::metadata(&root).unwrap();
@@ -256,7 +308,12 @@ mod tests {
         give_directory(&path, User { uid: own.uid(), gid: own.gid() }).unwrap();
         let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o777;
         assert_eq!(mode(&path), 0o700);
-        assert_eq!(mode(&root.join("lib")) & 0o111, 0o111, "other users can pass through the parent");
+        assert_eq!(mode(&root.join("lib")), 0o755, "other users can pass through the parent");
+        // As with `--config` in a place that does not exist yet.
+        give_config(&root.join("etc/net/own/app.toml"), User { uid: own.uid(), gid: own.gid() }).unwrap();
+        for parent in ["etc", "etc/net"] {
+            assert_eq!(mode(&root.join(parent)), 0o755, "{parent}");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -326,6 +383,65 @@ mod tests {
         assert_eq!(owner(&outside), (0, 0), "the directory that a link leads to");
         for name in ["link", "directory-link", "below", "below/file", "pipe"] {
             assert_eq!(owner(&data.join(name)), (0, 0), "{name}");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_counts_as_ours_only_under_its_one_name() {
+        let base = std::env::temp_dir().join(format!("ampulex-names-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let (secret, name) = (base.join("secret"), base.join("app.toml"));
+        std::fs::write(&secret, "x").unwrap();
+        std::fs::hard_link(&secret, &name).unwrap();
+        let opened = std::fs::File::open(&name).unwrap();
+        let is_ours = || is_only_at(&opened.metadata().unwrap(), &name);
+        assert!(!is_ours(), "with two names");
+        // Now the open file has one name again, but another one.
+        std::fs::remove_file(&name).unwrap();
+        assert!(!is_ours(), "after the name was removed");
+        std::fs::write(&name, "x").unwrap();
+        assert!(!is_ours(), "with another file at the name");
+        std::fs::rename(&secret, &name).unwrap();
+        assert!(is_ours(), "with its only name here");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// On OpenWrt the parent, `/etc/ampulex`, belongs to the user.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_that_is_swapped_for_a_link_meanwhile_is_no_way_out() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        if !is_root() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ampulex-swapped-{}", std::process::id()));
+        let (data, moved, outside) = (base.join("data"), base.join("moved"), base.join("outside"));
+        std::fs::create_dir_all(data.join("lists")).unwrap();
+        std::fs::create_dir_all(outside.join("lists")).unwrap();
+        for file in ["shadow", "lists/file"] {
+            std::fs::write(outside.join(file), "x").unwrap();
+        }
+        std::fs::write(data.join("lists/file"), "x").unwrap();
+        let user = User { uid: 12345, gid: 12346 };
+        let owner = |path: &Path| std::fs::symlink_metadata(path).unwrap().uid();
+
+        let opened = open_directory(&data).unwrap();
+        std::fs::rename(&data, &moved).unwrap();
+        symlink(&outside, &data).unwrap();
+        hand_over(&opened, &data, user).unwrap();
+
+        for file in ["", "shadow", "lists", "lists/file"] {
+            assert_eq!(owner(&outside.join(file)), 0, "the owner of outside/{file} | expected: still root");
+        }
+        for file in ["", "lists", "lists/file"] {
+            assert_eq!(owner(&moved.join(file)), 12345, "the owner of the opened directory/{file}");
+        }
+        for link in [data.clone(), base.join("data/"), base.join("data/.")] {
+            let error = give_directory(&link, user).unwrap_err().to_string();
+            assert!(error.contains("is not a directory"), "{link:?}: {error} | expected: a link is refused");
+            assert_eq!(owner(&outside), 0, "the owner of outside after {link:?}");
         }
         std::fs::remove_dir_all(base).unwrap();
     }

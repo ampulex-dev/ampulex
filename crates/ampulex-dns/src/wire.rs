@@ -156,6 +156,35 @@ impl Name {
     }
 
     fn push(&mut self, label: &[u8]) -> Result<(), WireError> {
+        if !Self::is_text(label) {
+            return Err(WireError::BadName);
+        }
+        self.append(label)
+    }
+
+    /// Names of services can have spaces and other scripts. A dot or control
+    /// character inside a label could imitate another name.
+    fn is_text(label: &[u8]) -> bool {
+        std::str::from_utf8(label).is_ok_and(|text| !text.chars().any(|c| c == '.' || c.is_control()))
+    }
+
+    /// Like `push`, but a label that is no text keeps its place, with `?` for
+    /// each byte that is no visible ASCII character or is a dot.
+    fn push_masked(&mut self, label: &[u8]) -> Result<(), WireError> {
+        if Self::is_text(label) {
+            return self.append(label);
+        }
+        let mut masked = [b'?'; 63];
+        for (slot, &byte) in masked.iter_mut().zip(label) {
+            if byte.is_ascii_graphic() && byte != b'.' {
+                *slot = byte;
+            }
+        }
+        self.append(masked.get(..label.len()).ok_or(WireError::BadName)?)
+    }
+
+    /// Adds a label that is text.
+    fn append(&mut self, label: &[u8]) -> Result<(), WireError> {
         let start = usize::from(self.len);
         let dot = usize::from(start > 0);
         let end = start + dot + label.len();
@@ -165,13 +194,6 @@ impl Name {
         if dot == 1 {
             self.bytes[start] = b'.';
         }
-        // Names of services can have spaces and other scripts. A dot or control
-        // character inside a label could imitate another name.
-        let is_text =
-            std::str::from_utf8(label).is_ok_and(|text| !text.chars().any(|c| c == '.' || c.is_control()));
-        if !is_text {
-            return Err(WireError::BadName);
-        }
         for (slot, byte) in self.bytes[start + dot..end].iter_mut().zip(label) {
             *slot = byte.to_ascii_lowercase();
         }
@@ -180,31 +202,19 @@ impl Name {
     }
 
     /// Reads a possibly compressed name. Returns it with the offset after it.
-    pub fn read(message: &[u8], mut at: usize) -> Result<(Self, usize), WireError> {
+    pub fn read(message: &[u8], at: usize) -> Result<(Self, usize), WireError> {
         let mut name = Self::ROOT;
-        let mut after = None;
-        // Each jump must go backwards, so malicious pointers cannot loop.
-        let mut limit = at;
-        loop {
-            let length = usize::from(*message.get(at).ok_or(WireError::Truncated)?);
-            match length {
-                0 => return Ok((name, after.unwrap_or(at + 1))),
-                1..=63 => {
-                    let label = message.get(at + 1..at + 1 + length).ok_or(WireError::Truncated)?;
-                    name.push(label)?;
-                    at += 1 + length;
-                }
-                0xc0.. => {
-                    let target = usize::from(u16_at(message, at)? & 0x3fff);
-                    if target >= limit {
-                        return Err(WireError::BadName);
-                    }
-                    after.get_or_insert(at + 2);
-                    (at, limit) = (target, target);
-                }
-                _ => return Err(WireError::BadName),
-            }
-        }
+        let after = read_labels(message, at, |label| name.push(label))?;
+        Ok((name, after))
+    }
+
+    /// Reads the target of an alias for the rules, which have to see where it
+    /// leads even if a label is no text: `x?.ads.com` is below `ads.com` like
+    /// the name on the wire. Only a broken name is an error.
+    pub fn read_alias(message: &[u8], at: usize) -> Result<Self, WireError> {
+        let mut name = Self::ROOT;
+        read_labels(message, at, |label| name.push_masked(label))?;
+        Ok(name)
     }
 
     /// Appends the uncompressed wire form.
@@ -243,6 +253,54 @@ fn write_name(name: &str, out: &mut Vec<u8>) {
         out.extend_from_slice(label.as_bytes());
     }
     out.push(0);
+}
+
+/// Hands each label of a possibly compressed name to `each`. Returns the offset
+/// after the name.
+fn read_labels(
+    message: &[u8],
+    mut at: usize,
+    mut each: impl FnMut(&[u8]) -> Result<(), WireError>,
+) -> Result<usize, WireError> {
+    let mut after = None;
+    // Each jump must go backwards, so malicious pointers cannot loop.
+    let mut limit = at;
+    // The longest name has 255 bytes, also the one for the end.
+    let mut total = 1;
+    loop {
+        let length = usize::from(*message.get(at).ok_or(WireError::Truncated)?);
+        match length {
+            0 => return Ok(after.unwrap_or(at + 1)),
+            1..=63 => {
+                total += 1 + length;
+                if total > 255 {
+                    return Err(WireError::BadName);
+                }
+                each(message.get(at + 1..at + 1 + length).ok_or(WireError::Truncated)?)?;
+                at += 1 + length;
+            }
+            0xc0.. => {
+                let target = usize::from(u16_at(message, at)? & 0x3fff);
+                if target >= limit {
+                    return Err(WireError::BadName);
+                }
+                after.get_or_insert(at + 2);
+                (at, limit) = (target, target);
+            }
+            _ => return Err(WireError::BadName),
+        }
+    }
+}
+
+/// Appends a name without compression, byte for byte.
+fn copy_name(message: &[u8], at: usize, out: &mut Vec<u8>) -> Result<(), WireError> {
+    read_labels(message, at, |label| {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label);
+        Ok(())
+    })?;
+    out.push(0);
+    Ok(())
 }
 
 fn skip_name(message: &[u8], mut at: usize) -> Result<usize, WireError> {
@@ -505,7 +563,11 @@ impl Answer {
             end = record.end;
             additional += u16::from(record.section == Section::Additional);
             if record.section == Section::Answer {
-                has_cname |= record.rtype == qtype::CNAME;
+                if record.rtype == qtype::CNAME {
+                    // One that the rules cannot read would pass them unchecked.
+                    Name::read_alias(message, record.data)?;
+                    has_cname = true;
+                }
                 answered |= record.rtype == query.qtype || query.qtype == qtype::ANY;
             }
             if record.section == Section::Authority && record.rtype == qtype::SOA {
@@ -598,7 +660,7 @@ pub fn cname_targets(message: &[u8]) -> impl Iterator<Item = Name> + '_ {
         .flatten()
         .flatten()
         .filter(|r| r.section == Section::Answer && r.rtype == qtype::CNAME)
-        .filter_map(|r| Name::read(message, r.data).ok().map(|(name, _)| name))
+        .filter_map(|r| Name::read_alias(message, r.data).ok())
 }
 
 /// Turns the stored answer in `out` into the reply for one client: its id,
@@ -823,7 +885,7 @@ pub fn strip_parameters(message: &[u8], keys: &[u16]) -> Option<Vec<u8>> {
                 at = end;
             }
         } else if record.rtype == qtype::CNAME {
-            Name::read(message, record.data).ok()?.0.write(&mut data);
+            copy_name(message, record.data, &mut data).ok()?;
         } else {
             // Signatures no longer match the changed records.
             continue;
@@ -841,7 +903,7 @@ pub fn strip_parameters(message: &[u8], keys: &[u16]) -> Option<Vec<u8>> {
     out[6..8].copy_from_slice(&(kept.len() as u16).to_be_bytes());
     for (record, data) in kept {
         // Names are written in full because removing bytes moved every offset.
-        Name::read(message, record.start).ok()?.0.write(&mut out);
+        copy_name(message, record.start, &mut out).ok()?;
         out.extend_from_slice(&record.rtype.to_be_bytes());
         out.extend_from_slice(&record.class.to_be_bytes());
         out.extend_from_slice(&record.ttl.to_be_bytes());
@@ -1316,6 +1378,48 @@ mod tests {
         assert_eq!(cname_targets(&stripped).next().unwrap().as_str(), "cdn.example.net");
         assert_eq!(address_hints(&stripped), ["1.2.3.4".parse::<IpAddr>().unwrap()]);
         assert_eq!(strip_parameters(&stripped, &[parameter::ECH]), None);
+    }
+
+    #[test]
+    fn an_alias_that_is_no_text_shows_the_domains_above_it() {
+        let query = query("metrics.shop.com", qtype::A);
+        for (label, expected) in [
+            (&b"x\x01"[..], "x?.ads.com"),
+            (b"a.b", "a?b.ads.com"),
+            (b"\xffY \x00", "?y??.ads.com"),
+            ("Caf\u{e9}_1".as_bytes(), "caf\u{e9}_1.ads.com"),
+        ] {
+            let target = [&[label.len() as u8][..], label, &wire_name("ads.com")].concat();
+            let raw = response(&query, 0, &[(qtype::CNAME, 60, target)], &[]);
+            let answer = Answer::parse(&raw, &query, LIMITS).unwrap();
+            let targets: Vec<_> = cname_targets(&answer.message).collect();
+            assert_eq!(targets.iter().map(Name::as_str).collect::<Vec<_>>(), [expected], "{label:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_with_a_broken_alias_is_rejected() {
+        let query = query("metrics.shop.com", qtype::A);
+        // A pointer forwards, a label type that does not exist, and too long a name.
+        let long = [&[63; 1][..], &[b'a'; 63]].concat().repeat(4);
+        for target in [vec![0xc0, 0xff], vec![0x40, 0], [long, vec![0]].concat()] {
+            let raw = response(&query, 0, &[(qtype::CNAME, 60, target.clone())], &[]);
+            let parsed = Answer::parse(&raw, &query, LIMITS).map(|answer| answer.has_cname);
+            assert_eq!(parsed, Err(WireError::BadName), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn ech_is_removed_behind_an_alias_that_is_no_text() {
+        let query = query("www.example.com", qtype::HTTPS);
+        let target = [&b"\x02X\x01"[..], &wire_name("example.net")].concat();
+        let ech = [0, 1, 0, 0, 5, 0, 1, 9];
+        let records = [(qtype::CNAME, 60, target.clone()), (qtype::HTTPS, 60, ech.to_vec())];
+        let raw = response(&query, 0, &records, &[]);
+        let stripped = strip_parameters(&raw, &[parameter::ECH]).expect("expected: the ECH key removed");
+        let records: Vec<_> = Records::new(&stripped).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(&stripped[records[0].data..records[0].end], target, "the alias, byte for byte");
+        assert_eq!(&stripped[records[1].data..records[1].end], [0, 1, 0]);
     }
 
     #[test]

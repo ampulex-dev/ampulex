@@ -1,16 +1,31 @@
 // The scriptlets that the proxy puts into pages, each run in a page of its own.
 import { describe, expect, test } from 'bun:test';
 import { createContext, runInContext } from 'node:vm';
+import { Window } from 'happy-dom';
 
 const directory = new URL('../../crates/ampulex-rewrite/src/scriptlets/', import.meta.url);
 
+const sourceOf = (name: string) => Bun.file(new URL(`${name}.js`, directory)).text();
+
 /** Stands in for a page: a global object with what the scriptlets use. */
 async function fakePage(name: string, ...args: string[]) {
-  const source = await Bun.file(new URL(`${name}.js`, directory)).text();
+  const source = await sourceOf(name);
   const page = createContext({ addEventListener: () => {} });
   const run = (code: string) => runInContext(code, page);
   run('var window = globalThis; var document = { currentScript: null };');
   return { run, install: () => run(`(${source})(...${JSON.stringify(args)})`) };
+}
+
+/** Lets mutation observers report. */
+const settled = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+/** A page with elements, for the scriptlets that change them. */
+async function elementPage(name: string, body: string, ...args: string[]) {
+  const window = new Window();
+  window.document.body.innerHTML = body;
+  const source = await sourceOf(name);
+  const install = new Function('document', 'MutationObserver', `(${source})(...${JSON.stringify(args)})`);
+  return { window, install: () => install(window.document, window.MutationObserver) };
 }
 
 describe('properties of functions', () => {
@@ -67,4 +82,154 @@ test('abort-current-script keeps an accessor that the object inherits', async ()
   expect(page.run('document.cookie')).toBe('c=3');
   page.run("document.currentScript = { textContent: 'advert()' }");
   expect(() => page.run('document.cookie')).toThrow('ampulex-');
+});
+
+describe('rules below one object that the page has not created yet', () => {
+  const create = 'window.lib = window.lib || {}; window.lib = window.lib || {}; lib.ads = lib.ads || {};';
+
+  for (const [name, first, second] of [
+    ['set-constant', ['lib.ads.show', 'false'], ['lib.ads.track', 'false']],
+    ['set-constant', ['lib.first', 'false'], ['lib.second', 'false']],
+    ['abort-on-property-read', ['lib.ads.show'], ['lib.ads.track']],
+    ['abort-on-property-read', ['lib.first'], ['lib.second']],
+  ] as const) {
+    test(`${name}: ${first[0]} and ${second[0]}`, async () => {
+      const page = await fakePage(name, ...first);
+      const other = await sourceOf(name);
+      page.install();
+      page.run(`(${other})(...${JSON.stringify(second)})`);
+      page.run(create);
+      for (const path of [first[0], second[0]]) {
+        if (name === 'set-constant') expect([path, page.run(path)]).toEqual([path, false]);
+        else expect(() => page.run(path), path).toThrow('ampulex-');
+      }
+    });
+  }
+});
+
+describe('changes of attributes', () => {
+  for (const [name, args, body, change, isGone] of [
+    ['remove-class', ['ad'], '<p>x</p>', "p.classList.add('ad')", "!p.classList.contains('ad')"],
+    [
+      'remove-attr',
+      ['onclick'],
+      '<p>x</p>',
+      "p.setAttribute('onclick', 'x()')",
+      "!p.hasAttribute('onclick')",
+    ],
+  ] as const) {
+    test(`${name} sees an attribute that is added later`, async () => {
+      const page = await elementPage(name, body, ...args);
+      page.install();
+      const p = page.window.document.querySelector('p');
+      new Function('p', change)(p);
+      await settled();
+      expect(new Function('p', `return ${isGone}`)(p), `${args[0]} stays after: ${change}`).toBe(true);
+    });
+  }
+
+  // Removing what is not there is a change too, which would call for another.
+  for (const [name, args] of [
+    ['remove-class', ['ad', 'p']],
+    ['remove-attr', ['onclick', 'p']],
+  ] as const) {
+    test(`${name} leaves elements without it alone`, async () => {
+      const page = await elementPage(name, '<p class="other">x</p>', ...args);
+      const { document, MutationObserver } = page.window;
+      const p = document.querySelector('p');
+      let changes = 0;
+      new MutationObserver((records) => {
+        changes += records.length;
+        // Ends a loop, so that the test can report it.
+        if (changes > 20) p?.remove();
+      }).observe(document, { subtree: true, attributes: true });
+      page.install();
+      p?.setAttribute('class', 'still-other');
+      await settled();
+      expect(changes, 'changes of attributes after one by the page').toBe(1);
+    });
+  }
+});
+
+/** `generic.js` in a page whose requests and timers the test controls. */
+async function genericPage(answer: () => Promise<unknown>) {
+  const source = await Bun.file(new URL('../generic.js', directory)).text();
+  const requests: { classes: string[]; ids: string[] }[] = [];
+  const timers: { id: number; run: () => unknown; delay: number }[] = [];
+  let lastTimer = 0;
+  const delays: number[] = [];
+  let observer: (changes: unknown[]) => void = () => {};
+  const element = (id: string, ...classList: string[]) => ({
+    nodeType: 1,
+    id,
+    classList,
+    querySelectorAll: () => [],
+  });
+  const root = element('root', 'dark');
+  const page = createContext({
+    fetch: async (_: string, init: { body: string }) => {
+      requests.push(JSON.parse(init.body));
+      return answer();
+    },
+    setTimeout: (run: () => unknown, delay: number) => {
+      timers.push({ id: ++lastTimer, run, delay });
+      return lastTimer;
+    },
+    clearTimeout: (id: number) => {
+      const at = timers.findIndex((timer) => timer.id === id);
+      if (at >= 0) timers.splice(at, 1);
+    },
+    location: { href: 'https://site.example/' },
+    document: { querySelectorAll: () => [root], adoptedStyleSheets: [] },
+    MutationObserver: class {
+      constructor(report: (changes: unknown[]) => void) {
+        observer = report;
+      }
+      observe() {}
+    },
+  });
+  runInContext('var window = globalThis;', page);
+  runInContext(`(${source})('https://a.example/generic')`, page);
+  /** Runs the timers until there are none, and records their delays. */
+  const run = async () => {
+    for (let timer = timers.shift(); timer; timer = timers.shift()) {
+      delays.push(timer.delay);
+      await timer.run();
+      await settled();
+    }
+  };
+  const add = (name: string) => observer([{ type: 'childList', addedNodes: [element('', name)] }]);
+  return { requests, delays, run, add };
+}
+
+describe('generic rules', () => {
+  const nothing = () => Promise.resolve({ ok: true, json: async () => [] });
+  const offline = () => Promise.reject(new TypeError('Failed to fetch'));
+
+  test('are asked for the class and id of the root element', async () => {
+    const page = await genericPage(nothing);
+    await page.run();
+    expect(page.requests).toEqual([expect.objectContaining({ classes: ['dark'], ids: ['root'] })]);
+  });
+
+  test('are asked again after a failed request, a few times and later each time', async () => {
+    const page = await genericPage(offline);
+    await page.run();
+    expect(page.requests.map((r) => r.classes)).toEqual(Array(6).fill(['dark']));
+    const delays = page.delays.slice(1);
+    expect(delays, 'delays before the retries').toEqual([...new Set(delays)].sort((a, b) => a - b));
+    // What comes later is tried once.
+    page.add('late');
+    await page.run();
+    expect(page.requests.slice(6).map((r) => r.classes)).toEqual([['late']]);
+  });
+
+  test('keep the names of a request that failed once', async () => {
+    let failures = 1;
+    const page = await genericPage(() => (failures-- > 0 ? offline() : nothing()));
+    await page.run();
+    page.add('dark');
+    await page.run();
+    expect(page.requests.map((r) => r.classes)).toEqual([['dark'], ['dark']]);
+  });
 });

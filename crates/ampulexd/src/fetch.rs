@@ -99,6 +99,8 @@ pub async fn fetch(
 ) -> Result<Fetched, String> {
     let mut uri: Uri = url.parse().map_err(|_| format!("invalid URL: {:?}", without_login(url)))?;
     let original = uri.clone();
+    // Without them, there is nothing that could be unchanged.
+    let is_conditional = validators.etag.is_some() || validators.modified.is_some();
     for _ in 0..=MAX_REDIRECTS {
         let login = authorization(&original, &uri);
         let response = timeout(STALL, request(lookup, tls, &uri, login, validators))
@@ -106,7 +108,8 @@ pub async fn fetch(
             .map_err(|_| format!("{} did not answer in time", uri.host().unwrap_or_default()))??;
         match response.status() {
             StatusCode::OK => return save(response, limits, path).await,
-            StatusCode::NOT_MODIFIED => return Ok(Fetched::NotModified),
+            StatusCode::NOT_MODIFIED if is_conditional => return Ok(Fetched::NotModified),
+            StatusCode::NOT_MODIFIED => return Err("HTTP status 304 to a request for the whole list".into()),
             status if status.is_redirection() => {
                 let location = header(&response, "location").ok_or("redirect without a location")?;
                 uri = redirect(&uri, &location)?;
@@ -447,6 +450,8 @@ mod tests {
             ("/big", "HTTP/1.1 200 OK\r\ncontent-length: 500\r\n\r\n"),
             ("/grows", "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n0123456789012345678901234567890"),
             ("/gone", "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"),
+            // Nothing was sent that could be unchanged.
+            ("/unchanged", "HTTP/1.1 304 Not Modified\r\n\r\n"),
             ("/loop", "HTTP/1.1 302 Found\r\nlocation: /loop\r\ncontent-length: 0\r\n\r\n"),
         ])
         .await;
@@ -455,9 +460,11 @@ mod tests {
             ("/big", 20, "500 bytes"),
             ("/grows", 20, "larger"),
             ("/gone", 20, "404"),
+            ("/unchanged", 20, "304"),
             ("/loop", 20, "too many redirects"),
         ] {
-            let error = get(port, path, Validators::default(), limit).await.0.unwrap_err();
+            let result = get(port, path, Validators::default(), limit).await.0;
+            let error = result.expect_err(&format!("{path} | expected: an error with {expected:?}"));
             assert!(error.contains(expected), "{path}: {error}");
         }
     }

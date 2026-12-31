@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, jest, test } from 'bun:test';
 import { options, type VNode } from 'preact';
 import { act } from 'preact/test-utils';
 import type { Capabilities, Config, ListenerStatus, PassthroughReason, QueryEntry } from '../src/api.gen.ts';
-import { listen, Reachability } from '../src/api.ts';
+import { listen, post, Reachability } from '../src/api.ts';
 import { App, SaveBar } from '../src/app.tsx';
 import { Bind } from '../src/bind.tsx';
 import { Lines, Num, Size } from '../src/fields.tsx';
@@ -65,6 +65,8 @@ beforeEach(() => {
     conflict: false,
     warnings: [],
     moved: null,
+    file: null,
+    last: null,
   });
 });
 
@@ -184,6 +186,309 @@ test('the first setup says that the password is set, though the profile was not 
   await settle(1000);
   expect(store.warnings).toEqual([`The password is set, but ${warning}`]);
   store.dismiss();
+});
+
+test('a warning goes with the next save that has none', async () => {
+  let warnings = ['the port is taken'];
+  page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings }));
+  page.daemon.on('GET /config', () => document_(config(), 'r2'));
+  await show(page, <SaveBar />);
+  await act(() => store.set('server.name', 'x'));
+  await click(button(page.root, 'Save'));
+  expect(page.root.textContent).toContain('Saved, but: the port is taken');
+  warnings = [];
+  await act(() => store.set('server.name', 'y'));
+  await click(button(page.root, 'Save'));
+  expect(page.root.textContent).not.toContain('the port is taken');
+});
+
+test('what the save bar says scrolls, also with the keyboard', async () => {
+  await show(page, <SaveBar />);
+  await act(() => store.set('server.name', 'x'));
+  expect(find(page.root, '.savebar .said').getAttribute('tabindex')).toBe('0');
+});
+
+describe('changes that save at once', () => {
+  /** A daemon that refuses a revision that is not the current one, as the real one does. */
+  function revisions() {
+    const daemon = { saved: config(), revision: 1 };
+    page.daemon.on('PUT /config', (body) => {
+      const { revision, config } = body as { revision: string; config: Config };
+      if (revision !== `r${daemon.revision}`) return new Refusal(409, 'the file was edited; reload it first');
+      daemon.saved = config;
+      return { revision: `r${++daemon.revision}`, warnings: [] };
+    });
+    page.daemon.on('GET /config', () => document_(daemon.saved, `r${daemon.revision}`));
+    return daemon;
+  }
+  const block = (rule: string) => (config: Config) => ({
+    ...config,
+    filter: { ...config.filter, rules: [...config.filter.rules, rule] },
+  });
+  /** Makes the store know the daemon's revision. */
+  const loaded = async () => {
+    const daemon = revisions();
+    await store.load();
+    return daemon;
+  };
+
+  test('wait for each other', async () => {
+    const daemon = await loaded();
+    const both = [store.apply(block('a.example')), store.apply(block('b.example'))];
+    await settle();
+    expect(await Promise.all(both)).toEqual([true, true]);
+    expect(daemon.saved.filter.rules).toEqual(['a.example', 'b.example']);
+    expect([store.error, store.conflict, store.dirty]).toEqual(['', false, false]);
+  });
+
+  test('wait for the save of the save bar too', async () => {
+    const daemon = await loaded();
+    store.set('server.name', 'one');
+    const both = [store.save(), store.apply(block('a.example'))];
+    await settle();
+    expect(await Promise.all(both)).toEqual([true, true]);
+    expect([daemon.saved.server.name, daemon.saved.filter.rules]).toEqual(['one', ['a.example']]);
+  });
+
+  test('keep unsaved edits, also those typed meanwhile', async () => {
+    const daemon = await loaded();
+    store.set('server.name', 'not saved');
+    const both = [store.apply(block('a.example')), store.apply(block('b.example'))];
+    store.set('dns.port', 5353);
+    await settle();
+    await Promise.all(both);
+    expect(daemon.saved.filter.rules).toEqual(['a.example', 'b.example']);
+    expect([daemon.saved.server.name, daemon.saved.dns.port]).toEqual(['ampulex', 53]);
+    expect([store.value('server.name'), store.value('dns.port')]).toEqual(['not saved', 5353]);
+    expect(store.value<string[]>('filter.rules')).toEqual(['a.example', 'b.example']);
+  });
+
+  test('keeps what is typed while one change is on its way', async () => {
+    await loaded();
+    store.set('server.name', 'not saved');
+    const done = store.apply(block('a.example'));
+    store.set('dns.port', 5353);
+    await settle();
+    await done;
+    expect([store.value('server.name'), store.value('dns.port')]).toEqual(['not saved', 5353]);
+  });
+
+  test('go on after one that was refused', async () => {
+    await loaded();
+    const failing = () => {
+      throw new Error('cannot make the change');
+    };
+    const first = store.apply(failing).catch((error: Error) => error.message);
+    const second = store.apply(block('b.example'));
+    await settle();
+    expect(await first).toBe('cannot make the change');
+    expect(await second).toBe(true);
+  });
+});
+
+describe('the configuration file as text', () => {
+  const asked: string[] = [];
+  let agree = false;
+  async function edit() {
+    asked.length = 0;
+    agree = false;
+    page.daemon.on('GET /config/raw', () => ({ revision: 'r1', toml: '# old' }));
+    page.daemon.on('GET /config', () => document_(config(), 'r2'));
+    page.daemon.on('GET /status', () => new Promise(() => {}));
+    page.daemon.on('GET /tokens', () => []);
+    page.daemon.on('GET /interfaces', () => []);
+    await show(
+      page,
+      <>
+        <Settings />
+        <SaveBar />
+      </>,
+    );
+    Object.assign(page.window, {
+      confirm: (message: string) => {
+        asked.push(message);
+        return agree;
+      },
+    });
+    await click(button(page.root, 'Edit as text'));
+  }
+  const text = () => find<HTMLTextAreaElement>(page.root, 'textarea.code');
+  const warned = () => find(page.root, '.savebar').textContent;
+
+  test('says what the daemon could not do with a saved file', async () => {
+    await edit();
+    const warnings = ['cannot load the certificate'];
+    page.daemon.on('PUT /config/raw', () => ({ revision: 'r2', warnings }));
+    await type(text(), '# new');
+    await click(button(page.root, 'Save file'));
+    expect(warned()).toContain('Saved, but: cannot load the certificate');
+  });
+
+  test('says what the daemon could not do with a reloaded file', async () => {
+    await edit();
+    page.daemon.on('POST /config/reload', () => ({ revision: 'r2', warnings: ['the port is taken'] }));
+    await click(button(page.root, 'Reload from disk'));
+    expect(warned()).toContain('Saved, but: the port is taken');
+  });
+
+  test('asks before edited text is dropped', async () => {
+    await edit();
+    await type(text(), '# new');
+    await click(button(page.root, 'Close'));
+    await click(button(page.root, 'Reload from disk'));
+    expect(asked).toEqual(Array(2).fill('Unsaved changes of the text are lost. Continue?'));
+    expect(text().value).toBe('# new');
+    expect(page.daemon.requests).not.toContain('POST /config/reload');
+    agree = true;
+    await click(button(page.root, 'Close'));
+    expect(page.root.querySelector('textarea.code')).toBeNull();
+    // Nothing to lose, so nothing to ask.
+    await click(button(page.root, 'Edit as text'));
+    await click(button(page.root, 'Close'));
+    expect(asked).toHaveLength(3);
+  });
+
+  test('stays while another page is shown', async () => {
+    await edit();
+    await type(text(), '# new');
+    await show(page, <p />);
+    await show(page, <Settings />);
+    expect(text().value).toBe('# new');
+  });
+});
+
+test('leaving asks first while the text of the file is edited', async () => {
+  page.daemon.on('GET /info', () => ({ name: 'T', version: '1', authenticated: true, capabilities: {} }));
+  page.daemon.on('GET /session', () => ({ csrf: 'c' }));
+  page.daemon.on('GET /config', () => document_(config()));
+  page.daemon.on('GET /config/raw', () => ({ revision: 'r1', toml: '# old' }));
+  page.daemon.on('GET /status', () => new Promise(() => {}));
+  page.daemon.on('GET /tokens', () => []);
+  page.daemon.on('GET /interfaces', () => []);
+  location.hash = '#settings';
+  await show(page, <App />);
+  const leave = () => {
+    const event = new Event('beforeunload', { cancelable: true });
+    dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  await click(button(page.root, 'Edit as text'));
+  expect(leave()).toBe(false);
+  await type(find(page.root, 'textarea.code'), '# new');
+  expect(leave()).toBe(true);
+});
+
+describe('lists that policies use', () => {
+  const list = (id: string, name: string) =>
+    ({ id, name, url: `https://${id}.example/list`, enabled: true, kind: 'block' }) as const;
+  const policy = (name: string, lists: string[]) => ({ name, blocking: true, lists, block: [], allow: [] });
+  const policies = () => store.value<{ lists: string[] }[]>('policy').map((p) => p.lists);
+  const asked: string[] = [];
+  let agree = true;
+
+  async function filters(...used: string[][]) {
+    asked.length = 0;
+    agree = true;
+    const draft = config();
+    draft.filter.list = [list('ads', 'Ads'), list('adult', 'Adult')];
+    draft.policy = used.map((lists, n) => policy(`p${n}`, lists));
+    store.draft = store.saved = draft;
+    page.daemon.on('GET /lists', () => []);
+    await show(page, <Filters />);
+    Object.assign(page.window, {
+      confirm: (message: string) => {
+        asked.push(message);
+        return agree;
+      },
+    });
+  }
+
+  /** Types an id character by character and leaves the field, as a browser reports it. */
+  async function retype(...values: string[]) {
+    const field = [...page.root.querySelectorAll('.items > li label')].find((l) => l.textContent === 'Id');
+    const id = page.window.document.getElementById(field?.getAttribute('for') ?? '') as unknown;
+    const box = id as HTMLInputElement;
+    await act(() => void box.dispatchEvent(new Event('focus')));
+    for (const value of values) await type(box, value);
+    await act(() => void box.dispatchEvent(new Event('change', { bubbles: true })));
+  }
+
+  test('a removed list leaves them', async () => {
+    await filters(['ads', 'adult'], []);
+    await click(button(page.root, 'Remove'));
+    expect(policies()).toEqual([['adult'], []]);
+    expect(asked).toEqual([]);
+  });
+
+  test('removing the only list of a policy asks first', async () => {
+    await filters(['ads']);
+    agree = false;
+    await click(button(page.root, 'Remove'));
+    expect(asked).toEqual(['This is the only list of: p0. Without it, all lists apply there. Remove it?']);
+    expect([policies(), store.value<unknown[]>('filter.list').length]).toEqual([[['ads']], 2]);
+    agree = true;
+    await click(button(page.root, 'Remove'));
+    expect([policies(), store.value<unknown[]>('filter.list').length]).toEqual([[[]], 1]);
+  });
+
+  test('a new id reaches them once it is typed', async () => {
+    await filters(['ads', 'adult']);
+    // On the way it is the id of the other list, which must stay apart.
+    await retype('adul', 'adult', 'adult-ads');
+    expect(policies()).toEqual([['adult-ads', 'adult']]);
+  });
+
+  test('an id of another list takes nothing over', async () => {
+    await filters(['ads']);
+    await retype('adult');
+    expect(policies()).toEqual([['ads']]);
+  });
+
+  test('an id that no list has can be removed from a policy', async () => {
+    await filters(['gone', 'ads']);
+    const chip = button(page.root, 'gone (no such list)');
+    expect(chip.getAttribute('aria-pressed')).toBe('true');
+    await click(chip);
+    expect(policies()).toEqual([['ads']]);
+    expect(page.root.textContent).not.toContain('no such list');
+  });
+});
+
+describe('the answer of a server test', () => {
+  async function tested(...upstreams: string[]) {
+    const draft = config();
+    draft.dns.pool = [{ name: 'main', strategy: 'strict', upstreams }];
+    store.draft = store.saved = draft;
+    page.daemon.on('GET /upstreams', () => []);
+    page.daemon.on('GET /interfaces', () => []);
+    await show(page, <Dns />);
+    await click(button(page.root, 'Test'));
+  }
+  const address = () => input('input[aria-label="Server address"]');
+
+  test('goes when the server is edited', async () => {
+    page.daemon.on('POST /upstreams/test', () => ({ ok: true, latency_us: 1500 }));
+    await tested('udp://9.9.9.9');
+    expect(page.root.textContent).toContain('Answered in 1.5 ms');
+    await type(address(), 'udp://9.9.9.10');
+    expect(page.root.textContent).not.toContain('Answered in');
+  });
+
+  test('does not move to the next server when its own is removed', async () => {
+    page.daemon.on('POST /upstreams/test', () => ({ ok: true, latency_us: 1500 }));
+    await tested('udp://9.9.9.9', 'udp://1.1.1.1');
+    await click(button(page.root, 'Remove'));
+    expect(address().value).toBe('udp://1.1.1.1');
+    expect(page.root.textContent).not.toContain('Answered in');
+  });
+
+  test('a failure of the request goes too', async () => {
+    page.daemon.on('POST /upstreams/test', () => new Refusal(500, 'no answer from the daemon'));
+    await tested('udp://9.9.9.9', 'udp://1.1.1.1');
+    expect(page.root.textContent).toContain('no answer from the daemon');
+    await click(button(page.root, 'Remove'));
+    expect(page.root.textContent).not.toContain('no answer from the daemon');
+  });
 });
 
 test('a conflict offers to load the file again', async () => {
@@ -435,6 +740,99 @@ describe('a daemon that does not answer', () => {
   });
 });
 
+describe('sessions', () => {
+  const info = { name: 'Ampulex', version: '1', setup_required: false, capabilities: {} };
+  /** A logged-in panel on the settings page. */
+  async function settings() {
+    page.daemon.on('GET /info', () => ({ ...info, authenticated: true }));
+    page.daemon.on('GET /session', () => ({ csrf: 'first' }));
+    page.daemon.on('GET /config', () => document_(config()));
+    page.daemon.on('GET /status', () => new Promise(() => {}));
+    page.daemon.on('GET /tokens', () => []);
+    page.daemon.on('GET /interfaces', () => []);
+    location.hash = '#settings';
+    await show(page, <App />);
+  }
+  const loggedOut = () => !page.root.querySelector('nav');
+
+  async function changePassword() {
+    await type(find(page.root, 'input[autocomplete="current-password"]'), 'not the password');
+    await type(find(page.root, 'input[autocomplete="new-password"]'), 'a new password');
+    await click(button(page.root, 'Change password'));
+  }
+
+  test('a wrong current password is said on the page', async () => {
+    await settings();
+    page.daemon.on('POST /password', () => new Refusal(401, 'wrong password or token'));
+    await changePassword();
+    expect(loggedOut()).toBe(false);
+    expect(find(page.root, '[role="alert"]').textContent).toBe('wrong password or token');
+  });
+
+  test('a session that ended while the password changes leads to the login', async () => {
+    await settings();
+    page.daemon.on('POST /password', () => new Refusal(401, 'login required'));
+    page.daemon.on('GET /session', () => new Refusal(401, 'login required'));
+    await changePassword();
+    expect(loggedOut()).toBe(true);
+    expect(button(page.root, 'Log in')).toBeDefined();
+  });
+
+  test('a logout that fails keeps the session and the button', async () => {
+    await settings();
+    page.daemon.on('POST /logout', () => new Refusal(500, 'the daemon is busy'));
+    await click(button(page.root, 'Log out'));
+    expect(loggedOut()).toBe(false);
+    expect(find(page.root, 'nav [role="alert"]').textContent).toBe('the daemon is busy');
+    for (const answer of [() => ({}), () => new Refusal(401, 'login required')]) {
+      page.daemon.on('POST /logout', answer);
+      await click(button(page.root, 'Log out'));
+      expect(loggedOut()).toBe(true);
+      await show(page, <p />);
+      await settings();
+    }
+  });
+
+  const stale = () => new Refusal(403, 'missing or wrong X-Ampulex-CSRF header');
+
+  test('a change with a token of an older login is repeated with the new one', async () => {
+    await settings();
+    page.daemon.on('GET /session', () => ({ csrf: 'second' }));
+    const sent: string[] = [];
+    const answer = page.daemon.fetch;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      const token = new Headers(init?.headers).get('x-ampulex-csrf');
+      if (init?.method === 'POST') sent.push(`${token}`);
+      return answer(url, init);
+    }) as typeof fetch;
+    page.daemon.on('POST /pause', () => (sent.at(-1) === 'second' ? {} : stale()));
+    await post('/pause', { seconds: 1 });
+    expect(sent).toEqual(['first', 'second']);
+  });
+
+  test('a change that is refused twice is not sent again', async () => {
+    page.daemon.on('GET /session', () => ({ csrf: 'second' }));
+    page.daemon.on('POST /pause', stale);
+    await expect(post('/pause')).rejects.toThrow('X-Ampulex-CSRF');
+    expect(page.daemon.requests).toEqual(['POST /pause', 'GET /session', 'POST /pause']);
+    // Another refusal says something else, so it is not repeated.
+    page.daemon.on('POST /pause', () => new Refusal(403, 'requests from other sites are not accepted'));
+    await expect(post('/pause')).rejects.toThrow('other sites');
+    expect(page.daemon.requests).toHaveLength(4);
+  });
+});
+
+test('a panel opened while the daemon is down keeps trying', async () => {
+  let asked = 0;
+  page.daemon.on('GET /info', () => {
+    asked++;
+    return new Refusal(503, 'The server cannot be reached.');
+  });
+  await show(page, <App />);
+  for (let retry = 0; retry < 3; retry++) await settle(3000);
+  expect(asked).toBe(4);
+});
+
 describe('the query log', () => {
   const entry = (id: number, over: Partial<QueryEntry> = {}) =>
     ({
@@ -526,11 +924,40 @@ describe('the query log', () => {
     page.daemon.on('GET /queries', () => ({ entries: [entry(1, { outcome: 'blocked' })] }));
     page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: [] }));
     page.daemon.on('GET /config', () => document_(config(), 'r2'));
+    page.daemon.on('POST /check', () => ({ blocked: false, policy: 'default' }));
     await show(page, <Queries />);
     await settle(200);
     await click(button(page.root, 'd1.example'));
     await click(button(page.root, 'Always allow'));
     expect(page.root.textContent).toContain('Saved. Devices may remember the old answer for up to 10 s.');
+  });
+
+  test('says what still decides when a rule changes nothing', async () => {
+    page.daemon.on('GET /queries', () => ({ entries: [entry(1)] }));
+    page.daemon.on('PUT /config', () => ({ revision: 'r2', warnings: [] }));
+    page.daemon.on('GET /config', () => document_(config(), 'r2'));
+    const asked: unknown[] = [];
+    let answer: object = {
+      blocked: false,
+      policy: 'kids',
+      reason: { rule: '@@||example^', lists: ['policy:kids'] },
+    };
+    page.daemon.on('POST /check', (body) => {
+      asked.push(body);
+      return answer;
+    });
+    await show(page, <Queries />);
+    await settle(200);
+    await click(button(page.root, 'd1.example'));
+    await click(button(page.root, 'Always block'));
+    expect(asked).toEqual([{ domain: 'd1.example', client: '10.0.0.2' }]);
+    const note = () => find(page.root, 'tr.details [role="status"]').textContent;
+    expect(note()).toBe(
+      'Saved, but d1.example is still allowed for this client: @@||example^ from policy:kids decides.',
+    );
+    answer = { blocked: false, policy: 'guests' };
+    await click(button(page.root, 'Always block'));
+    expect(note()).toContain('filtering is off or paused, or policy guests blocks nothing.');
   });
 
   test('offers no rule for a name that none can express', async () => {

@@ -1,7 +1,7 @@
 // The configuration being edited. Every page changes one shared draft, and the
 // save bar sends all changes together.
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { Applied, Config, ConfigDocument, ConfigIssue } from './api.gen.ts';
+import type { Applied, Config, ConfigDocument, ConfigIssue, RawConfig } from './api.gen.ts';
 import { ApiFailure, call, get, post, whileVisible } from './api.ts';
 
 /** `dns.pool[0].name` and `dns.pool.0.name` are the same setting. */
@@ -49,6 +49,10 @@ class Store {
   resets = 0;
   /** Where the panel is after a change of its port or encryption. */
   moved: string | null = null;
+  /** The file as edited as text. It is here, so that other pages keep it. */
+  file: { raw: RawConfig; text: string } | null = null;
+  /** The last save under way or waiting. */
+  private last: Promise<unknown> | null = null;
   private revision = '';
   private listeners = new Set<() => void>();
 
@@ -84,16 +88,68 @@ class Store {
     this.changed();
   }
 
+  /** Loads what a change of the whole file left, and says what the daemon could not do. */
+  private async replaced({ warnings }: Applied) {
+    this.warnings = saidAfterSave(warnings);
+    await this.load();
+  }
+
   /** Reads the file again, which may have been edited by hand, and drops the draft. */
   async reload() {
     try {
-      this.warnings = saidAfterSave((await post<Applied>('/config/reload')).warnings);
-      await this.load();
+      await this.replaced(await post<Applied>('/config/reload'));
     } catch (error) {
       if (!(error instanceof ApiFailure)) throw error;
       this.error = error.message;
       this.changed();
     }
+  }
+
+  get fileEdited() {
+    return this.file !== null && this.file.text !== this.file.raw.toml;
+  }
+
+  /** Opens the file as text, or reads it again. Text typed before is dropped. */
+  async openFile() {
+    const raw = await get<RawConfig>('/config/raw');
+    this.file = { raw, text: raw.toml };
+    this.changed();
+  }
+
+  /** Shows a change that was made elsewhere, unless there is text of one's own. */
+  async followFile() {
+    const before = this.file;
+    if (!before || this.fileEdited) return;
+    const raw = await get<RawConfig>('/config/raw');
+    // Typed or closed meanwhile.
+    if (this.file !== before) return;
+    this.file = { raw, text: raw.toml };
+    this.changed();
+  }
+
+  editFile(text: string) {
+    if (this.file) this.file = { ...this.file, text };
+    this.changed();
+  }
+
+  closeFile() {
+    this.file = null;
+    this.changed();
+  }
+
+  async saveFile() {
+    if (!this.file) return;
+    const { raw, text } = this.file;
+    const applied = await call<Applied>('PUT', '/config/raw', { revision: raw.revision, toml: text });
+    // What was sent is the file now. Text typed meanwhile is an edit of it.
+    if (this.file) this.file = { raw: { revision: applied.revision, toml: text }, text: this.file.text };
+    await this.replaced(applied);
+  }
+
+  /** Has the daemon read the file, and shows it as it is there. */
+  async reloadFile() {
+    await this.replaced(await post<Applied>('/config/reload'));
+    await this.openFile();
   }
 
   value<T>(path: string): T {
@@ -135,11 +191,29 @@ class Store {
     this.changed();
   }
 
-  async save(): Promise<boolean> {
+  /**
+   * Runs `work` after the saves before it, so that each one starts from the
+   * configuration and revision that the last one left. Two at once would end in
+   * a conflict with nobody else.
+   */
+  private inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const result = this.last ? this.last.then(work) : work();
+    const done = () => {
+      if (this.last === settled) this.last = null;
+    };
+    const settled: Promise<void> = result.then(done, done);
+    this.last = settled;
+    return result;
+  }
+
+  save(): Promise<boolean> {
+    return this.inTurn(() => this.put(this.draft));
+  }
+
+  private async put(sent: Config | null): Promise<boolean> {
     this.saving = true;
     this.changed();
     try {
-      const sent = this.draft;
       const applied = await call<Applied>('PUT', '/config', { revision: this.revision, config: sent });
       this.warnings = saidAfterSave(applied.warnings);
       const moved = panelAddress(this.saved?.panel, sent?.panel);
@@ -165,15 +239,18 @@ class Store {
   }
 
   /** Changes one setting and saves at once, keeping other unsaved edits. */
-  async apply(change: (config: Config) => Config): Promise<boolean> {
-    if (!this.saved || !this.draft) return false;
-    const pending = this.dirty ? this.draft : null;
-    this.draft = change(this.saved);
-    const saved = await this.save();
-    if (pending) this.draft = change(pending);
-    else if (!saved) this.draft = this.saved;
-    this.changed();
-    return saved;
+  apply(change: (config: Config) => Config): Promise<boolean> {
+    return this.inTurn(async () => {
+      if (!this.saved || !this.draft) return false;
+      const sent = change(this.saved);
+      // The change shows at once, beside the edits that are not saved yet.
+      this.draft = this.dirty ? change(this.draft) : sent;
+      const saved = await this.put(sent);
+      // A change that was refused does not stay to be saved later.
+      if (!saved && this.draft === sent) this.draft = this.saved;
+      this.changed();
+      return saved;
+    });
   }
 }
 

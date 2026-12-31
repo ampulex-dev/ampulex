@@ -296,8 +296,8 @@ class UnchangedRow extends Component<RowProps> {
 function Row({ entry, open, toggle }: RowProps) {
   const [label, kind] = OUTCOMES[entry.outcome];
   const blocked = entry.outcome === 'blocked';
-  // What "Always allow" or "Always block" saved.
-  const [saved, setSaved] = useState<'allow' | 'block' | null>(null);
+  // What "Always allow" or "Always block" saved, and what the daemon then says.
+  const [saved, setSaved] = useState<{ allow: boolean; check: CheckResult | null } | null>(null);
   return (
     <>
       <tr class={blocked ? 'blocked' : ''}>
@@ -359,7 +359,13 @@ function Row({ entry, open, toggle }: RowProps) {
               isRuleName(entry.domain) && (
                 <Action
                   run={async () => {
-                    if (await setRule(entry.domain, blocked)) setSaved(blocked ? 'allow' : 'block');
+                    if (!(await setRule(entry.domain, blocked))) return;
+                    // A rule need not decide: a policy or a wider exception can come first.
+                    const check = await post<CheckResult>('/check', {
+                      domain: entry.domain,
+                      client: entry.client,
+                    }).catch(() => null);
+                    setSaved({ allow: blocked, check });
                   }}
                 >
                   {blocked ? 'Always allow' : 'Always block'} {entry.domain}
@@ -370,7 +376,7 @@ function Row({ entry, open, toggle }: RowProps) {
               <Action run={() => stopInspecting(entry.domain)}>Never inspect {entry.domain}</Action>
             )}
             <p class="help" role="status">
-              {saved && <RememberedNote allowed={saved === 'allow'} />}
+              {saved && <SavedNote domain={entry.domain} {...saved} />}
             </p>
           </td>
         </tr>
@@ -379,10 +385,27 @@ function Row({ entry, open, toggle }: RowProps) {
   );
 }
 
-/** A new rule does not reach devices that remember the old answer. */
-function RememberedNote({ allowed }: { allowed: boolean }) {
+/**
+ * What still decides when the rule did not change the outcome. Otherwise, that
+ * a new rule does not reach devices that remember the old answer.
+ */
+function SavedNote(props: { domain: string; allow: boolean; check: CheckResult | null }) {
+  const { domain, allow, check } = props;
+  if (check && check.blocked === allow)
+    return (
+      <>
+        Saved, but {domain} is still {check.blocked ? 'blocked' : 'allowed'} for this client:{' '}
+        {check.reason ? (
+          <>
+            <code>{check.reason.rule}</code> from {check.reason.lists.join(', ')} decides.
+          </>
+        ) : (
+          `filtering is off or paused, or policy ${check.policy} blocks nothing.`
+        )}
+      </>
+    );
   const ttl = store.value<number>('dns.block.ttl');
-  if (!allowed) return <>Saved. Devices may remember the old answer until it expires.</>;
+  if (!allow) return <>Saved. Devices may remember the old answer until it expires.</>;
   return <>Saved. Devices may remember the old answer{ttl > 0 ? ` for up to ${duration(ttl)}` : ''}.</>;
 }
 

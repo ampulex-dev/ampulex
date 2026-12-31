@@ -6,6 +6,7 @@ use lol_html::{
     send::{HtmlRewriter, Settings},
 };
 use std::{
+    fmt::Write as _,
     io::Write as _,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -40,7 +41,8 @@ impl Injection {
             // One bad selector would void a whole group, so each gets its own rule.
             for selector in &self.hide {
                 // `<` never occurs in a valid selector, but could close the element.
-                if !selector.contains(['<', '{', '}']) {
+                if !selector.contains(['<', '{', '}']) && is_balanced(selector) {
+                    let selector = ascii(selector, css_escape);
                     html += &format!("{selector}{{display:none!important}}\n");
                 }
             }
@@ -48,14 +50,15 @@ impl Injection {
         }
         if !self.script.is_empty() || !self.generic_url.is_empty() {
             let mut script = String::new();
-            if !self.script.is_empty() {
-                script += &format!("(()=>{{\n{}\n}})();\n", self.script);
-            }
+            // First, so that it keeps the functions that scriptlets replace.
             if !self.generic_url.is_empty() {
                 script += &format!("({GENERIC})({:?});\n", self.generic_url);
             }
+            if !self.script.is_empty() {
+                script += &format!("(()=>{{\n{}\n}})();\n", self.script);
+            }
             // `</script` and `<!--` inside strings would end or confuse the element.
-            let script = script.replace("</", "<\\/").replace("<!--", "<\\!--");
+            let script = ascii(&script, js_escape).replace("</", "<\\/").replace("<!--", "<\\!--");
             html += &format!(
                 "<script nonce=\"{}\">{script}document.currentScript?.remove();</script>",
                 self.nonce
@@ -63,6 +66,110 @@ impl Injection {
         }
         html
     }
+}
+
+/// Whether a selector closes every string, bracket and comment that it opens,
+/// so that it cannot take the rules after it into its own.
+fn is_balanced(selector: &str) -> bool {
+    let (mut closers, mut quote) = (Vec::new(), None);
+    let mut chars = selector.chars();
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            // At the end, it would take the `{` of its own rule.
+            ('\\', _) if chars.next().is_none() => return false,
+            ('\\', _) => {}
+            (c, Some(open)) => quote = (c != open).then_some(open),
+            ('"' | '\'', None) => quote = Some(c),
+            ('(', None) => closers.push(')'),
+            ('[', None) => closers.push(']'),
+            (')' | ']', None) if closers.pop() != Some(c) => return false,
+            ('/', None) if chars.as_str().starts_with('*') => {
+                let Some((_, rest)) = chars.as_str()[1..].split_once("*/") else { return false };
+                chars = rest.chars();
+            }
+            _ => {}
+        }
+    }
+    quote.is_none() && closers.is_empty()
+}
+
+/// Writes characters outside ASCII as escapes, which mean the same in strings
+/// and names. A page can declare another character set than the one that it is
+/// taken for, in a `<meta charset>`.
+fn ascii(code: &str, escape: fn(char, &mut String)) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                // The escape takes the place of the one before the character.
+                Some(next) if !next.is_ascii() => escape(next, &mut out),
+                next => {
+                    out.push('\\');
+                    out.extend(next);
+                }
+            },
+            c if c.is_ascii() => out.push(c),
+            c => escape(c, &mut out),
+        }
+    }
+    out
+}
+
+/// The space ends the number, so that a digit after it is not part of it.
+fn css_escape(c: char, out: &mut String) {
+    let _ = write!(out, "\\{:x} ", u32::from(c));
+}
+
+/// Two units for a character beyond the basic plane, as JavaScript counts.
+fn js_escape(c: char, out: &mut String) {
+    for unit in c.encode_utf16(&mut [0; 2]) {
+        let _ = write!(out, "\\u{unit:04x}");
+    }
+}
+
+/// An attribute value as a browser reads it, or `None` if it has a reference
+/// that this does not know. Templates write the quotes of a policy as
+/// `&#x27;`, which lol_html passes on as it is.
+fn without_references(value: &str) -> Option<String> {
+    const NAMED: [(&str, char); 5] = [("amp", '&'), ("apos", '\''), ("quot", '"'), ("lt", '<'), ("gt", '>')];
+    let mut parts = value.split('&');
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (number, radix) = match part.strip_prefix("#x").or_else(|| part.strip_prefix("#X")) {
+            Some(digits) => (Some(digits), 16),
+            None => (part.strip_prefix('#'), 10),
+        };
+        if let Some(digits) = number {
+            let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
+            if end > 0 {
+                let code = u32::from_str_radix(&digits[..end], radix).ok();
+                text.push(code.and_then(char::from_u32).unwrap_or(char::REPLACEMENT_CHARACTER));
+                text += digits[end..].strip_prefix(';').unwrap_or(&digits[end..]);
+                continue;
+            }
+        }
+        let end = part.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(part.len());
+        let (name, rest) = part.split_at(end);
+        let named = NAMED.iter().find(|(known, _)| *known == name).map(|(_, c)| *c);
+        match (named, rest.strip_prefix(';')) {
+            (Some(c), Some(rest)) => {
+                text.push(c);
+                text += rest;
+            }
+            // Without the `;`, these few count unless a `=` follows.
+            (Some(c), None) if c != '\'' && !rest.starts_with('=') => {
+                text.push(c);
+                text += rest;
+            }
+            (None, Some(_)) if !name.is_empty() => return None,
+            _ => {
+                text.push('&');
+                text += part;
+            }
+        }
+    }
+    Some(text)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,9 +207,11 @@ type Sink = Box<dyn FnMut(&[u8]) + Send>;
 /// Rewrites one HTML response as it arrives.
 pub struct PageRewriter {
     decoder: Option<MultiGzDecoder<Vec<u8>>>,
-    /// Something was decoded, so undecodable data after it is padding, which
+    /// Some of the response arrived.
+    received: bool,
+    /// A header was read, so what is no header after a part is padding, which
     /// browsers ignore too.
-    decoded: bool,
+    has_header: bool,
     /// Only padding follows.
     ended: bool,
     rewriter: Option<HtmlRewriter<'static, Sink>>,
@@ -163,18 +272,21 @@ impl PageRewriter {
                 Ok(())
             }))
             .append_element_content_handler(element!("meta[http-equiv][content]", move |element| {
-                let is_policy = element
-                    .get_attribute("http-equiv")
+                let value = |name| element.get_attribute(name).and_then(|value| without_references(&value));
+                let is_policy = value("http-equiv")
                     .is_some_and(|name| name.trim().eq_ignore_ascii_case("content-security-policy"));
-                if is_policy && let Some(policy) = element.get_attribute("content") {
+                if is_policy && let Some(policy) = value("content") {
                     let allow = Allowance { nonce: &injection.nonce, connect: &injection.generic_url };
-                    element.set_attribute("content", &csp::adjust(&policy, allow))?;
+                    // It escapes the quotes itself.
+                    let policy = csp::adjust(&policy, allow).replace('&', "&amp;");
+                    element.set_attribute("content", &policy)?;
                 }
                 Ok(())
             }));
         Self {
             decoder: (encoding == Encoding::Gzip).then(|| MultiGzDecoder::new(Vec::new())),
-            decoded: false,
+            received: false,
+            has_header: false,
             ended: false,
             rewriter: Some(HtmlRewriter::new(settings, sink)),
             output,
@@ -200,13 +312,15 @@ impl PageRewriter {
             Some(decoder) => {
                 // The decoder keeps up to 32 KiB until more arrives, which would
                 // hold back the start of a page that the server sends early.
-                let result = decoder.write_all(chunk).and_then(|()| decoder.flush());
+                let result = decode(decoder, chunk, &mut self.has_header);
                 let plain = std::mem::take(decoder.get_mut());
-                self.decoded |= !plain.is_empty();
+                self.received |= !chunk.is_empty();
                 match result {
                     Ok(()) => {}
                     // Damaged content fails with other messages.
-                    Err(error) if self.decoded && error.to_string().contains("header") => self.ended = true,
+                    Err(error) if self.has_header && error.to_string().contains("header") => {
+                        self.ended = true
+                    }
                     Err(error) => return Err(format!("damaged gzip data: {error}")),
                 }
                 if self.rewriter.is_none() {
@@ -234,7 +348,11 @@ impl PageRewriter {
 
     /// Ends the page and returns the rest of it.
     pub fn finish(&mut self) -> Result<Vec<u8>, String> {
-        if let Some(decoder) = self.decoder.take().filter(|_| !self.ended) {
+        // Without a header, the decoder is at the start of a part: of the first
+        // one if nothing came, else of padding shorter than a header.
+        let is_between_parts =
+            |d: &MultiGzDecoder<_>| d.header().is_none() && (self.has_header || !self.received);
+        if let Some(decoder) = self.decoder.take().filter(|d| !self.ended && !is_between_parts(d)) {
             let rest = decoder.finish().map_err(|e| format!("damaged gzip data: {e}"))?;
             self.rewrite(&rest);
         }
@@ -243,6 +361,24 @@ impl PageRewriter {
         }
         Ok(take(&self.output))
     }
+}
+
+/// Like `write_all` and `flush`, and notes whether a header was read, which
+/// cannot be told afterwards: a decoder for the next part may have taken over.
+fn decode(
+    decoder: &mut MultiGzDecoder<Vec<u8>>,
+    mut chunk: &[u8],
+    has_header: &mut bool,
+) -> std::io::Result<()> {
+    while !chunk.is_empty() {
+        let used = decoder.write(chunk)?;
+        if used == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        *has_header |= decoder.header().is_some();
+        chunk = &chunk[used..];
+    }
+    decoder.flush()
 }
 
 #[cfg(test)]
@@ -292,6 +428,14 @@ mod tests {
             assert_eq!(out.matches("<script nonce").count(), 1);
             assert_eq!(out.replace(&injection().html(), ""), page, "the rest of the page is untouched");
         }
+    }
+
+    /// Scriptlets replace functions of the page, such as `fetch`.
+    #[test]
+    fn the_generic_script_starts_before_the_scriptlets() {
+        let html = injection().html();
+        let (generic, scriptlets) = (html.find("window.fetch.bind").unwrap(), html.find("run(").unwrap());
+        assert!(generic < scriptlets, "the scriptlets come at {scriptlets}, the generic script at {generic}");
     }
 
     #[test]
@@ -358,6 +502,91 @@ mod tests {
             "<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'\"></head>",
         );
         assert!(out.contains("content=\"script-src 'self' 'nonce-N'\""), "{out}");
+    }
+
+    /// Templates write the quotes of a policy as references, whose `;` does not
+    /// end a directive.
+    #[test]
+    fn references_in_meta_policies_are_read_as_browsers_read_them() {
+        for (content, expected) in [
+            (
+                "script-src &#x27;self&#x27;; object-src &#x27;none&#x27;",
+                "script-src 'self' 'nonce-N'; object-src 'none'",
+            ),
+            (
+                "script-src &#39self&#39&#59 img-src &apos;none&apos;",
+                "script-src 'self' 'nonce-N'; img-src 'none'",
+            ),
+            (
+                "script-src a.example; report-uri /r?a=1&amp;b=2&c=3",
+                "script-src a.example 'nonce-N'; report-uri /r?a=1&amp;b=2&amp;c=3",
+            ),
+            ("script-src &quot;x&quot &lt &gt;", "script-src &quot;x&quot; < > 'nonce-N'"),
+            // What this cannot read stays as it is.
+            ("script-src &lpar;a&rpar;", "script-src &lpar;a&rpar;"),
+        ] {
+            let page = format!("<head><meta http-equiv=\"Content-Security-Policy\" content=\"{content}\">");
+            let out = text(&page);
+            let expected = format!("content=\"{expected}\">");
+            assert!(out.ends_with(&expected), "{content:?} | expected: {expected} | received: {out}");
+        }
+        let out =
+            text("<head><meta http-equiv=Content&#45;Security-Policy content=\"script-src a.example\">");
+        assert!(out.contains("a.example 'nonce-N'"), "a name with a reference: {out}");
+    }
+
+    #[test]
+    fn padding_after_gzip_and_an_empty_response_are_no_damage() {
+        for page in ["<body>hello", ""] {
+            for padding in 1..=12 {
+                let sent = [gzip(page.as_bytes()), vec![b'\n'; padding]].concat();
+                // In one piece, and in the pieces of the other tests.
+                let mut whole =
+                    PageRewriter::new(injection(), Encoding::Gzip, charset("text/html").unwrap(), 1 << 20);
+                let in_one = whole.write(&sent).and_then(|mut out| {
+                    out.extend(whole.finish()?);
+                    Ok(out)
+                });
+                for out in [rewrite(&sent, Encoding::Gzip, 1 << 20), in_one] {
+                    let out = out.unwrap_or_else(|e| panic!("{page:?} with {padding} bytes after it: {e}"));
+                    let out = String::from_utf8(out).unwrap().replace(&injection().html(), "");
+                    assert_eq!(out, page, "{padding} bytes of padding");
+                }
+            }
+        }
+        assert_eq!(rewrite(b"", Encoding::Gzip, 1 << 20), Ok(Vec::new()), "an empty response");
+        assert!(rewrite(&gzip(b"x")[..9], Encoding::Gzip, 1 << 20).is_err(), "a cut header is damage");
+    }
+
+    #[test]
+    fn a_selector_that_stays_open_takes_no_other_rule_with_it() {
+        let open =
+            ["div:has-text(Don't miss)", "a[title=\"x]", "a:not(.b", "a[href", "a:has(])", "a /* b", "a\\"];
+        let hide = open.iter().chain([&".after"]).map(|s| s.to_string()).collect();
+        let html = Injection { hide, nonce: "N".into(), ..Injection::default() }.html();
+        assert_eq!(html, "<style nonce=\"N\">.after{display:none!important}\n</style>");
+    }
+
+    /// A `<meta charset>` can give the page another character set than the one
+    /// that it is taken for.
+    #[test]
+    fn what_is_injected_is_ascii() {
+        let injection = Injection {
+            nonce: "N".into(),
+            hide: vec!["[title=\"Реклама\"]".into(), ".\\é😀 p".into()],
+            script: "run('Ре\\é😀', '\\\\é')".into(),
+            generic_url: "https://a.example/é".into(),
+        };
+        let html = injection.html();
+        assert!(html.is_ascii(), "{html}");
+        for expected in [
+            "[title=\"\\420 \\435 \\43a \\43b \\430 \\43c \\430 \"]{",
+            ".\\e9 \\1f600  p{",
+            "run('\\u0420\\u0435\\u00e9\\ud83d\\ude00', '\\\\\\u00e9')",
+            "(\"https://a.example/\\u00e9\");",
+        ] {
+            assert!(html.contains(expected), "{expected:?} is missing: {html}");
+        }
     }
 
     const POLICY: &str = "<meta http-equiv=Content-Security-Policy content=\"connect-src 'none'\">";

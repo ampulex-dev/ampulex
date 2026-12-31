@@ -257,8 +257,10 @@ impl Settings {
         if let Some(route) = self.route(name) {
             return Some(route);
         }
-        let single_label =
-            !name.contains('.') && matches!(query.qtype, qtype::A | qtype::AAAA | qtype::HTTPS | qtype::SVCB);
+        // The root has no dot either, and is no machine.
+        let single_label = !name.is_empty()
+            && !name.contains('.')
+            && matches!(query.qtype, qtype::A | qtype::AAAA | qtype::HTTPS | qtype::SVCB);
         let local = single_label
             || suffixes(name).any(|suffix| self.local_names.contains(suffix))
             || wire::reverse_range(name).is_some_and(is_private);
@@ -291,9 +293,33 @@ struct Delivery<'a> {
 /// What is going on, or went wrong a moment ago, for each question.
 #[derive(Default)]
 struct Flights {
-    running: HashMap<Key, Announcement>,
+    running: HashMap<Key, Running>,
     /// When resolutions failed. Here, they need no lock of their own.
     failed: HashMap<Key, tokio::time::Instant>,
+}
+
+/// Where the server's own lookup of one family stands.
+enum Lookup {
+    Fresh(Vec<IpAddr>),
+    Wait {
+        query: Arc<Query>,
+        flight: Option<Flight>,
+        /// The addresses of an answer that has expired.
+        expired: Option<Vec<IpAddr>>,
+    },
+}
+
+impl Lookup {
+    fn has_old_address(&self) -> bool {
+        matches!(self, Self::Wait { expired: Some(old), .. } if !old.is_empty())
+    }
+}
+
+/// A resolution that others can join.
+struct Running {
+    /// Those it runs under. Queries under other settings start their own.
+    settings: Arc<Settings>,
+    announcement: Announcement,
 }
 
 impl Flights {
@@ -524,6 +550,30 @@ impl Resolver {
     /// is matched by MAC address, as with a new address of one.
     pub async fn neighbor_missed(&self) {
         self.neighbor_missed.notified().await;
+    }
+
+    /// Whether MAC addresses are of use: a device is matched by its own, or a
+    /// pool keeps each device on one upstream.
+    pub fn needs_neighbors(&self) -> bool {
+        self.filter.load().policy.needs_mac() || self.settings.load().upstreams.is_sticky()
+    }
+
+    /// What `sticky` knows a device by: its MAC address, which stays when its
+    /// IPv6 addresses change and is the same for IPv4, or else its address.
+    fn client_hash(&self, settings: &Settings, client: IpAddr) -> u64 {
+        if let Some(&[a, b, c, d, e, f]) = self.neighbors.load().get(&client) {
+            return mix(u64::from_be_bytes([0, 0, a, b, c, d, e, f]));
+        }
+        if settings.upstreams.is_sticky() && !client.is_loopback() {
+            self.neighbor_missed.notify_one();
+        }
+        match client {
+            IpAddr::V4(v4) => mix(u32::from(v4).into()),
+            IpAddr::V6(v6) => {
+                let bits = u128::from(v6);
+                mix(mix((bits >> 64) as u64) ^ bits as u64)
+            }
+        }
     }
 
     /// Networks attached to this machine, for the `onlink` access rule.
@@ -862,8 +912,11 @@ impl Resolver {
         let query = query();
         let (pool, fallback) = settings.destination(&query)?;
         let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(announcement) = flights.running.get(question.as_key()) {
-            return Some(Flight::Joined(announcement.clone()));
+        // After a change of the settings, an upstream or route may be another.
+        if let Some(running) = flights.running.get(question.as_key())
+            && Arc::ptr_eq(&running.settings, settings)
+        {
+            return Some(Flight::Joined(running.announcement.clone()));
         }
         // An expired answer is better than a remembered failure.
         if !is_cached && flights.has_failed(question.as_key()) {
@@ -874,16 +927,16 @@ impl Resolver {
         }
         let key = Key::from(question);
         let (sender, receiver) = watch::channel(None);
-        flights.running.insert(key.clone(), receiver);
+        flights.running.insert(key.clone(), Running { settings: settings.clone(), announcement: receiver });
         self.inflight.store(flights.running.len() as u32, Ordering::Relaxed);
         drop(flights);
         // An answer under settings that were just replaced is not for the cache.
         // `configure` replaces them before it clears, so ask in the other order.
         let generation = self.cache.generation();
         let is_current = Arc::ptr_eq(settings, &self.settings.load());
-        let mut guard = FlightGuard { resolver: self.clone(), key, failed: None };
         let settings = settings.clone();
-        let client_hash = client_hash(client);
+        let mut guard = FlightGuard { resolver: self.clone(), key, settings: settings.clone(), failed: None };
+        let client_hash = self.client_hash(&settings, client);
         Some(Flight::Own(OwnFlight(Some(Box::pin(async move {
             let upstreams = &settings.upstreams;
             let replies = guard.resolver.replies.load(Ordering::Relaxed);
@@ -1119,45 +1172,66 @@ impl Resolver {
             Some(Err(target)) => *target,
             None => name,
         };
-        let ask = |qtype: u16| {
-            let settings = &settings;
-            async move {
-                let query = Query::new(name, qtype);
-                let question = Question::new(&query);
-                let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
-                let fly = |is_cached| self.fly(settings, &question, || Arc::new(query), client, is_cached);
-                let mut message = Vec::new();
-                // Clients may need an expired answer too, so the cache has to keep it.
-                // The first client that asks gets it early, so leave it that.
-                let wanted = Refresh { popular: settings.prefetch, expired: false };
-                match self.cache.get(question.as_key(), settings.stale, wanted, &mut message) {
-                    Some(cached) if cached.expired.is_none() => {
-                        if cached.refresh {
-                            // Dropping it lets it run on its own.
-                            drop(fly(true));
-                        }
-                        Some(wire::addresses(&message))
+        // What the cache has for one family, and the flight that may bring more.
+        let look_up = |qtype: u16| {
+            let query = Arc::new(Query::new(name, qtype));
+            let question = Question::new(&query);
+            let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let fly = |is_cached| self.fly(&settings, &question, || query.clone(), client, is_cached);
+            let mut message = Vec::new();
+            // Clients may need an expired answer too, so the cache has to keep it.
+            // The first client that asks gets it early, so leave it that.
+            let wanted = Refresh { popular: settings.prefetch, expired: false };
+            match self.cache.get(question.as_key(), settings.stale, wanted, &mut message) {
+                Some(cached) if cached.expired.is_none() => {
+                    if cached.refresh {
+                        // Dropping it lets it run on its own.
+                        drop(fly(true));
                     }
-                    expired => {
-                        let result = match fly(expired.is_some()) {
-                            Some(flight) => flight.land().await,
-                            None => None,
-                        };
-                        match result {
-                            Some(Ok(landed)) if landed.code != rcode::SERVFAIL => {
-                                Some(wire::addresses(&landed.message))
-                            }
-                            Some(Err(ResolveError::Bogus)) => None,
-                            _ => expired.map(|_| wire::addresses(&message)),
-                        }
-                    }
+                    Lookup::Fresh(wire::addresses(&message))
+                }
+                expired => {
+                    let flight = fly(expired.is_some());
+                    Lookup::Wait { query, flight, expired: expired.map(|_| wire::addresses(&message)) }
                 }
             }
         };
-        let (v6, v4) = tokio::join!(
-            async { if settings.block_ipv6 { None } else { ask(qtype::AAAA).await } },
-            ask(qtype::A),
-        );
+        let v6 = (!settings.block_ipv6).then(|| look_up(qtype::AAAA));
+        let v4 = look_up(qtype::A);
+        let has_old_address = v4.has_old_address() || v6.as_ref().is_some_and(Lookup::has_old_address);
+        let settle = |lookup: Lookup| {
+            let settings = &settings;
+            async move {
+                let (query, flight, expired) = match lookup {
+                    Lookup::Fresh(addresses) => return Some(addresses),
+                    Lookup::Wait { query, flight, expired } => (query, flight, expired),
+                };
+                // The same limits as for a client in `finish`: with an expired
+                // answer at hand, not long, and not at all in a known outage. An
+                // old address of one family is enough to stop waiting for the
+                // other. A dropped flight goes on.
+                let result = match flight {
+                    Some(flight) if expired.is_some() || has_old_address => {
+                        if self.is_outage(settings, &query) {
+                            None
+                        } else {
+                            timeout(STALE_AFTER, flight.land()).await.ok().flatten()
+                        }
+                    }
+                    Some(flight) => flight.land().await,
+                    None => None,
+                };
+                match result {
+                    Some(Ok(landed)) if landed.code != rcode::SERVFAIL => {
+                        Some(wire::addresses(&landed.message))
+                    }
+                    Some(Err(ResolveError::Bogus)) => None,
+                    _ => expired,
+                }
+            }
+        };
+        let (v6, v4) =
+            tokio::join!(async { if let Some(v6) = v6 { settle(v6).await } else { None } }, settle(v4));
         // Alternate families so that a broken one costs a single attempt.
         let (mut v6, mut v4) = (v6.unwrap_or_default().into_iter(), v4.unwrap_or_default().into_iter());
         let mut addresses = Vec::new();
@@ -1168,13 +1242,6 @@ impl Resolver {
             }
             addresses.extend(pair.into_iter().flatten());
         }
-    }
-}
-
-fn client_hash(client: IpAddr) -> u64 {
-    match client {
-        IpAddr::V4(v4) => mix(u32::from(v4).into()),
-        IpAddr::V6(v6) => mix((u128::from(v6) >> 64) as u64),
     }
 }
 
@@ -1200,6 +1267,7 @@ fn write_blocked(settings: &Settings, out: &mut Vec<u8>, request: &[u8], query: 
 struct FlightGuard {
     resolver: Arc<Resolver>,
     key: Key,
+    settings: Arc<Settings>,
     /// Set when the resolution failed and that is worth remembering.
     failed: Option<Generation>,
 }
@@ -1207,7 +1275,11 @@ struct FlightGuard {
 impl Drop for FlightGuard {
     fn drop(&mut self) {
         let mut flights = self.resolver.flights.lock().unwrap_or_else(PoisonError::into_inner);
-        flights.running.remove(&self.key);
+        // A resolution under newer settings may have taken the place.
+        let is_own = |running: &Running| Arc::ptr_eq(&running.settings, &self.settings);
+        if flights.running.get(&self.key).is_some_and(is_own) {
+            flights.running.remove(&self.key);
+        }
         self.resolver.inflight.store(flights.running.len() as u32, Ordering::Relaxed);
         if self.failed == Some(self.resolver.cache.generation()) {
             flights.remember_failure(self.key.clone());
@@ -1774,6 +1846,8 @@ mod tests {
         bench.main.set(Behavior::Refuse);
         bench.router.set(Behavior::Refuse);
         assert_eq!(bench.resolver.addresses("example.com").await.len(), 1, "during an outage");
+        // Forgotten, so that the next lookup waits for what the upstreams say.
+        tokio::time::sleep(RETRY_WAITING_AFTER).await;
         for server in [&bench.main, &bench.router] {
             server.set(Behavior::Code { code: rcode::SERVFAIL, after_ms: 10 });
         }
@@ -2165,6 +2239,130 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_tracker_behind_an_alias_that_is_no_text_is_blocked() {
+        let bench = bench(|_| {});
+        bench.main.set(Behavior::Alias { target: "x\u{1}.ads.com" });
+        assert_eq!(bench.address("metrics.shop.com").await, "0.0.0.0");
+        assert_eq!(bench.last_outcome(), Outcome::Blocked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_root_is_no_name_of_this_network() {
+        let bench = bench(|_| {});
+        for rtype in [qtype::A, qtype::AAAA, qtype::HTTPS] {
+            let answer = bench.ask(".", rtype).await;
+            let got = (wire::code_name(answer.code), bench.last_outcome());
+            assert_eq!(got, ("NOERROR", Outcome::Forwarded), "type {rtype}");
+        }
+        assert_eq!(bench.main.received(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_server_waits_for_an_expired_address_no_longer_than_a_client() {
+        let bench = bench(|_| {});
+        for name in ["one.com", "two.com"] {
+            bench.ask(name, qtype::A).await;
+        }
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        bench.main.set(Behavior::Silent);
+        let waited = async |name: &str| {
+            let started = tokio::time::Instant::now();
+            assert_eq!(
+                bench.resolver.addresses(name).await.len(),
+                1,
+                "{name}: expected: the expired address"
+            );
+            started.elapsed()
+        };
+        assert_eq!(waited("one.com").await, STALE_AFTER, "nobody knows about the outage yet");
+        // The lookup went on, and has noticed it meanwhile.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(waited("two.com").await, Duration::ZERO, "in a known outage");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_query_does_not_join_one_that_runs_under_other_settings() {
+        let bench = bench(|_| {});
+        bench.main.set(Behavior::Reply { after_ms: 100 });
+        let old = bench.begin("example.com");
+        // As `configure` does it, here with another upstream.
+        let new = FakeServer::new(3, Behavior::Reply { after_ms: 200 });
+        let upstreams = pools(&[(Strategy::Strict, &[&new], None)]);
+        bench.resolver.settings.store(Arc::new(Settings::new(&Config::default(), upstreams)));
+        bench.resolver.flush_cache();
+        let fresh = bench.begin("example.com");
+        let is_own = matches!(fresh.1.flight, Some(Flight::Own(_)));
+        assert!(is_own, "expected: a resolution of its own | received: joined the old one");
+        let address = |answer: Answer| answer.addresses()[0].to_string();
+        let both = async {
+            let old = address(bench.finish(old).await);
+            // The end of the old resolution must leave the new one to be joined.
+            let joined = bench.begin("example.com");
+            assert!(matches!(joined.1.flight, Some(Flight::Joined(_))), "expected: joins the new one");
+            (old, address(bench.finish(joined).await))
+        };
+        let (fresh, (old, joined)) = tokio::join!(bench.finish(fresh), both);
+        assert_eq!([old, address(fresh), joined], ["10.0.0.1", "10.0.0.3", "10.0.0.3"]);
+        assert_eq!((bench.main.received(), new.received(), bench.resolver.inflight()), (1, 1, 0));
+    }
+
+    /// A bench whose main pool keeps each device on one of two upstreams.
+    fn sticky_bench() -> (Bench, [FakeServer; 2]) {
+        let bench = bench(|_| {});
+        let servers = [1, 2].map(|n| FakeServer::new(n, Behavior::Reply { after_ms: 1 }));
+        let upstreams = pools(&[(Strategy::Sticky, &[&servers[0], &servers[1]], None)]);
+        bench.resolver.settings.store(Arc::new(Settings::new(&Config::default(), upstreams)));
+        (bench, servers)
+    }
+
+    /// The upstreams that the clients at `addresses` get, each for a new name.
+    async fn upstreams_of(bench: &Bench, addresses: &[String]) -> std::collections::BTreeSet<IpAddr> {
+        let mut used = std::collections::BTreeSet::new();
+        for (n, client) in addresses.iter().enumerate() {
+            let name = format!("name{n}.example.com");
+            let answer = bench.ask_from(client, &name, qtype::A).await.unwrap();
+            used.extend(answer.addresses());
+        }
+        used
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sticky_tells_the_devices_of_an_ipv6_network_apart() {
+        let (bench, _) = sticky_bench();
+        let clients: Vec<_> = (1..=32).map(|n| format!("fd00::{n:x}")).collect();
+        let used = upstreams_of(&bench, &clients).await;
+        assert_eq!(used.len(), 2, "32 devices of one /64 use {used:?} | expected: both upstreams");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sticky_knows_a_device_by_its_mac_address() {
+        let (bench, _) = sticky_bench();
+        let mut clients: Vec<_> = (1..=16).map(|n| format!("fd00:{n:x}::{n:x}")).collect();
+        clients.push("192.168.1.7".into());
+        let table = clients.iter().map(|client| (client.parse().unwrap(), [2, 0, 0, 0, 0, 7]));
+        bench.resolver.set_neighbors(table.collect());
+        let used = upstreams_of(&bench, &clients).await;
+        assert_eq!(used.len(), 1, "one device uses {used:?} | expected: one upstream");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sticky_pool_asks_for_the_neighbor_table() {
+        let missed =
+            async |resolver: &Resolver| timeout(Duration::ZERO, resolver.neighbor_missed()).await.is_ok();
+        let without = bench(|_| {});
+        assert!(!without.resolver.needs_neighbors(), "no MAC match and no sticky pool");
+        without.ask("example.com", qtype::A).await;
+        assert!(!missed(&without.resolver).await, "asked without a sticky pool");
+
+        let (bench, _) = sticky_bench();
+        assert!(bench.resolver.needs_neighbors());
+        bench.ask_from("127.0.0.1", "one.example.com", qtype::A).await;
+        assert!(!missed(&bench.resolver).await, "asked for this machine");
+        bench.ask("two.example.com", qtype::A).await;
+        assert!(missed(&bench.resolver).await, "expected: a new table for an unknown client");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn servers_with_a_blocked_address_are_blocked() {
         let bench = bench(|c| c.filter.rules = vec!["||10.0.0.1^".into(), "@@||good.example^".into()]);
         for attempt in ["from the upstream", "from the cache"] {
@@ -2296,7 +2494,8 @@ mod tests {
         assert_eq!(bench.ask("example.com", qtype::A).await.ttl, STALE_TTL);
         assert_eq!(started.elapsed(), STALE_AFTER, "time to the stale answer");
         assert_eq!(bench.resolver.inflight(), 1, "the refresh still runs");
-        // The server itself takes no stale answers, so it waits for the refresh.
+        // The server itself joins the refresh, shortly before it ends.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let addresses = timeout(Duration::from_secs(1), bench.resolver.addresses("example.com")).await;
         assert!(!addresses.expect("the refresh ends").is_empty());
         assert_eq!(started.elapsed(), Duration::from_secs(1), "time to the fresh answer");

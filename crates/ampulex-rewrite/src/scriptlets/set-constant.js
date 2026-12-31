@@ -26,19 +26,25 @@ function ampulexSetConstant(path, text) {
       Object.defineProperty(owner, key, { configurable: true, enumerable: true, get: () => value, set() {} });
       return;
     }
+    // Another rule may wait for this object too, so what it set up stays in use.
+    const old = Object.getOwnPropertyDescriptor(owner, key);
     let current = owner[key];
     if (isHolder(current)) {
       define(current, rest);
       return;
     }
+    const read = () => (old?.get ? old.get.call(owner) : current);
     // The page has not created this object yet; wait for it.
     Object.defineProperty(owner, key, {
       configurable: true,
       enumerable: true,
-      get: () => current,
+      get: read,
       set(next) {
-        current = next;
-        if (isHolder(next)) define(next, rest);
+        const previous = read();
+        if (old?.set) old.set.call(owner, next);
+        else current = next;
+        // Pages assign `a = a || {}` again and again.
+        if (next !== previous && isHolder(next)) define(next, rest);
       },
     });
   };

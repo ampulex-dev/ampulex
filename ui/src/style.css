@@ -121,9 +121,10 @@ nav li a[aria-current] {
   color: var(--text);
   font-weight: 600;
 }
-nav button.logout {
+nav .logout {
   margin-top: auto;
-  text-align: left;
+  display: grid;
+  justify-items: start;
   padding-left: 0.75rem;
 }
 nav .version {
@@ -707,8 +708,17 @@ i.blocked {
   border-radius: var(--radius);
   box-shadow: 0 6px 24px rgb(0 0 0 / 0.2);
 }
-.savebar > div {
+/* Much text scrolls, so that the buttons stay on the screen. */
+.savebar > .said {
   flex: 1;
+  min-width: 0;
+  max-height: min(40vh, 16rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+/* The end of the page can be scrolled above the bar. */
+main:has(~ .savebar) {
+  padding-bottom: calc(min(40vh, 16rem) + 4rem);
 }
 .gate {
   min-height: 100vh;
@@ -754,11 +764,14 @@ i.blocked {
   nav .version {
     display: none;
   }
-  nav button.logout {
+  /* The button moves beside the name. Its error stays below the pages. */
+  nav .logout {
+    display: contents;
+  }
+  nav .logout button {
     position: absolute;
     top: 1rem;
     right: 1rem;
-    margin: 0;
   }
   main {
     padding: 1rem;

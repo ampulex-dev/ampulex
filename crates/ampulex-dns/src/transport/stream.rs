@@ -50,11 +50,17 @@ impl Shared {
 struct Pending<'a> {
     waiting: &'a Waiting,
     id: u16,
+    answer: oneshot::Receiver<Vec<u8>>,
 }
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        if let Some(waiting) = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        // After an answer, another query may have the same id. Its entry still
+        // has someone who listens; the own one has none from here on.
+        self.answer.close();
+        if let Some(waiting) = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
+            && waiting.queries.get(&self.id).is_some_and(oneshot::Sender::is_closed)
+        {
             waiting.queries.remove(&self.id);
         }
     }
@@ -130,9 +136,9 @@ impl Connection {
             waiting.silent_since.get_or_insert_with(Instant::now);
             id
         };
-        let _pending = Pending { waiting: &self.waiting, id };
+        let mut pending = Pending { waiting: &self.waiting, id, answer: receiver };
         self.outgoing.send(framed(&query.encode(id, padded))).await.map_err(|_| closed())?;
-        receiver.await.map_err(|_| closed())
+        (&mut pending.answer).await.map_err(|_| closed())
     }
 }
 
@@ -215,6 +221,39 @@ mod tests {
         }
         assert!(!ask(&connection, second).await);
         assert!(!connection.is_open(), "still open after {MAX_SILENCE:?} without an answer");
+    }
+
+    #[tokio::test]
+    async fn an_answered_query_keeps_the_entry_of_the_next_with_its_id() {
+        let (outgoing, mut queue) = mpsc::channel(QUEUE);
+        let waiting: Waiting = Arc::new(Mutex::new(Some(Unanswered::default())));
+        let connection = Connection { outgoing, waiting: waiting.clone() };
+        let query = Query::new("example.com".parse().unwrap(), qtype::A);
+        let mut first = std::pin::pin!(connection.exchange(&query, false));
+        std::future::poll_fn(|context| {
+            assert!(first.as_mut().poll(context).is_pending(), "no answer yet");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let frame: Vec<u8> = queue.recv().await.unwrap();
+        let id = u16::from_be_bytes([frame[2], frame[3]]);
+        // The answer arrives, and another query gets the free id before the
+        // first one runs again.
+        let (sender, mut second) = oneshot::channel();
+        if let Some(unanswered) = waiting.lock().unwrap().as_mut() {
+            unanswered.queries.remove(&id).unwrap().send(vec![1; HEADER]).unwrap();
+            unanswered.queries.insert(id, sender);
+        }
+        assert_eq!(first.await.unwrap(), vec![1; HEADER]);
+        let second = second.try_recv();
+        let empty = Err(oneshot::error::TryRecvError::Empty);
+        assert_eq!(second, empty, "expected: the second query still waits");
+
+        // A query that is given up still leaves no entry behind.
+        let given_up = timeout(Duration::from_millis(1), connection.exchange(&query, false)).await;
+        assert!(given_up.is_err());
+        let entries = waiting.lock().unwrap().as_ref().map(|w| w.queries.len());
+        assert_eq!(entries, Some(1), "expected: only the entry of the second query");
     }
 
     #[tokio::test(start_paused = true)]

@@ -11,6 +11,8 @@ PKG_RELEASE:=1
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/ampulex-dev/ampulex.git
 PKG_SOURCE_VERSION:=v$(PKG_VERSION)
+# Known only once the tag exists. For a feed, `make package/ampulex/download`
+# and then `make package/ampulex/check FIXUP=1` put the hash here.
 PKG_MIRROR_HASH:=skip
 
 PKG_LICENSE:=GPL-3.0-only
@@ -32,7 +34,8 @@ define Package/ampulex
   SUBMENU:=IP Addresses and Names
   TITLE:=Network-wide DNS filter (minimal build)
   URL:=https://github.com/ampulex-dev/ampulex
-  DEPENDS:=$(RUST_ARCH_DEPENDS)
+  # Ampulex counts with 64-bit atomics, which these processors do not have.
+  DEPENDS:=$(RUST_ARCH_DEPENDS) @(!mips&&!mipsel&&!powerpc) @(!arm||arm_v6||arm_v6k||arm_v7)
   USERID:=ampulex=953:ampulex=953
 endef
 
@@ -63,6 +66,7 @@ ifneq ($(CONFIG_PACKAGE_ampulex-panel),)
   define Download/panel
     URL:=https://github.com/ampulex-dev/ampulex/releases/download/v$(PKG_VERSION)
     FILE:=$(PANEL_FILE)
+    # Known only once the release exists: the line of this file in its SHA256SUMS.
     HASH:=skip
   endef
   $(eval $(call Download,panel))

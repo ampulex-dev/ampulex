@@ -5,7 +5,7 @@ use rustls::{ClientConfig, RootCertStore, client::WebPkiServerVerifier, pki_type
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU32, Ordering},
     },
     time::Duration,
@@ -25,6 +25,10 @@ const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(2);
 const REFRESH_WAIT: Duration = Duration::from_millis(500);
 /// How long old addresses serve again after no new ones were found.
 const REFRESH_AGAIN_AFTER: Duration = Duration::from_secs(300);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Shared by all transports of a configuration.
 #[derive(Clone)]
@@ -79,40 +83,56 @@ struct Resolved {
     expires: Instant,
 }
 
-fn store(resolved: &watch::Sender<Option<Resolved>>, addresses: Vec<IpAddr>, ttl: u32) {
-    let expires = Instant::now() + Duration::from_secs(ttl.clamp(300, 86_400).into());
-    resolved.send_replace(Some(Resolved { addresses, expires }));
+/// What a lookup ended with, for everyone who waits for it; `None` while it runs.
+type LookedUp = Option<Result<Vec<IpAddr>, TransportError>>;
+
+/// What the bootstrap servers have told about an upstream.
+#[derive(Default)]
+struct Known {
+    resolved: Option<Resolved>,
+    /// The lookup that runs, or the last one.
+    lookup: Option<watch::Receiver<LookedUp>>,
 }
 
-/// Asks the bootstrap servers in turn. The answer is only a hint: TLS still
-/// proves that the server is the right one.
+impl Known {
+    fn store(&mut self, addresses: Vec<IpAddr>, ttl: u32) {
+        let expires = Instant::now() + Duration::from_secs(ttl.clamp(300, 86_400).into());
+        self.resolved = Some(Resolved { addresses, expires });
+    }
+}
+
+/// Asks the bootstrap servers, each next one while the ones before may still
+/// answer, so that silent ones do not use up the time of a query. The answer is
+/// only a hint: TLS still proves that the server is the right one.
 async fn bootstrap(host: &str, servers: &[SocketAddr]) -> Result<(Vec<IpAddr>, u32), TransportError> {
     let name: Name = host.parse().map_err(|e| TransportError::new("bootstrap", e))?;
     let limits = TtlLimits { min: 0, max: 86_400, negative: 60 };
-    let ask = |server: SocketAddr, qtype: u16| async move {
-        let query = Query::new(name, qtype);
-        let raw = timeout(BOOTSTRAP_TIMEOUT, udp::exchange_with(&[server], &query)).await.ok()?.ok()?;
-        Answer::parse(&raw, &query, limits).ok()
-    };
-    for &server in servers {
-        let (v4, v6) = tokio::join!(ask(server, qtype::A), ask(server, qtype::AAAA));
+    let found = staggered(servers, move |server| async move {
+        let ask = |qtype: u16| async move {
+            let query = Query::new(name, qtype);
+            let raw = timeout(BOOTSTRAP_TIMEOUT, udp::exchange_with(&[server], &query)).await.ok()?.ok()?;
+            Answer::parse(&raw, &query, limits).ok()
+        };
+        let (v4, v6) = tokio::join!(ask(qtype::A), ask(qtype::AAAA));
         let ttl = [&v4, &v6].into_iter().flatten().filter(|a| a.ttl > 0).map(|a| a.ttl).min().unwrap_or(0);
         let addresses: Vec<_> = [v4, v6].into_iter().flatten().flat_map(|a| a.addresses()).collect();
-        if !addresses.is_empty() {
-            return Ok((addresses, ttl));
+        if addresses.is_empty() {
+            return Err(TransportError("no address".into()));
         }
-    }
-    Err(TransportError(format!("bootstrap found no address for {host:?}")))
+        Ok((addresses, ttl))
+    });
+    found.await.map_err(|_| TransportError(format!("bootstrap found no address for {host:?}")))
 }
 
 /// Finds the addresses of an upstream and connects to them.
 pub struct Connector {
     pub url: UpstreamUrl,
     pinned: Vec<IpAddr>,
-    /// Shared with the lookup in the background, which announces its result.
-    resolved: Arc<watch::Sender<Option<Resolved>>>,
-    /// At most one lookup, which ends when the upstream is removed.
-    refresh: Mutex<JoinSet<()>>,
+    /// Shared with the lookup in the background.
+    known: Arc<Mutex<Known>>,
+    /// Holds that lookup, which goes on when a query that waits for it is
+    /// dropped, and ends when the upstream is removed.
+    lookups: Mutex<JoinSet<()>>,
     /// Microseconds that the last handshake took; 0 before the first.
     handshake_us: AtomicU32,
     resources: Resources,
@@ -127,8 +147,8 @@ impl Connector {
         Self {
             url,
             pinned,
-            resolved: Arc::default(),
-            refresh: Mutex::default(),
+            known: Arc::default(),
+            lookups: Mutex::default(),
             handshake_us: AtomicU32::new(0),
             resources,
         }
@@ -167,57 +187,64 @@ impl Connector {
         if !self.pinned.is_empty() {
             return Ok(with_port(&self.pinned));
         }
-        let known = match &*self.resolved.borrow() {
-            Some(r) if r.expires > Instant::now() => return Ok(with_port(&r.addresses)),
-            known => known.is_some(),
+        let (mut lookup, old) = {
+            let mut known = lock(&self.known);
+            let old = match &known.resolved {
+                Some(r) if r.expires > Instant::now() => return Ok(with_port(&r.addresses)),
+                old => old.as_ref().map(|r| r.addresses.clone()),
+            };
+            (self.join_lookup(&mut known), old)
         };
         // Rare, and large: every waiting query would reserve the space.
-        if known {
+        let found = Box::pin(async move { lookup.wait_for(Option::is_some).await.ok()?.clone() });
+        match old {
             // Addresses of DNS providers rarely change, so old ones do after a
             // short wait. The lookup goes on and its result serves later.
-            return Ok(with_port(&Box::pin(self.refreshed()).await));
+            Some(old) => {
+                let new = timeout(REFRESH_WAIT, found).await.ok().flatten().and_then(Result::ok);
+                Ok(with_port(&new.unwrap_or(old)))
+            }
+            None => {
+                let ended = || Err(TransportError("bootstrap ended without a result".into()));
+                Ok(with_port(&found.await.unwrap_or_else(ended)?))
+            }
         }
-        let (addresses, ttl) = Box::pin(bootstrap(&self.url.host, &self.resources.bootstrap)).await?;
-        let found = with_port(&addresses);
-        store(&self.resolved, addresses, ttl);
-        Ok(found)
     }
 
-    /// The addresses after a lookup in the background, or the expired ones when
-    /// it takes long.
-    async fn refreshed(&self) -> Vec<IpAddr> {
-        let mut changes = self.resolved.subscribe();
-        // Another lookup may have ended just before.
-        let is_expired = changes.borrow().as_ref().is_none_or(|r| r.expires <= Instant::now());
-        if is_expired {
-            self.start_refresh();
-            let _ = timeout(REFRESH_WAIT, changes.changed()).await;
+    /// The lookup in the background that runs now, or a new one.
+    fn join_lookup(&self, known: &mut Known) -> watch::Receiver<LookedUp> {
+        // One whose sender is gone without a result was ended by a defect.
+        if let Some(running) = &known.lookup
+            && running.borrow().is_none()
+            && running.has_changed().is_ok()
+        {
+            return running.clone();
         }
-        changes.borrow().as_ref().map(|r| r.addresses.clone()).unwrap_or_default()
-    }
-
-    fn start_refresh(&self) {
-        let mut refresh = self.refresh.lock().unwrap_or_else(PoisonError::into_inner);
-        while refresh.try_join_next().is_some() {}
-        if !refresh.is_empty() {
-            return;
-        }
+        let (result, lookup) = watch::channel(None);
+        known.lookup = Some(lookup.clone());
         // It holds nothing of the upstream but what it writes to.
         let (host, servers) = (self.url.host.clone(), self.resources.bootstrap.clone());
-        let resolved = self.resolved.clone();
-        refresh.spawn(async move {
-            match bootstrap(&host, &servers).await {
-                Ok((addresses, ttl)) => store(&resolved, addresses, ttl),
-                // The old ones beat none, unless newer ones arrived meanwhile.
-                Err(_) => {
-                    resolved.send_if_modified(|known| {
+        let known = self.known.clone();
+        let mut lookups = lock(&self.lookups);
+        while lookups.try_join_next().is_some() {}
+        lookups.spawn(async move {
+            let found = bootstrap(&host, &servers).await;
+            {
+                let mut known = lock(&known);
+                match &found {
+                    Ok((addresses, ttl)) => known.store(addresses.clone(), *ttl),
+                    // The old ones beat none, unless newer ones arrived meanwhile.
+                    Err(_) => {
                         let now = Instant::now();
-                        let expired = known.as_mut().filter(|r| r.expires <= now);
-                        expired.map(|r| r.expires = now + REFRESH_AGAIN_AFTER).is_some()
-                    });
+                        if let Some(old) = known.resolved.as_mut().filter(|r| r.expires <= now) {
+                            old.expires = now + REFRESH_AGAIN_AFTER;
+                        }
+                    }
                 }
             }
+            result.send_replace(Some(found.map(|(addresses, _)| addresses)));
         });
+        lookup
     }
 
     pub fn server_name(&self) -> Result<ServerName<'static>, TransportError> {
@@ -324,7 +351,13 @@ mod tests {
 
     fn set_known(connector: &Connector, address: [u8; 4], lifetime: Duration) {
         let resolved = Resolved { addresses: vec![address.into()], expires: Instant::now() + lifetime };
-        connector.resolved.send_replace(Some(resolved));
+        lock(&connector.known).resolved = Some(resolved);
+    }
+
+    /// A connector that has not looked up its address yet.
+    fn unknown(bootstrap: Vec<SocketAddr>) -> Connector {
+        let resources = Resources::new(bootstrap, RootCertStore::empty());
+        Connector::new("https://dns.example/".parse().unwrap(), vec![], &resources)
     }
 
     /// The address that a connection would go to, and how long it waited.
@@ -431,13 +464,52 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn one_lookup_serves_all_connections_and_ends_with_the_upstream() {
-        let servers = [SilentServer::new(), SilentServer::new()];
+        // More than are asked in the time that the connections wait.
+        let servers = [(); 4].map(|()| SilentServer::new());
         let connector = expired(servers.iter().map(SilentServer::address).collect());
         tokio::join!(address(&connector), address(&connector));
         assert_eq!(servers[0].received(), 2, "queries, one for A and one for AAAA");
         drop(connector);
         tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(servers[1].received(), 0, "queries for an upstream that was removed");
+        assert_eq!(servers[3].received(), 0, "queries for an upstream that was removed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_lookup_goes_on_when_a_query_is_dropped() {
+        let connector = unknown(vec![slow_server(Duration::from_millis(800)).await]);
+        let patience = Duration::from_millis(250);
+        let mut dropped = 0;
+        while timeout(patience, connector.addresses()).await.is_err() {
+            dropped += 1;
+            assert!(dropped < 10, "{dropped} queries of {patience:?} found no address: each started over");
+        }
+        assert_eq!(address(&connector).await, ([192, 0, 2, 2].into(), Duration::ZERO));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_bootstrap_servers_do_not_use_up_the_time_of_the_next() {
+        let silent = [SilentServer::new(), SilentServer::new()];
+        let mut servers: Vec<_> = silent.iter().map(SilentServer::address).collect();
+        servers.push(slow_server(Duration::from_millis(10)).await);
+        let connector = unknown(servers);
+        let (found, waited) = address(&connector).await;
+        assert_eq!(found, IpAddr::from([192, 0, 2, 2]));
+        assert!(waited < Duration::from_secs(1), "waited {waited:?} | expected: less than 1 s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_first_lookup_tells_all_who_wait_and_the_next_one_asks_again() {
+        let server = SilentServer::new();
+        let connector = unknown(vec![server.address()]);
+        let expected = "bootstrap found no address for \"dns.example\"";
+        let (first, second) = tokio::join!(connector.addresses(), connector.addresses());
+        for result in [first, second] {
+            assert_eq!(result.map_err(|e| e.0), Err(expected.to_owned()));
+        }
+        let asked = server.received();
+        assert!((2..=4).contains(&asked), "{asked} datagrams | expected: A and AAAA of one lookup");
+        assert!(connector.addresses().await.is_err());
+        assert!(server.received() > 0, "no new lookup after a failure");
     }
 
     #[tokio::test(start_paused = true)]

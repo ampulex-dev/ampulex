@@ -41,10 +41,11 @@ fn dns_files(config: &Config) -> Files<'_> {
     if own.cert.is_empty() { panel_files(&config.panel) } else { Files { cert: &own.cert, key: &own.key } }
 }
 
-/// When the files of the configured certificate and key were written.
+/// When the files of the configured certificate and key were written. For the
+/// self-signed one, only the first is there: when it was made.
 pub type Written = [Option<SystemTime>; 2];
 
-pub fn written(files: Files<'_>) -> Written {
+fn written(files: Files<'_>) -> Written {
     [files.cert, files.key].map(|path| fs::metadata(path).and_then(|file| file.modified()).ok())
 }
 
@@ -56,21 +57,23 @@ pub fn kept_panel_problem(error: &str) -> String {
 }
 
 /// Loads a configured certificate again if its files are not as `loaded`, for
-/// example after an ACME client renewed it. Until it loads, every call tries.
-/// `problem` says why it is not in use, starting with `kept`.
+/// example after an ACME client renewed it, and the self-signed one when it is
+/// not fresh any more. Until it loads, every call tries. `problem` says why it
+/// is not in use, starting with `kept`.
 fn renewed<T>(
     files: Files<'_>,
     loaded: &mut Written,
     problem: &mut Option<String>,
     kept: &str,
-    load: impl FnOnce() -> Result<T, String>,
+    load: impl FnOnce() -> Result<(T, Written), String>,
 ) -> Option<T> {
     if files.cert.is_empty() {
-        return None;
-    }
-    // Read first, so that a change while loading is seen next time.
-    let found = written(files);
-    if found == *loaded {
+        if loaded[0].is_some_and(|made| is_fresh(made, SystemTime::now())) {
+            return None;
+        }
+    } else if let found = written(files)
+        && found == *loaded
+    {
         // A restored original has its old time. Without any times, as after
         // the self-signed fallback, the files are still missing.
         if found != Written::default() {
@@ -79,8 +82,8 @@ fn renewed<T>(
         return None;
     }
     match load() {
-        Ok(certificate) => {
-            *loaded = found;
+        Ok((certificate, written)) => {
+            *loaded = written;
             *problem = None;
             Some(certificate)
         }
@@ -110,21 +113,33 @@ pub fn renewed_panel(
     renewed(panel_files(config), loaded, problem, KEPT_PANEL, load)
 }
 
-pub fn panel_acceptor(config: &PanelConfig, data: &Path, name: &str) -> Result<TlsAcceptor, String> {
-    let mut server = server(panel_files(config), data, &config.hosts, name)?;
+pub fn panel_acceptor(
+    config: &PanelConfig,
+    data: &Path,
+    name: &str,
+) -> Result<(TlsAcceptor, Written), String> {
+    let (mut server, written) = server(panel_files(config), data, &config.hosts, name)?;
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
     server.session_storage = rustls::server::ServerSessionMemoryCache::new(64);
-    Ok(TlsAcceptor::from(Arc::new(server)))
+    Ok((TlsAcceptor::from(Arc::new(server)), written))
 }
 
 /// A TLS server with the certificate in `files`, or with the self-signed one
 /// for these host names.
-fn server(files: Files<'_>, data: &Path, hosts: &[String], name: &str) -> Result<ServerConfig, String> {
+fn server(
+    files: Files<'_>,
+    data: &Path,
+    hosts: &[String],
+    name: &str,
+) -> Result<(ServerConfig, Written), String> {
     if files.cert.is_empty() {
-        return self_signed(data, hosts, name);
+        let (server, made) = self_signed(data, hosts, name)?;
+        return Ok((server, [Some(made), None]));
     }
+    // Read first, so that a change while loading is seen by the hourly check.
+    let written = written(files);
     let read = |path: &str| fs::read(path).map_err(|e| format!("cannot read {path}: {e}"));
-    build(&read(files.cert)?, &read(files.key)?)
+    Ok((build(&read(files.cert)?, &read(files.key)?)?, written))
 }
 
 fn build(cert: &[u8], key: &[u8]) -> Result<ServerConfig, String> {
@@ -144,18 +159,23 @@ fn build(cert: &[u8], key: &[u8]) -> Result<ServerConfig, String> {
 /// Before the Unix seconds at which the self-signed certificate was made.
 const MADE: &str = "made: ";
 
-/// Whether a self-signed certificate is far from its end. `text` starts with
-/// its date. One from the future was made with a wrong clock.
-fn is_fresh(text: &[u8], now: OffsetDateTime) -> bool {
-    let line = text.split(|byte| *byte == b'\n').next().and_then(|line| std::str::from_utf8(line).ok());
-    let made = line.and_then(|line| line.strip_prefix(MADE)?.parse().ok());
-    let made = made.and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());
-    made.is_some_and(|made| made <= now && now < made + (LIFETIME - RENEW_BEFORE))
+/// The date at the start of a self-signed certificate.
+fn date_of(text: &[u8]) -> Option<SystemTime> {
+    let line = std::str::from_utf8(text.split(|byte| *byte == b'\n').next()?).ok()?;
+    let seconds = line.strip_prefix(MADE)?.parse().ok()?;
+    Some(OffsetDateTime::from_unix_timestamp(seconds).ok()?.into())
+}
+
+/// Whether a self-signed certificate made at that time is far from its end.
+/// One from the future was made with a wrong clock.
+fn is_fresh(made: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(made).is_ok_and(|age| age < LIFETIME - RENEW_BEFORE)
 }
 
 /// Loads the generated certificate, or makes a new one when it is missing,
-/// damaged, close to its end, or lacks a configured host name.
-fn self_signed(data: &Path, hosts: &[String], name: &str) -> Result<ServerConfig, String> {
+/// damaged, close to its end, or lacks a configured host name. Also returns
+/// when it was made.
+fn self_signed(data: &Path, hosts: &[String], name: &str) -> Result<(ServerConfig, SystemTime), String> {
     // Names, date, key and certificate share one file, so they always fit
     // together. The time of the file would be new after a copy.
     let path = data.join("panel-tls.pem");
@@ -165,10 +185,10 @@ fn self_signed(data: &Path, hosts: &[String], name: &str) -> Result<ServerConfig
     let now = OffsetDateTime::now_utc();
     if let Ok(pem) = fs::read(&path)
         && let Some(rest) = pem.strip_prefix(header.as_bytes())
-        && is_fresh(rest, now)
+        && let Some(made) = date_of(rest).filter(|made| is_fresh(*made, now.into()))
         && let Ok(server) = build(&pem, &pem)
     {
-        return Ok(server);
+        return Ok((server, made));
     }
     let failed = |e: rcgen::Error| format!("cannot create the certificate: {e}");
     let key = rcgen::KeyPair::generate().map_err(failed)?;
@@ -183,7 +203,7 @@ fn self_signed(data: &Path, hosts: &[String], name: &str) -> Result<ServerConfig
         // TLS works anyway; browsers only ask again after a restart.
         eprintln!("ampulexd: cannot write {}: {error}", path.display());
     }
-    build(pem.as_bytes(), pem.as_bytes())
+    Ok((build(pem.as_bytes(), pem.as_bytes())?, now.into()))
 }
 
 /// The certificate of the DNS over TLS and HTTPS listeners.
@@ -213,10 +233,7 @@ impl Encrypted {
         if !encrypted.tls && !encrypted.https {
             return Ok(Prepared::Off);
         }
-        let files = dns_files(config);
-        // Read first, so that a change while loading is seen by the hourly check.
-        let written = written(files);
-        let server = server(files, data, &config.panel.hosts, &config.server.name)?;
+        let (server, written) = server(dns_files(config), data, &config.panel.hosts, &config.server.name)?;
         Ok(Prepared::Loaded(Box::new(server), written))
     }
 
@@ -275,7 +292,7 @@ impl Encrypted {
         Ok(())
     }
 
-    /// Takes a certificate that was renewed on disk.
+    /// Takes a certificate that was renewed on disk, or renews the generated one.
     pub fn renew(&self, config: &Config, data: &Path) {
         let encrypted = &config.dns.encrypted;
         if !encrypted.tls && !encrypted.https {
@@ -479,6 +496,42 @@ mod tests {
         encrypted.renew(&config, &data);
         assert!(shows(&encrypted, &late));
         assert_eq!(encrypted.problem(), None);
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    /// A daemon can run for longer than its certificate lasts, and a device
+    /// without a battery for its clock can start in the past.
+    #[test]
+    fn the_generated_certificate_is_renewed_while_the_daemon_runs() {
+        let data = directory("panel-long-run");
+        let path = data.join("panel-tls.pem");
+        let mut config = Config::default();
+        config.dns.encrypted.tls = true;
+        let encrypted = Encrypted::default();
+        encrypted.start(&config, &data).unwrap();
+        let (_, mut loaded) = panel_acceptor(&config.panel, &data, "Ampulex").unwrap();
+        let first = fs::read(&path).unwrap();
+        let renew = |loaded: &mut Written| {
+            encrypted.renew(&config, &data);
+            renewed_panel(&config.panel, &data, "Ampulex", loaded, &mut None).is_some()
+        };
+        assert!(!renew(&mut loaded), "renewed a new certificate");
+        assert_eq!(fs::read(&path).unwrap(), first);
+
+        // As if both had loaded it long ago.
+        let long_ago = [Some(SystemTime::now() - Duration::from_secs(791 * 86_400)), None];
+        loaded = long_ago;
+        *encrypted.written.lock().unwrap() = long_ago;
+        let text = String::from_utf8(first.clone()).unwrap();
+        let (start, rest) = text.split_once(MADE).expect("the date");
+        let (_, rest) = rest.split_once('\n').unwrap();
+        let made = OffsetDateTime::now_utc().unix_timestamp() - 791 * 86_400;
+        fs::write(&path, format!("{start}{MADE}{made}\n{rest}")).unwrap();
+        assert!(renew(&mut loaded), "the panel | expected: a certificate that lasts");
+        let second = fs::read(&path).unwrap();
+        assert!(second != first && shows(&encrypted, &second), "encrypted DNS | expected: the same new one");
+        assert!(!renew(&mut loaded), "renewed it twice");
+        assert_eq!(fs::read(&path).unwrap(), second);
         fs::remove_dir_all(data).unwrap();
     }
 

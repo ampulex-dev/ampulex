@@ -54,12 +54,46 @@ export const slug = (text: string) =>
 export function uniqueId(name: string, taken: string[]): string {
   const base = slug(name) || 'item';
   let id = base;
-  for (let n = 2; taken.includes(id) || id === 'custom'; n++) id = `${base}-${n}`;
+  // Ids of lists have to differ in more than case.
+  const used = new Set(taken.map((t) => t.toLowerCase()));
+  for (let n = 2; used.has(id) || id === 'custom'; n++) id = `${base}-${n}`;
   return id;
 }
 
 const currentLists = () => store.value<ListConfig[]>('filter.list');
 const setLists = (next: ListConfig[]) => store.set('filter.list', next);
+const currentPolicies = () => store.value<PolicyConfig[]>('policy');
+
+/** Whether a list other than the one at `index` has this id, so that it is not clear which is meant. */
+const sharedId = (id: string, index: number) => currentLists().some((l, n) => n !== index && l.id === id);
+
+/** Changes the lists of every policy that names `id`: to `next`, or without it. */
+function changePolicyLists(id: string, next: string | null) {
+  const policies = currentPolicies();
+  if (!policies.some((p) => p.lists.includes(id))) return;
+  store.set(
+    'policy',
+    policies.map((policy) => {
+      if (!policy.lists.includes(id)) return policy;
+      const lists = policy.lists.flatMap((l) => (l !== id ? [l] : next === null ? [] : [next]));
+      return { ...policy, lists: [...new Set(lists)] };
+    }),
+  );
+}
+
+/** Removes a list, also from the policies that use it, or the daemon would refuse to save. */
+function removeList(index: number) {
+  const id = currentLists()[index]?.id ?? '';
+  if (!sharedId(id, index)) {
+    // A policy without lists uses all of them, which may be more than was meant.
+    const widened = currentPolicies().filter((p) => p.lists.length === 1 && p.lists[0] === id);
+    const names = widened.map((p) => p.name).join(', ');
+    const question = `This is the only list of: ${names}. Without it, all lists apply there. Remove it?`;
+    if (widened.length > 0 && !window.confirm(question)) return;
+    changePolicyLists(id, null);
+  }
+  setLists(currentLists().filter((_, n) => n !== index));
+}
 
 export function Filters() {
   return (
@@ -190,7 +224,11 @@ function ListItem({ index, statuses }: { index: number; statuses: ListStatus[] |
   if (!list) return null;
   const status = statuses?.find((s) => s.id === list.id && s.url === list.url);
   const path = `filter.list.${index}`;
-  const remove = () => setLists(currentLists().filter((_, n) => n !== index));
+  // Done when the typing is, or each character would be another id.
+  const rename = (before: string, after: string) => {
+    // Onto the id of another list, the two could not be told apart again.
+    if (!sharedId(before, index) && !sharedId(after, index)) changePolicyLists(before, after);
+  };
   const state = () => {
     if (!list.enabled) return <Badge kind="plain">Off</Badge>;
     if (status?.error) return <Badge kind="bad">Not updated</Badge>;
@@ -228,13 +266,14 @@ function ListItem({ index, statuses }: { index: number; statuses: ListStatus[] |
               ['allow', 'Allow its domains'],
             ]}
           />
-          <Text path={`${path}.id`} label="Id" help="Shown as the reason for a block." />
+          <Text path={`${path}.id`} label="Id" help="Shown as the reason for a block." onCommit={rename} />
         </div>
         <div class="actions">
-          <Action run={() => post('/lists/update', { id: list.id })} disabled={!status}>
+          {/* The key drops an error of the list that was here before. */}
+          <Action key={list.url} run={() => post('/lists/update', { id: list.id })} disabled={!status}>
             Update now
           </Action>
-          <button type="button" class="danger" onClick={remove}>
+          <button type="button" class="danger" onClick={() => removeList(index)}>
             Remove
           </button>
         </div>
@@ -321,6 +360,19 @@ function Policy({ index }: { index: number }) {
                   {name}
                 </Chip>
               ))}
+              {/* From a file edited by hand; the daemon refuses to save it. */}
+              {policy.lists
+                .filter((id) => !lists.some(([known]) => known === id))
+                .map((id) => (
+                  <Chip
+                    key={id}
+                    on
+                    title="No list has this id. Press to remove it."
+                    onClick={() => toggle(id)}
+                  >
+                    {id} (no such list)
+                  </Chip>
+                ))}
             </div>
           </fieldset>
           <Lines path={`${path}.block`} label="Always block" placeholder="games.example.com" />

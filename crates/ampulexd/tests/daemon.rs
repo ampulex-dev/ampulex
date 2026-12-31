@@ -696,6 +696,63 @@ fn encrypted_dns_is_turned_on_and_off_without_a_restart() {
     assert!(!listeners().contains("DNS (TLS)"), "{}", listeners());
 }
 
+/// Another program has the port of DNS over TLS when the daemon starts.
+#[test]
+fn a_service_that_cannot_listen_does_not_block_other_changes() {
+    let upstream = FakeUpstream::start();
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = taken.local_addr().unwrap().port();
+    let daemon = Daemon::start(&upstream, &format!("[dns.encrypted]\ntls = true\ntls_port = {tls_port}\n"));
+
+    let reply = save(&daemon, daemon.panel, |config| config["filter"]["rules"] = json!(["||own.example^"]));
+    assert_eq!(reply.status, 200, "an unrelated change: {}", reply.body);
+    let warnings = reply.json()["warnings"].to_string();
+    assert!(warnings.contains("DNS (TLS) cannot listen on"), "{warnings}");
+    assert_eq!(daemon.resolve("own.example"), "0.0.0.0");
+
+    drop(taken);
+    let reply =
+        save(&daemon, daemon.panel, |config| config["dns"]["encrypted"]["tls_port"] = json!(free_port()));
+    assert_eq!((reply.status, &reply.json()["warnings"]), (200, &json!([])), "{}", reply.body);
+    // Now it works, so a change that ends it is refused.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let reply = save(&daemon, daemon.panel, |config| config["dns"]["encrypted"]["tls_port"] = json!(port));
+    assert_eq!(reply.status, 422, "{}", reply.body);
+}
+
+#[test]
+fn a_bind_setting_without_an_address_is_reported() {
+    let upstream = FakeUpstream::start();
+    let mut daemon = Daemon::start(&upstream, "");
+    // The panel would be gone, and with it the way to put this right.
+    for section in ["panel", "dns"] {
+        let reply = save(&daemon, daemon.panel, |config| config[section]["bind"] = json!(["if:br-lna"]));
+        let issue = reply.json()["issues"][0].clone();
+        assert_eq!(
+            (reply.status, &issue["path"]),
+            (422, &json!(format!("{section}.bind"))),
+            "{}",
+            reply.body
+        );
+        assert!(issue["message"].to_string().contains("if:br-lna: no matching address"), "{issue}");
+    }
+    assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
+
+    // At the start the interface may only be late, so the daemon waits for it.
+    daemon.kill();
+    let text = daemon.config_text().replacen("bind = [\"127.0.0.1\"]", "bind = [\"if:br-lna\"]", 1);
+    fs::write(daemon.directory.join("ampulex.toml"), text).unwrap();
+    daemon.start_again();
+    let status = daemon.api("GET", "/status", None).json();
+    let dns = &status["listeners"][0];
+    assert_eq!((&dns["service"], &dns["address"]), (&json!("DNS (UDP)"), &json!("if:br-lna")), "{status}");
+    assert!(dns["error"].to_string().contains("no matching address"), "{dns}");
+    let reply = save(&daemon, daemon.panel, |config| config["dns"]["bind"] = json!(["127.0.0.1"]));
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
+}
+
 /// Saves a changed configuration through the panel on `port`.
 fn save(daemon: &Daemon, port: u16, change: impl FnOnce(&mut Value)) -> Reply {
     let bearer = format!("Bearer {}", daemon.token);
