@@ -523,6 +523,8 @@ impl Resolver {
         let previous = self.settings.load_full();
         let upstreams = Upstreams::new(&config.dns, resources, Some(&previous.upstreams))?;
         self.settings.store(Arc::new(Settings::new(config, upstreams)));
+        // Those that could not be reached may be gone.
+        *self.outage.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.cache.resize(config.limits.dns_cache.as_usize());
         // Routes and TTL limits shape what is stored, so answers that the old
         // settings still bring must not get in either.
@@ -946,12 +948,16 @@ impl Resolver {
             if pool == 0 {
                 let is_unreachable = matches!(result, Err(ResolveError::Exhausted));
                 let mut outage = guard.resolver.outage.lock().unwrap_or_else(PoisonError::into_inner);
-                if !is_unreachable {
-                    guard.resolver.replies.fetch_add(1, Ordering::Relaxed);
-                    *outage = None;
-                } else if guard.resolver.replies.load(Ordering::Relaxed) == replies {
-                    // Otherwise only this name got no reply, not the network.
-                    *outage = Some(tokio::time::Instant::now());
+                // Replaced settings tell nothing about the upstreams of the new
+                // ones. Asked under the lock, after which `configure` clears.
+                if Arc::ptr_eq(&settings, &guard.resolver.settings.load()) {
+                    if !is_unreachable {
+                        guard.resolver.replies.fetch_add(1, Ordering::Relaxed);
+                        *outage = None;
+                    } else if guard.resolver.replies.load(Ordering::Relaxed) == replies {
+                        // Otherwise only this name got no reply, not the network.
+                        *outage = Some(tokio::time::Instant::now());
+                    }
                 }
             }
             let has_failed = match &result {
@@ -2360,6 +2366,40 @@ mod tests {
         assert!(!missed(&bench.resolver).await, "asked for this machine");
         bench.ask("two.example.com", qtype::A).await;
         assert!(missed(&bench.resolver).await, "expected: a new table for an unknown client");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_resolution_neither_marks_nor_ends_an_outage_of_new_settings() {
+        for old_reply in [false, true] {
+            let bench = bench(|_| {});
+            let answers = Behavior::Reply { after_ms: 100 };
+            bench.main.set(if old_reply { answers } else { Behavior::Silent });
+            let old = bench.begin("one.com");
+            // As `configure` does it, here with another upstream.
+            let new = FakeServer::new(3, Behavior::Reply { after_ms: 500 });
+            let upstreams = pools(&[(Strategy::Strict, &[&new], None)]);
+            bench.resolver.settings.store(Arc::new(Settings::new(&Config::default(), upstreams)));
+            bench.resolver.flush_cache();
+            let noted = old_reply.then(tokio::time::Instant::now);
+            *bench.resolver.outage.lock().unwrap() = noted;
+            bench.finish(old).await;
+            let outage = *bench.resolver.outage.lock().unwrap();
+            assert_eq!(outage, noted, "after an old resolution with a reply: {old_reply}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_settings_start_without_an_outage() {
+        let bench = bench(|_| {});
+        bench.main.set(Behavior::Silent);
+        assert_eq!(bench.ask("one.com", qtype::A).await.code, rcode::SERVFAIL);
+        let resources = Resources::new(vec![], rustls::RootCertStore::empty());
+        bench.resolver.configure(&Config::default(), &resources).unwrap();
+        // Its upstreams are on the internet, so a fake takes their place.
+        let new = FakeServer::new(3, Behavior::Reply { after_ms: 500 });
+        let upstreams = pools(&[(Strategy::Strict, &[&new], None)]);
+        bench.resolver.settings.store(Arc::new(Settings::new(&Config::default(), upstreams)));
+        assert_eq!(bench.address("two.com").await, "10.0.0.3", "a slower upstream than the outage allows");
     }
 
     #[tokio::test(start_paused = true)]
