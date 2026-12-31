@@ -41,7 +41,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
-      - run: cargo clippy -p ampulexd --no-default-features --all-targets --locked
+      - run: cargo clippy -p ampulexd -p ampulex-dns --no-default-features --all-targets --locked
       - name: The API description matches the Rust types
         run: |
           cargo run -q -p ampulex-protocol --example openapi --features openapi > openapi.json

@@ -1,9 +1,6 @@
 use super::*;
 use crate::{
-    server::{
-        TCP_PIPELINE,
-        tests::{resolver, resolver_with},
-    },
+    server::tests::{resolver, resolver_with},
     wire::{Answer, Query, TtlLimits, qtype},
 };
 use rustls::{
@@ -462,7 +459,7 @@ mod https {
     async fn a_connection_has_a_limit_of_streams() {
         let (sender, _server) = client_with_window(resolver(unused()), 0).await;
         get(&sender, "nas.lan").await.unwrap();
-        assert_eq!(sender.current_max_send_streams(), TCP_PIPELINE);
+        assert_eq!(sender.current_max_send_streams(), crate::server::TCP_PIPELINE);
     }
 
     #[tokio::test(start_paused = true)]
