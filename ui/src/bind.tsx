@@ -3,7 +3,7 @@ import { useEffect, useId, useState } from 'preact/hooks';
 import type { Interface } from './api.gen.ts';
 import { get, whileVisible } from './api.ts';
 import { describedBy, noteBelow } from './fields.tsx';
-import { store, useStore } from './store.ts';
+import { same, store, useStore } from './store.ts';
 import { Chip } from './ui.tsx';
 
 const CHOICES: [value: string, label: string, help: string][] = [
@@ -44,7 +44,7 @@ function askForInterfaces() {
   asking = true;
   get<Interface[]>('/interfaces')
     .then((found) => {
-      if (JSON.stringify(found) === JSON.stringify(known)) return;
+      if (same(found, known)) return;
       known = found;
       for (const reader of readers) reader(found);
     })

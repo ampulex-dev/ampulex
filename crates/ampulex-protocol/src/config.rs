@@ -678,6 +678,12 @@ impl Issues {
             self.add(path, message);
         }
     }
+    /// Checks each entry of a list.
+    fn check_each<T>(&mut self, path: &str, entries: &[String], check: impl Fn(&str) -> Result<T, String>) {
+        for (n, entry) in entries.iter().enumerate() {
+            self.check(format!("{path}.{n}"), check(entry));
+        }
+    }
     fn at_least<T: PartialOrd + std::fmt::Display>(&mut self, path: &str, value: T, minimum: T) {
         if value < minimum {
             self.add(path, format!("invalid value: {value} | expected: at least {minimum}"));
@@ -792,17 +798,13 @@ impl Config {
             ("proxy", &self.proxy.bind, self.proxy.enabled),
             ("enroll", &self.enroll.bind, self.proxy.enabled && self.enroll.enabled),
         ] {
-            for (n, target) in section.iter().enumerate() {
-                i.check(format!("{path}.bind.{n}"), target.parse::<BindTarget>());
-            }
+            i.check_each(&format!("{path}.bind"), section, str::parse::<BindTarget>);
             if enabled && section.is_empty() {
                 i.add(format!("{path}.bind"), "invalid value: empty | expected: at least one bind target");
             }
         }
         for (path, networks) in [("dns.allow", &self.dns.allow), ("panel.allow", &self.panel.allow)] {
-            for (n, network) in networks.iter().enumerate() {
-                i.check(format!("{path}.{n}"), network.parse::<Network>());
-            }
+            i.check_each(path, networks, str::parse::<Network>);
             if networks.is_empty() {
                 i.add(path, "invalid value: empty | expected: at least one network");
             }
@@ -846,9 +848,7 @@ impl Config {
                 i.add(path, "invalid value: only one of cert and key is set | expected: both or neither");
             }
         }
-        for (n, host) in self.panel.hosts.iter().enumerate() {
-            i.check(format!("panel.hosts.{n}"), host_name(host));
-        }
+        i.check_each("panel.hosts", &self.panel.hosts, host_name);
         for (n, name) in self.log.exclude.iter().enumerate() {
             // Connections of the proxy without a name have the address instead.
             if name.parse::<IpAddr>().is_err() {
@@ -862,9 +862,7 @@ impl Config {
                 "invalid level: inspect | expected: dns or connection; inspection is chosen per device",
             );
         }
-        for (n, host) in self.proxy.exclude.iter().enumerate() {
-            i.check(format!("proxy.exclude.{n}"), host_name(host));
-        }
+        i.check_each("proxy.exclude", &self.proxy.exclude, host_name);
         if self.transparent.enabled {
             if !self.proxy.enabled {
                 i.add(
@@ -892,21 +890,13 @@ impl Config {
 
     fn validate_dns(&self, i: &mut Issues) {
         let dns = &self.dns;
-        for (n, network) in dns.rate_limit_exempt.iter().enumerate() {
-            i.check(format!("dns.rate_limit_exempt.{n}"), network.parse::<Cidr>());
-        }
-        for (n, address) in dns.bootstrap.iter().enumerate() {
-            i.check(format!("dns.bootstrap.{n}"), ip(address));
-        }
+        i.check_each("dns.rate_limit_exempt", &dns.rate_limit_exempt, str::parse::<Cidr>);
+        i.check_each("dns.bootstrap", &dns.bootstrap, ip);
         if !(250..=60_000).contains(&dns.timeout_ms) {
             i.add("dns.timeout_ms", format!("invalid value: {} | expected: 250 to 60000", dns.timeout_ms));
         }
-        for (n, name) in dns.local_names.iter().enumerate() {
-            i.check(format!("dns.local_names.{n}"), host_name(name));
-        }
-        for (n, name) in dns.rebind_exceptions.iter().enumerate() {
-            i.check(format!("dns.rebind_exceptions.{n}"), host_name(name));
-        }
+        i.check_each("dns.local_names", &dns.local_names, host_name);
+        i.check_each("dns.rebind_exceptions", &dns.rebind_exceptions, host_name);
         if dns.cache.min_ttl > dns.cache.max_ttl {
             i.add(
                 "dns.cache.min_ttl",
@@ -916,9 +906,7 @@ impl Config {
                 ),
             );
         }
-        for (n, address) in dns.block.addresses.iter().enumerate() {
-            i.check(format!("dns.block.addresses.{n}"), ip(address));
-        }
+        i.check_each("dns.block.addresses", &dns.block.addresses, ip);
         if dns.block.mode == BlockMode::Address && dns.block.addresses.is_empty() {
             i.add(
                 "dns.block.addresses",

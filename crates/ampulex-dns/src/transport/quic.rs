@@ -7,12 +7,10 @@ use super::{
     silence::{Owed, Silence},
 };
 use crate::wire::{HEADER, MAX_MESSAGE, Query, framed};
+use ampulex_platform::udp::any_port;
 use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::RootCertStore;
-use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Weak},
-};
+use std::sync::{Arc, Weak};
 use tokio::{sync::Mutex, time::timeout};
 
 /// An endpoint, its connection, and what that connection still owes.
@@ -65,12 +63,7 @@ async fn connect(connector: &Connector) -> Result<(Endpoint, Connection), Transp
         let host = connector.url.host.clone();
         async move {
             let failed = |e: &dyn std::fmt::Display| TransportError::new(&format!("QUIC {address}"), e);
-            let local: SocketAddr = if address.is_ipv4() {
-                (Ipv4Addr::UNSPECIFIED, 0).into()
-            } else {
-                (Ipv6Addr::UNSPECIFIED, 0).into()
-            };
-            let mut endpoint = Endpoint::client(local).map_err(|e| failed(&e))?;
+            let mut endpoint = Endpoint::client(any_port(address)).map_err(|e| failed(&e))?;
             endpoint.set_default_client_config(config);
             let connecting = endpoint.connect(address, &host).map_err(|e| failed(&e))?;
             let connection = connecting.await.map_err(|e| failed(&e))?;
@@ -135,7 +128,10 @@ async fn request(connection: &Connection, query: &Query, owed: Owed<'_>) -> Resu
 mod tests {
     use super::*;
     use crate::transport::MAX_SILENCE;
-    use std::time::Duration;
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
 
     /// A server that accepts every connection, and its address.
     fn fake_server(certified: &rcgen::CertifiedKey<rcgen::KeyPair>) -> (Endpoint, SocketAddr) {

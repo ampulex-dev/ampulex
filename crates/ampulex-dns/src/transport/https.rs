@@ -4,7 +4,7 @@ use super::{
     Connector, IDLE, TransportError, reuse_or_open,
     silence::{Owed, Silence},
 };
-use crate::wire::{HEADER, MAX_MESSAGE, Query};
+use crate::wire::{HEADER, MAX_MESSAGE, MEDIA_TYPE, Query};
 use ampulex_protocol::config::UpstreamUrl;
 use bytes::Bytes;
 use h2::client::SendRequest;
@@ -19,8 +19,6 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::Mutex,
 };
-
-const MESSAGE_TYPE: &str = "application/dns-message";
 
 struct Activity {
     silence: Silence,
@@ -84,7 +82,7 @@ impl Shared {
 fn template(url: &UpstreamUrl) -> Result<http::Request<()>, TransportError> {
     let host = if url.host.contains(':') { format!("[{}]", url.host) } else { url.host.clone() };
     let port = if url.port == 443 { String::new() } else { format!(":{}", url.port) };
-    let message_type = http::HeaderValue::from_static(MESSAGE_TYPE);
+    let message_type = http::HeaderValue::from_static(MEDIA_TYPE);
     http::Request::post(format!("https://{host}{port}{}", url.path))
         .header(http::header::CONTENT_TYPE, message_type.clone())
         .header(http::header::ACCEPT, message_type)
@@ -376,7 +374,7 @@ mod tests {
                 assert_eq!((request.method(), request.uri().to_string()), (&http::Method::POST, uri.into()));
                 let headers = request.headers();
                 assert_eq!(headers.len(), 3, "{headers:?}");
-                assert!(headers["content-type"] == MESSAGE_TYPE && headers["accept"] == MESSAGE_TYPE);
+                assert!(headers["content-type"] == MEDIA_TYPE && headers["accept"] == MEDIA_TYPE);
                 assert_eq!(headers["content-length"], length.to_string());
             }
         }

@@ -17,6 +17,7 @@ use ampulex_protocol::api::Reason;
 use ampulex_protocol::{
     api::{Bucket, Counters, Outcome, QueryEntry, QueryPage, Stats},
     config::{Config, LogMode},
+    net::Cidr,
 };
 #[cfg(feature = "proxy")]
 pub use block::ProxyKind;
@@ -26,7 +27,7 @@ use memory::{Minute, Recent};
 use std::{
     collections::{HashMap, HashSet},
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -151,10 +152,7 @@ pub struct Journal {
 
 /// The /24 or /48 network of a client.
 fn network_of(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => Ipv4Addr::from(u32::from(v4) & 0xffff_ff00).into(),
-        IpAddr::V6(v6) => Ipv6Addr::from(u128::from(v6) & !(u128::MAX >> 48)).into(),
-    }
+    Cidr { address: ip, prefix: if ip.is_ipv4() { 24 } else { 48 } }.network().address
 }
 
 impl Journal {

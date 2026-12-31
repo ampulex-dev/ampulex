@@ -4,7 +4,7 @@ import { Lines, Select, Text } from '../fields.tsx';
 import { number, percent } from '../format.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Ago, Card, Details, Empty } from '../ui.tsx';
-import { uniqueId } from './filters.tsx';
+import { DEFAULT_POLICY, uniqueId } from './filters.tsx';
 
 export const LEVELS: [Level, string][] = [
   ['dns', 'DNS only'],
@@ -18,7 +18,7 @@ function addDevice(matches: string[], name: string) {
     id: uniqueId(name, taken),
     name,
     match: matches,
-    policy: 'default',
+    policy: DEFAULT_POLICY,
     level: null,
   });
 }
@@ -72,7 +72,7 @@ function DeviceSummary({ index, seen }: { index: number; seen: SeenDevice[] | nu
 
 function Device({ index, seen, proxy }: { index: number; seen: SeenDevice[] | null; proxy: boolean }) {
   const names = useStoreCopy((s) => [
-    ...new Set(['default', ...s.value<PolicyConfig[]>('policy').map((p) => p.name)]),
+    ...new Set([DEFAULT_POLICY, ...s.value<PolicyConfig[]>('policy').map((p) => p.name)]),
   ]);
   const path = `device.${index}`;
   return (

@@ -66,17 +66,16 @@ impl Cidr {
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.address, canonical(ip)) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix)).unwrap_or(0);
-                u32::from(net) & mask == u32::from(ip) & mask
-            }
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                let mask = u128::MAX.checked_shl(128 - u32::from(self.prefix)).unwrap_or(0);
-                u128::from(net) & mask == u128::from(ip) & mask
-            }
-            _ => false,
-        }
+        Self { address: canonical(ip), ..*self }.network() == self.network()
+    }
+}
+
+/// The addresses that one device can choose from: a whole /64 of IPv6. Limits
+/// for a client count for all of them.
+pub fn household(client: IpAddr) -> IpAddr {
+    match client {
+        IpAddr::V6(_) => Cidr { address: client, prefix: 64 }.network().address,
+        v4 => v4,
     }
 }
 
@@ -451,6 +450,14 @@ mod tests {
         let error = "eth0".parse::<BindTarget>().unwrap_err();
         assert!(error.contains("\"eth0\"") && error.contains("if:<name>"), "{error}");
         assert!("if:".parse::<BindTarget>().is_err());
+    }
+
+    #[test]
+    fn a_household_is_one_address_or_a_64() {
+        for (client, expected) in [("192.168.1.7", "192.168.1.7"), ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::")]
+        {
+            assert_eq!(household(client.parse().unwrap()).to_string(), expected, "household of {client}");
+        }
     }
 
     #[test]

@@ -10,6 +10,8 @@ use std::{
 pub const HEADER: usize = 12;
 /// Largest message with a 16-bit length prefix.
 pub const MAX_MESSAGE: usize = 65_535;
+/// The media type of DNS messages in HTTP (RFC 8484).
+pub const MEDIA_TYPE: &str = "application/dns-message";
 /// EDNS size that avoids IP fragmentation.
 pub const UDP_PAYLOAD: u16 = 1232;
 const MIN_UDP_PAYLOAD: u16 = 512;
@@ -41,6 +43,7 @@ pub mod parameter {
     pub const MANDATORY: u16 = 0;
     pub const ALPN: u16 = 1;
     pub const NO_DEFAULT_ALPN: u16 = 2;
+    pub const IPV4HINT: u16 = 4;
     pub const ECH: u16 = 5;
     pub const IPV6HINT: u16 = 6;
 }
@@ -63,7 +66,7 @@ pub(crate) fn framed(message: &[u8]) -> Vec<u8> {
 }
 
 /// Whether the header says that this is an answer, not a query.
-pub(crate) fn is_response(message: &[u8]) -> bool {
+pub fn is_response(message: &[u8]) -> bool {
     message.get(2).is_some_and(|flags| flags & 0x80 != 0)
 }
 
@@ -633,25 +636,52 @@ pub fn addresses(message: &[u8]) -> Vec<IpAddr> {
         .collect()
 }
 
+/// Where the parameters of an HTTPS or SVCB record begin.
+fn parameters_start(message: &[u8], record: &Record) -> Option<usize> {
+    skip_name(message, record.data + 2).ok().filter(|&at| at <= record.end)
+}
+
+/// The parameters of an HTTPS or SVCB record from `at` on. `None` is one that
+/// does not fit, and the last.
+fn parameters<'a>(
+    message: &'a [u8],
+    record: &Record,
+    mut at: usize,
+) -> impl Iterator<Item = Option<(u16, &'a [u8])>> {
+    let record_end = record.end;
+    std::iter::from_fn(move || {
+        if at >= record_end {
+            return None;
+        }
+        let parameter = (|| {
+            let end = at + 4 + usize::from(u16_at(message, at + 2).ok()?);
+            let value = message.get(at + 4..end).filter(|_| end <= record_end)?;
+            Some((u16_at(message, at).ok()?, value, end))
+        })();
+        at = parameter.map_or(record_end, |(_, _, end)| end);
+        Some(parameter.map(|(key, value, _)| (key, value)))
+    })
+}
+
 /// The addresses that HTTPS and SVCB records suggest, with which a browser can
 /// do without A and AAAA records. Damaged records have none.
 pub fn address_hints(message: &[u8]) -> Vec<IpAddr> {
-    const HINTS: [(u16, usize); 2] = [(4, 4), (6, 16)];
     let mut hints = Vec::new();
     for record in Records::new(message).into_iter().flatten().flatten() {
         if record.section != Section::Answer || !matches!(record.rtype, qtype::HTTPS | qtype::SVCB) {
             continue;
         }
-        let Ok(mut at) = skip_name(message, record.data + 2) else { continue };
-        while let (Ok(key), Ok(length)) = (u16_at(message, at), u16_at(message, at + 2)) {
-            let end = at + 4 + usize::from(length);
-            let Some(value) = message.get(at + 4..end).filter(|_| end <= record.end) else { break };
-            let size = HINTS.iter().find(|(hint, _)| *hint == key).map(|(_, size)| *size);
-            hints.extend(value.chunks_exact(size.unwrap_or(usize::MAX)).filter_map(|bytes| {
-                let v4 = <[u8; 4]>::try_from(bytes).map(IpAddr::from).ok();
-                v4.or_else(|| <[u8; 16]>::try_from(bytes).map(IpAddr::from).ok())
-            }));
-            at = end;
+        let Some(start) = parameters_start(message, &record) else { continue };
+        for (key, value) in parameters(message, &record, start).map_while(|parameter| parameter) {
+            match key {
+                parameter::IPV4HINT => {
+                    hints.extend(value.as_chunks::<4>().0.iter().map(|bytes| IpAddr::from(*bytes)));
+                }
+                parameter::IPV6HINT => {
+                    hints.extend(value.as_chunks::<16>().0.iter().map(|bytes| IpAddr::from(*bytes)));
+                }
+                _ => {}
+            }
         }
     }
     hints
@@ -906,14 +936,11 @@ fn without_http3(protocols: &[u8]) -> Option<Vec<u8>> {
 
 /// The parameters of one record without the unwanted ones. `None` if nothing is
 /// left with which a client could connect.
-fn wanted_parameters(parameters: &[(u16, &[u8])], unwanted: Unwanted, found: &mut bool) -> Option<Vec<u8>> {
+fn wanted_parameters(parameters: &[(u16, &[u8])], unwanted: Unwanted) -> Option<Vec<u8>> {
     let protocols = parameters.iter().find(|(key, _)| unwanted.http3 && *key == parameter::ALPN);
     let protocols = protocols.and_then(|(_, value)| without_http3(value));
     let has_default = !parameters.iter().any(|(key, _)| *key == parameter::NO_DEFAULT_ALPN);
     let only_http3 = protocols.as_ref().is_some_and(Vec::is_empty);
-    if protocols.is_some() {
-        *found = true;
-    }
     if only_http3 && !has_default {
         return None;
     }
@@ -929,10 +956,7 @@ fn wanted_parameters(parameters: &[(u16, &[u8])], unwanted: Unwanted, found: &mu
         // A record is invalid when a mandatory key is missing.
         let mandatory: Vec<u8>;
         let value = match key {
-            _ if is_removed(key) => {
-                *found = true;
-                continue;
-            }
+            _ if is_removed(key) => continue,
             parameter::ALPN => protocols.as_deref().unwrap_or(value),
             parameter::MANDATORY => {
                 let keys = value.as_chunks::<2>().0.iter();
@@ -956,9 +980,6 @@ fn wanted_parameters(parameters: &[(u16, &[u8])], unwanted: Unwanted, found: &mu
 /// Removes what is unwanted from HTTPS and SVCB records, also from the list of
 /// mandatory keys. Returns `None` when there is nothing to remove.
 pub fn strip_parameters(message: &[u8], unwanted: Unwanted) -> Option<Vec<u8>> {
-    let is_service =
-        |r: &Record| r.section == Section::Answer && matches!(r.rtype, qtype::HTTPS | qtype::SVCB);
-    let parameters = |r: &Record| skip_name(message, r.data + 2).ok().filter(|&at| at <= r.end);
     let mut found = false;
     let mut kept = Vec::new();
     for record in Records::new(message).ok()? {
@@ -967,17 +988,13 @@ pub fn strip_parameters(message: &[u8], unwanted: Unwanted) -> Option<Vec<u8>> {
             break;
         }
         let mut data = Vec::new();
-        if is_service(&record) {
-            let mut at = parameters(&record)?;
-            data.extend_from_slice(&message[record.data..at]);
-            let mut all = Vec::new();
-            while at < record.end {
-                let end = at + 4 + usize::from(u16_at(message, at + 2).ok()?);
-                let value = message.get(at + 4..end).filter(|_| end <= record.end)?;
-                all.push((u16_at(message, at).ok()?, value));
-                at = end;
-            }
-            let Some(wanted) = wanted_parameters(&all, unwanted, &mut found) else { continue };
+        if matches!(record.rtype, qtype::HTTPS | qtype::SVCB) {
+            let start = parameters_start(message, &record)?;
+            let all: Vec<_> = parameters(message, &record, start).collect::<Option<_>>()?;
+            let wanted = wanted_parameters(&all, unwanted);
+            found |= wanted.as_deref() != Some(&message[start..record.end]);
+            let Some(wanted) = wanted else { continue };
+            data.extend_from_slice(&message[record.data..start]);
             data.extend_from_slice(&wanted);
         } else if record.rtype == qtype::CNAME {
             copy_name(message, record.data, &mut data).ok()?;
@@ -1516,6 +1533,16 @@ mod tests {
             let parsed = Answer::parse(&raw, &query, LIMITS).map(|answer| answer.has_cname);
             assert_eq!(parsed, Err(WireError::BadName), "{target:?}");
         }
+    }
+
+    #[test]
+    fn a_record_that_ends_too_early_is_not_changed_but_its_hints_count() {
+        let query = query("www.example.com", qtype::HTTPS);
+        // ipv4hint=1.2.3.4, and an ECH parameter that is longer than the record.
+        let data = vec![0, 1, 0, 0, 4, 0, 4, 1, 2, 3, 4, 0, 5, 0, 9, 1];
+        let raw = response(&query, 0, &[(qtype::HTTPS, 60, data)], &[]);
+        assert_eq!(address_hints(&raw), ["1.2.3.4".parse::<IpAddr>().unwrap()]);
+        assert_eq!(strip_parameters(&raw, NO_ECH), None);
     }
 
     #[test]

@@ -8,11 +8,12 @@ use crate::{
 };
 use ampulex_filter::url::UrlEngine;
 use ampulex_rewrite::{Encoding, Injection, PageRewriter, charset, csp};
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
-    body::{Frame, Incoming, SizeHint},
+    body::{Frame, Incoming},
     header::{self, HeaderName, HeaderValue},
     upgrade::OnUpgrade,
 };
@@ -250,25 +251,7 @@ fn blocked(rule: &str, kind: &str, replacement: Option<&str>) -> Response<Body> 
 /// Splits `data:<type>;base64,<content>`.
 fn decode_data_url(url: &str) -> Option<(String, Vec<u8>)> {
     let (content_type, encoded) = url.strip_prefix("data:")?.split_once(";base64,")?;
-    let mut bytes = Vec::with_capacity(encoded.len() * 3 / 4);
-    let (mut buffer, mut bits) = (0u32, 0);
-    for byte in encoded.bytes().filter(|b| *b != b'=') {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        buffer = buffer << 6 | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((buffer >> bits) as u8);
-        }
-    }
-    Some((content_type.into(), bytes))
+    Some((content_type.into(), BASE64_STANDARD.decode(encoded).ok()?))
 }
 
 #[derive(Deserialize)]
@@ -496,7 +479,7 @@ impl hyper::body::Body for RewrittenBody {
                 return Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut this.chunk)))));
             } else {
                 // Small steps bound how much a compressed page can expand at once.
-                let count = this.chunk.len().min(rewriter.step());
+                let count = this.chunk.len().min(PageRewriter::STEP);
                 let output = rewriter.write(&this.chunk[..count]);
                 this.chunk.advance(count);
                 output
@@ -510,10 +493,6 @@ impl hyper::body::Body for RewrittenBody {
                 }
             }
         }
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        SizeHint::default()
     }
 }
 

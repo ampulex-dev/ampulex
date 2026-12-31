@@ -282,8 +282,8 @@ impl QuerySocket {
     }
 }
 
-#[cfg(not(unix))]
-fn any_port(server: SocketAddr) -> SocketAddr {
+/// Any port, and any address of the family of `server`.
+pub fn any_port(server: SocketAddr) -> SocketAddr {
     use std::net::{Ipv4Addr, Ipv6Addr};
     if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() }
 }

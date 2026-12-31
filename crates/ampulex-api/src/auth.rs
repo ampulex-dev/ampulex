@@ -1,14 +1,17 @@
 //! Password, sessions, API tokens and the one-time setup token.
 
 use ampulex_platform::lock;
-use ampulex_protocol::api::{ApiToken, CreatedToken};
+use ampulex_protocol::{
+    api::{ApiToken, CreatedToken},
+    net::household,
+};
 use aws_lc_rs::{constant_time::verify_slices_are_equal, digest, pbkdf2, rand};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fmt::{self, Write as _},
     fs, io,
-    net::{IpAddr, Ipv6Addr},
+    net::IpAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
@@ -172,15 +175,6 @@ fn verify_password(password: &str, stored: &PasswordHash) -> bool {
     password.len() <= MAX_PASSWORD
         && pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, stored.iterations, salt, password.as_bytes(), &hash)
             .is_ok()
-}
-
-/// One device can use any address of its IPv6 network, so attempts count for
-/// the whole /64.
-fn household(client: IpAddr) -> IpAddr {
-    match client {
-        IpAddr::V4(_) => client,
-        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)).into(),
-    }
 }
 
 impl Auth {

@@ -2,7 +2,6 @@
 //! encrypt their queries are in [`crate::encrypted`].
 
 use crate::{
-    limiter,
     resolver::{Channel, Resolver, Step},
     wire::{HEADER, framed},
 };
@@ -11,7 +10,7 @@ use ampulex_platform::{
     shares::{Share, Shares},
     udp::{Batch, ServerSocket},
 };
-use ampulex_protocol::net::canonical;
+use ampulex_protocol::net::{canonical, household};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -64,7 +63,7 @@ impl TcpSlots {
     fn take(self: &Arc<Self>, client: IpAddr) -> Option<TcpSlot> {
         // One device can use many addresses of its /64, but all devices of a
         // home share one too, so the network gets more than one address.
-        let network = client.is_ipv6().then(|| Holder::Network(limiter::key(client)));
+        let network = client.is_ipv6().then(|| Holder::Network(household(client)));
         let of_client = self.clients.take(Holder::Address(client));
         let of_network = network.map(|network| self.clients.take(network));
         let (client_count, network_count) =
@@ -168,7 +167,7 @@ pub(crate) fn accept<F>(
     slots: Arc<TcpSlots>,
     address: SocketAddr,
     encrypted: bool,
-    serve: impl Fn(Arc<Resolver>, TcpStream, SocketAddr) -> F + Send + 'static,
+    serve: impl Fn(Arc<Resolver>, TcpStream, IpAddr) -> F + Send + 'static,
 ) -> io::Result<JoinHandle<()>>
 where
     F: Future<Output = io::Result<()>> + Send + 'static,
@@ -187,7 +186,8 @@ where
                 Ok((stream, peer)) => {
                     let client = canonical(peer.ip());
                     let Some(slot) = admit(&resolver, &slots, client, encrypted) else { continue };
-                    let served = serve(resolver.clone(), stream, peer);
+                    let _ = stream.set_nodelay(true);
+                    let served = serve(resolver.clone(), stream, client);
                     let connection = async move {
                         let _ = served.await;
                         drop(slot);
@@ -205,10 +205,9 @@ where
     }))
 }
 
-async fn serve_stream(resolver: Arc<Resolver>, stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
-    let _ = stream.set_nodelay(true);
+async fn serve_stream(resolver: Arc<Resolver>, stream: TcpStream, client: IpAddr) -> io::Result<()> {
     let (reader, writer) = stream.into_split();
-    serve_halves(resolver, reader, writer, peer.ip(), Channel::Plain).await
+    serve_halves(resolver, reader, writer, client, Channel::Plain).await
 }
 
 /// Answers the queries of one stream.

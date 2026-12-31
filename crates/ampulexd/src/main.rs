@@ -215,11 +215,9 @@ fn local_target(listening: &[SocketAddr]) -> Option<SocketAddr> {
 /// logs or counts anything, so that a check every half minute does not show up
 /// as a client. A refusal is as good a sign of life as an answer.
 fn ask_dns(server: SocketAddr, patience: Duration) -> Result<(), String> {
-    use ampulex_dns::wire::{Query, qtype};
+    use ampulex_dns::wire::{Query, is_response, qtype};
     let failed = |e: std::io::Error| format!("no DNS answer from {server}: {e}");
-    let local: SocketAddr =
-        if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
-    let socket = UdpSocket::bind(local).map_err(failed)?;
+    let socket = UdpSocket::bind(ampulex_platform::udp::any_port(server)).map_err(failed)?;
     socket.connect(server).map_err(failed)?;
     socket.set_read_timeout(Some(patience)).map_err(failed)?;
     let id = std::process::id() as u16;
@@ -229,7 +227,7 @@ fn ask_dns(server: SocketAddr, patience: Duration) -> Result<(), String> {
     let mut answer = [0; 512];
     let length = socket.recv(&mut answer).map_err(failed)?;
     let answer = &answer[..length];
-    if answer.starts_with(&id.to_be_bytes()) && answer.get(2).is_some_and(|flags| flags & 0x80 != 0) {
+    if answer.starts_with(&id.to_be_bytes()) && is_response(answer) {
         return Ok(());
     }
     Err(format!("invalid answer from {server}: {answer:02x?} | expected: a reply to query {id:#06x}"))
@@ -375,11 +373,12 @@ fn reload_report(result: ampulex_api::ApiResult<ampulex_protocol::api::Applied>)
 /// The root key of the CA that this installation uses.
 #[cfg(feature = "proxy")]
 fn root_key(paths: &Paths) -> Result<std::path::PathBuf, String> {
+    use ampulex_proxy::{ROOT_CERT, ROOT_KEY};
     // The proxy keeps its files beside the data directory when it has a user of
     // its own, and inside it otherwise.
     let [beside, inside] = [true, false].map(|is_isolated| paths.proxy(is_isolated));
     let holds_ca = |directory: &Path| {
-        for file in ["root-cert.pem", "root-key.pem"] {
+        for file in [ROOT_CERT, ROOT_KEY] {
             let file = directory.join(file);
             // A directory that cannot be looked into may hold the CA in use.
             if file.try_exists().map_err(|e| format!("cannot look for {}: {e}", file.display()))? {
@@ -402,7 +401,7 @@ fn root_key(paths: &Paths) -> Result<std::path::PathBuf, String> {
         (false, true) => inside,
         _ => beside,
     };
-    let key = directory.join("root-key.pem");
+    let key = directory.join(ROOT_KEY);
     if key.is_file() {
         return Ok(key);
     }

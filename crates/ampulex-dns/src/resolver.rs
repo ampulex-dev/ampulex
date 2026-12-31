@@ -869,7 +869,7 @@ impl Resolver {
             let Some(expired_for) = cached.expired else {
                 if cached.refresh {
                     // Dropping it lets it run on its own.
-                    drop(self.fly(settings, &question, || Arc::new(*resolved), asked.client, true));
+                    drop(self.fly(settings, &question, Arc::new(*resolved), asked.client, true));
                 }
                 let age = Age::Fresh(cached.age);
                 let delivery = from_cache(cached.code, cached.has_cname, age, Outcome::Cached);
@@ -893,7 +893,7 @@ impl Resolver {
         let flight = if is_full {
             None
         } else {
-            self.fly(settings, &question, asked_upstream, asked.client, is_cached)
+            self.fly(settings, &question, asked_upstream(), asked.client, is_cached)
         };
         if matches!(flight, Some(Flight::Failed)) {
             self.fail(filter, &asked, verdict, out);
@@ -949,11 +949,10 @@ impl Resolver {
         self: &Arc<Self>,
         settings: &Arc<Settings>,
         question: &Question,
-        query: impl FnOnce() -> Arc<Query>,
+        query: Arc<Query>,
         client: IpAddr,
         is_cached: bool,
     ) -> Option<Flight> {
-        let query = query();
         let (pool, fallback) = settings.destination(&query)?;
         let mut flights = lock(&self.flights);
         // After a change of the settings, an upstream or route may be another.
@@ -1296,7 +1295,7 @@ impl Resolver {
             let query = Arc::new(Query::new(name, qtype));
             let question = Question::new(&query);
             let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
-            let fly = |is_cached| self.fly(settings, &question, || query.clone(), client, is_cached);
+            let fly = |is_cached| self.fly(settings, &question, query.clone(), client, is_cached);
             let mut message = Vec::new();
             // Clients may need an expired answer too, so the cache has to keep it.
             // The first client that asks gets it early, so leave it that.

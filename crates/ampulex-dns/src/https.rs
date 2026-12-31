@@ -4,7 +4,7 @@
 use crate::{
     resolver::{Channel, Resolver, Step},
     server::{TCP_IDLE, TCP_PIPELINE},
-    wire::{self, HEADER, MAX_MESSAGE},
+    wire::{self, HEADER, MAX_MESSAGE, MEDIA_TYPE},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::{BodyExt, Full};
@@ -35,7 +35,6 @@ use tokio::{
 };
 
 const PATH: &str = "/dns-query";
-const MEDIA_TYPE: &str = "application/dns-message";
 /// Room for the request line or header fields, and so for the query of a `GET`.
 const MAX_HEADERS: usize = 16 << 10;
 /// Bytes of request bodies that one connection may have in memory, whatever

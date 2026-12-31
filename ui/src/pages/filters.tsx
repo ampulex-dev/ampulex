@@ -84,7 +84,7 @@ function changePolicyLists(id: string, next: string | null) {
  * The policy of devices without one of their own. The daemon has it also when
  * the configuration does not, so a reference to it is never broken.
  */
-const DEFAULT_POLICY = 'default';
+export const DEFAULT_POLICY = 'default';
 
 /** Whether a policy other than the one at `index` has this name. */
 const sharedName = (name: string, index: number) =>
@@ -313,7 +313,7 @@ function Policies() {
     const policies = currentPolicies();
     store.append('policy', {
       name: uniqueId(
-        policies.some((p) => p.name === 'default') ? 'policy' : 'default',
+        policies.some((p) => p.name === DEFAULT_POLICY) ? 'policy' : DEFAULT_POLICY,
         policies.map((p) => p.name),
       ),
       blocking: true,

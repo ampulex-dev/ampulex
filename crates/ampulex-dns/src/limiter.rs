@@ -1,7 +1,7 @@
 //! Token bucket for each client network.
 
 use ampulex_platform::lock;
-use ampulex_protocol::net::Cidr;
+use ampulex_protocol::net::household;
 use std::{collections::HashMap, net::IpAddr, sync::Mutex};
 
 /// Clients tracked at once. Idle ones are forgotten first.
@@ -18,14 +18,6 @@ pub struct Limiter {
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
 }
 
-/// One IPv6 device can use a whole /64, so that is the unit there.
-pub(crate) fn key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(_) => Cidr { address: ip, prefix: 64 }.network().address,
-        v4 => v4,
-    }
-}
-
 impl Limiter {
     /// Allows `rate` queries per second with bursts of twice as many.
     pub fn allow(&self, ip: IpAddr, rate: u32, now_ms: u64) -> bool {
@@ -36,7 +28,7 @@ impl Limiter {
         let refill =
             |b: &Bucket| (b.tokens + now_ms.saturating_sub(b.updated_ms) as f32 * rate / 1000.0).min(burst);
         let mut buckets = lock(&self.buckets);
-        let key = key(ip);
+        let key = household(ip);
         if buckets.len() >= MAX_CLIENTS && !buckets.contains_key(&key) {
             // A full bucket carries no information.
             buckets.retain(|_, bucket| refill(bucket) < burst);

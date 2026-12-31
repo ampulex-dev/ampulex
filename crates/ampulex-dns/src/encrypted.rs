@@ -15,7 +15,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
     task::JoinHandle,
     time::timeout,
 };
@@ -66,8 +65,8 @@ pub fn serve_tls(
     certificate: Arc<Certificate>,
     address: SocketAddr,
 ) -> io::Result<JoinHandle<()>> {
-    accept(resolver, slots, address, true, move |resolver, stream, peer| {
-        serve_dot(resolver, certificate.tls.load_full(), nodelay(stream), peer.ip())
+    accept(resolver, slots, address, true, move |resolver, stream, client| {
+        serve_dot(resolver, certificate.tls.load_full(), stream, client)
     })
 }
 
@@ -79,14 +78,9 @@ pub fn serve_https(
     certificate: Arc<Certificate>,
     address: SocketAddr,
 ) -> io::Result<JoinHandle<()>> {
-    accept(resolver, slots, address, true, move |resolver, stream, peer| {
-        serve_doh(resolver, certificate.https.load_full(), nodelay(stream), peer.ip())
+    accept(resolver, slots, address, true, move |resolver, stream, client| {
+        serve_doh(resolver, certificate.https.load_full(), stream, client)
     })
-}
-
-fn nodelay(stream: TcpStream) -> TcpStream {
-    let _ = stream.set_nodelay(true);
-    stream
 }
 
 async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
