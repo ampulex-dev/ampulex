@@ -1,6 +1,6 @@
 //! The proxy's side of the connection to the core.
 
-use crate::ipc::{self, Action, Decision, ToCore, ToProxy};
+use crate::ipc::{self, Decision, ToCore, ToProxy};
 use std::{
     collections::HashMap,
     io,
@@ -19,8 +19,10 @@ use tokio::{
 };
 
 const QUEUE: usize = 1024;
-/// Longer than the core needs, even when its upstreams are slow.
-const DECISION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longer than the core needs, even when its upstreams are slow. The tests of
+/// this crate do not wait that long for a core that is silent on purpose.
+const DECISION_TIMEOUT: Duration =
+    if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(10) };
 
 /// The messages of the core.
 pub type Incoming = BufReader<OwnedReadHalf>;
@@ -52,8 +54,9 @@ impl Link {
         ))
     }
 
-    /// Asks the core about a connection. Without an answer nothing is
-    /// inspected, and nothing can be reached either.
+    /// Asks the core about a connection. `None` without an answer, and then the
+    /// connection has to be closed: a redirected one has its address already,
+    /// so passing it on would reach a blocked site.
     pub async fn ask(
         &self,
         client: IpAddr,
@@ -61,8 +64,7 @@ impl Link {
         resolve: bool,
         filter: bool,
         secure: bool,
-    ) -> Decision {
-        let nothing = Decision { action: Action::Pass, addresses: Vec::new(), lists: None };
+    ) -> Option<Decision> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner).insert(id, sender);
@@ -73,7 +75,7 @@ impl Link {
         };
         let decision = timeout(DECISION_TIMEOUT, answer).await.ok().flatten();
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-        decision.unwrap_or(nothing)
+        decision
     }
 
     pub fn answer(&self, id: u64, decision: Decision) {
@@ -109,6 +111,18 @@ pub async fn receive(link: &Link, reader: &mut Incoming) -> io::Result<ToProxy> 
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_silent_core_gives_no_decision() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (link, _reader) = Link::connect(port, "token".into()).await.unwrap();
+        let _core = listener.accept().await.unwrap();
+        let client = IpAddr::from([192, 168, 1, 9]);
+        let decision = link.ask(client, "blocked.example", false, true, false).await;
+        assert_eq!(decision, None, "expected: no decision, which closes the connection");
+        assert!(link.waiting.lock().unwrap().is_empty(), "the question is forgotten");
+    }
 
     /// On Windows this waited forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

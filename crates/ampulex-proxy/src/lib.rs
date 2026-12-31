@@ -20,11 +20,9 @@ mod upkeep;
 
 use ampulex_ca::Authority;
 use ampulex_platform::listen::{BindFailure, Listeners, ReadyListener};
-use aws_lc_rs::hmac;
 use ipc::{Bootstrap, Report, Settings, ToCore, ToProxy};
 use link::Link;
 use rules::RuleLoader;
-use saved::SavedRules;
 use state::Shared;
 use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -185,23 +183,7 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
         Ok(_) => return Err("the core did not send settings first".into()),
         Err(error) => return Err(format!("the core closed the connection: {error}")),
     };
-    let origin_sessions = state::origin_sessions();
-    let shared = Arc::new(Shared {
-        settings: arc_swap::ArcSwap::from_pointee(settings),
-        link: link.clone(),
-        engines: Default::default(),
-        authority: arc_swap::ArcSwap::from_pointee(authority),
-        // A directory of its own, so that cleaning up never touches the CA.
-        saved_rules: SavedRules::new(ca_directory.join("url-rules")),
-        ca_directory,
-        origin_tls: state::origin_tls(roots, origin_sessions.clone()),
-        origin_sessions,
-        path_key: hmac::Key::new(hmac::HMAC_SHA256, state::random_token().as_bytes()),
-        totals: state::Totals::default(),
-        connections: Default::default(),
-        per_client: Default::default(),
-        failures: Default::default(),
-    });
+    let shared = Shared::new(settings, link.clone(), authority, ca_directory, roots);
     let mut services = Services::default();
     let mut retry_at = listen(&mut services, &shared).await;
 

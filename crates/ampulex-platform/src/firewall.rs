@@ -18,8 +18,9 @@ pub const EXPIRY_SECONDS: u32 = if cfg!(test) { 1 } else { 5 };
 const TABLE: &str = "inet ampulex";
 /// The set of interfaces in [`TABLE`] whose entries expire.
 const ACTIVE: &str = "active";
-/// Local networks are never redirected. The proxy would connect to them from
-/// the router itself, past the rules that separate them.
+/// Local networks are never redirected, and neither are those of
+/// [`Plan::attached`]. The proxy would connect to them from the router itself,
+/// past the rules that separate them.
 const LOCAL_V4: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3";
 const LOCAL_V6: &str = "::/127, fc00::/7, fe80::/10, ff00::/8";
 
@@ -30,6 +31,9 @@ pub struct Plan {
     pub port: u16,
     pub rules: Vec<DeviceRule>,
     pub others: bool,
+    /// Networks of this machine's interfaces that have public addresses, such
+    /// as those of an IPv6 guest network.
+    pub attached: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,8 +51,13 @@ fn condition(matches: &str) -> Result<String, String> {
     let network: Cidr = matches.parse().map_err(|_| {
         format!("invalid device: {matches:?} | expected: an address, a network or a MAC address")
     })?;
+    Ok(address_match("saddr", network))
+}
+
+/// The condition on the source or destination address, `saddr` or `daddr`.
+fn address_match(end: &str, network: Cidr) -> String {
     let family = if network.address.is_ipv4() { "ip" } else { "ip6" };
-    Ok(format!("{family} saddr {}/{}", network.address, network.prefix))
+    format!("{family} {end} {}/{}", network.address, network.prefix)
 }
 
 fn renewal(plan: &Plan) -> String {
@@ -81,6 +90,14 @@ pub fn script(plan: &Plan) -> Result<String, String> {
     if let Some(bad) = plan.interfaces.iter().find(|i| !is_interface_name(i)) {
         return Err(format!("invalid interface: {bad:?} | expected: a name such as br-lan"));
     }
+    // One rule for each: a set of them would have to be free of overlaps.
+    let mut attached = String::new();
+    for text in &plan.attached {
+        let network = text.parse().map_err(|_| {
+            format!("invalid attached network: {text:?} | expected: a network such as 2001:db8::/64")
+        })?;
+        let _ = writeln!(attached, "    {} return", address_match("daddr", network));
+    }
     let mut devices = String::new();
     for rule in &plan.rules {
         let action = if rule.redirect { "goto redirected" } else { "return" };
@@ -99,7 +116,7 @@ table {TABLE} {{
     fib daddr type local return
     ip daddr {{ {LOCAL_V4} }} return
     ip6 daddr {{ {LOCAL_V6} }} return
-    tcp dport != {{ 80, 443 }} return
+{attached}    tcp dport != {{ 80, 443 }} return
     meta l4proto != tcp return
 {devices}    {others}
   }}
@@ -109,7 +126,7 @@ table {TABLE} {{
     iifname != @active return
     ip daddr {{ {LOCAL_V4} }} return
     ip6 daddr {{ {LOCAL_V6} }} return
-    meta l4proto != udp return
+{attached}    meta l4proto != udp return
     udp dport != 443 return
 "
     );
@@ -250,6 +267,7 @@ mod tests {
             port: 8082,
             rules: vec![rule("192.168.1.5", true), rule("AA:BB:CC:00:11:22", false), rule("fd00::/64", true)],
             others: false,
+            attached: vec!["203.0.113.0/24".into(), "2001:db8:0:1::/64".into()],
         }
     }
 
@@ -277,9 +295,12 @@ mod tests {
         for chain in ["chain connections", "chain quic"] {
             let rules = script.split(chain).nth(1).unwrap().split("  }\n").next().unwrap();
             let first_device = rules.find("saddr").unwrap();
-            for exception in
-                [format!("ip daddr {{ {LOCAL_V4} }} return"), format!("ip6 daddr {{ {LOCAL_V6} }} return")]
-            {
+            for exception in [
+                format!("ip daddr {{ {LOCAL_V4} }} return"),
+                format!("ip6 daddr {{ {LOCAL_V6} }} return"),
+                "ip daddr 203.0.113.0/24 return".into(),
+                "ip6 daddr 2001:db8:0:1::/64 return".into(),
+            ] {
                 let is_first = rules.find(&exception).is_some_and(|at| at < first_device);
                 assert!(is_first, "{chain} | expected before the devices: {exception} | received:\n{rules}");
             }
@@ -310,6 +331,19 @@ mod tests {
         }
         let rules = vec![DeviceRule { matches: "1.2.3.4; flush ruleset".into(), redirect: true }];
         assert!(script(&Plan { rules, ..plan() }).unwrap_err().starts_with("invalid device"));
+        let attached = vec!["2001:db8::/64 accept; flush ruleset".into()];
+        let error = script(&Plan { attached, ..plan() }).unwrap_err();
+        assert!(error.starts_with("invalid attached network"), "{error}");
+    }
+
+    #[test]
+    fn addresses_are_matched_at_either_end() {
+        for (end, network, expected) in [
+            ("saddr", "192.0.2.7", "ip saddr 192.0.2.7/32"),
+            ("daddr", "2001:db8::/64", "ip6 daddr 2001:db8::/64"),
+        ] {
+            assert_eq!(address_match(end, network.parse().unwrap()), expected, "{network}");
+        }
     }
 
     #[cfg(target_os = "linux")]

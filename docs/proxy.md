@@ -98,9 +98,19 @@ interfaces = ["br-lan"]
 
 `ampulexd` has to start as root. TCP ports 80 and 443 of devices above level `dns` go to the proxy, and QUIC is rejected for
 them. Devices without the certificate work at level `connection`: Ampulex reads only the server name. Other protocols than
-HTTP and TLS on these ports are forwarded, also those in which the server speaks first. Traffic to private
-networks is never redirected, and QUIC to them is not rejected, so your firewall rules between networks keep working. An
-explicit proxy, too, connects to private addresses only in the client's own network.
+HTTP and TLS on these ports are forwarded, also those in which the server speaks first. A redirected request goes to
+port 80, whatever port its `Host` header names.
+
+The proxy connects from the router itself, past the rules for forwarded traffic. So traffic to private networks and to the
+networks of the router's interfaces, also those with public addresses such as an IPv6 guest network, is never redirected,
+and QUIC to them is not rejected: your firewall rules between networks keep working. This follows the addresses as they
+change. An explicit proxy, too, connects to such addresses only in the client's own network. That is judged by addresses:
+a device that reaches the proxy by IPv4 cannot reach a public IPv6 address of the local network through it.
+
+A public network behind another router is not attached to this one, so it counts as the internet.
+
+A connection that the daemon does not decide on within 10 seconds is closed. The redirection ends after a few seconds
+without the daemon, so later connections go directly.
 
 All rules are in the nftables table `inet ampulex` and depend on an entry that expires after five seconds unless Ampulex
 renews it. If the proxy or the daemon dies or freezes, traffic flows directly again in less than ten seconds. Stopping the

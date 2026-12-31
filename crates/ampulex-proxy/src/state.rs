@@ -129,6 +129,41 @@ impl Held {
 }
 
 impl Shared {
+    /// What the connections of a new proxy share. `roots` are the authorities
+    /// for origin servers.
+    pub fn new(
+        settings: Settings,
+        link: Arc<Link>,
+        authority: Authority,
+        ca_directory: PathBuf,
+        roots: RootCertStore,
+    ) -> Arc<Self> {
+        let sessions = origin_sessions();
+        Arc::new(Self {
+            settings: ArcSwap::from_pointee(settings),
+            link,
+            engines: Default::default(),
+            authority: ArcSwap::from_pointee(authority),
+            // A directory of its own, so that cleaning up never touches the CA.
+            saved_rules: SavedRules::new(ca_directory.join("url-rules")),
+            ca_directory,
+            origin_tls: origin_tls(roots, sessions.clone()),
+            origin_sessions: sessions,
+            path_key: hmac::Key::new(hmac::HMAC_SHA256, random_token().as_bytes()),
+            totals: Totals::default(),
+            connections: Default::default(),
+            per_client: Default::default(),
+            failures: Default::default(),
+        })
+    }
+
+    /// The networks attached to this machine.
+    pub fn on_link(&self) -> impl Iterator<Item = Cidr> {
+        let settings = self.settings.load();
+        let networks: Vec<Cidr> = settings.on_link.iter().filter_map(|n| n.parse().ok()).collect();
+        networks.into_iter()
+    }
+
     /// `None` means that the connection has to be refused.
     pub fn take_slot(self: &Arc<Self>, client: IpAddr) -> Option<Slot> {
         let settings = self.settings.load();
@@ -165,9 +200,8 @@ impl Shared {
     pub fn allows(&self, client: IpAddr) -> bool {
         let settings = self.settings.load();
         let client = canonical(client);
-        let on_link = || settings.on_link.iter().filter_map(|n| n.parse::<Cidr>().ok());
         let mut allowed = settings.allow.iter().filter_map(|n| n.parse::<Network>().ok());
-        allowed.any(|network| network.contains(client, on_link()))
+        allowed.any(|network| network.contains(client, self.on_link()))
     }
 
     pub fn report(&self) -> Report {
