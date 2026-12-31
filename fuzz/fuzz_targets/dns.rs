@@ -26,7 +26,7 @@ fuzz_target!(|input: (&[u8], &[u8], u16)| {
     assert!(out.len() <= limit, "local answer: {} bytes | expected: at most {limit}", out.len());
 });
 
-const STRIPPED: [u16; 2] = [wire::parameter::ECH, wire::parameter::IPV6HINT];
+const STRIPPED: wire::Unwanted = wire::Unwanted { ech: true, ipv6_hints: true, http3: true };
 
 fn check_answer(
     message: &[u8],
@@ -50,11 +50,11 @@ fn check_answer(
         fitting.extend_from_slice(records);
     }
     for message in [message, &fitting] {
-        let _ = wire::strip_parameters(message, &STRIPPED);
+        let _ = wire::strip_parameters(message, STRIPPED);
         let Ok(answer) = Answer::parse(message, query, limits) else { continue };
         answer.addresses();
         wire::cname_targets(&answer.message).for_each(drop);
-        if let Some(stripped) = wire::strip_parameters(&answer.message, &STRIPPED) {
+        if let Some(stripped) = wire::strip_parameters(&answer.message, STRIPPED) {
             Answer::parse(&stripped, query, limits).expect("an answer without these parameters still parses");
         }
         for age in [Age::Fresh(30), Age::Stale(30)] {
