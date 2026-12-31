@@ -1,6 +1,9 @@
 //! The whole proxy between real clients and origins, with a scripted core.
 
-use ampulex_protocol::{config::OverLimit, net::Network};
+use ampulex_protocol::{
+    config::{DownloadBuffer, OverLimit},
+    net::Network,
+};
 use ampulex_proxy::ipc::{self, Action, Bootstrap, Decision, Report, RuleSet, Settings, ToCore, ToProxy};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::UnsyncBoxBody};
@@ -793,12 +796,16 @@ async fn windows_origin(tls: Arc<ServerConfig>) -> (u16, mpsc::UnboundedReceiver
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_stream_leaves_an_http2_origin_room_for_others() {
-    let (port, mut windows) = windows_origin(AUTHORITY.server("site.example", false, &[b"h2"])).await;
-    let core = FakeCore::start(INSPECT_SITE, |_| {}).await;
-    let roots = core.device_roots(true);
-    let _stream = core.tls(roots, "site.example", port, &[b"h2"]).await.unwrap();
-    let found = timeout(Duration::from_secs(5), windows.recv()).await.expect("the windows in time").unwrap();
-    assert_eq!(found, (1 << 20, 2 << 20), "expected: 1 MiB for a stream and 2 MiB for the connection");
+    for (download_buffer, expected) in
+        [(DownloadBuffer::Large, (1 << 20, 2 << 20)), (DownloadBuffer::Small, (256 << 10, 512 << 10))]
+    {
+        let (port, mut windows) = windows_origin(AUTHORITY.server("site.example", false, &[b"h2"])).await;
+        let core = FakeCore::start(INSPECT_SITE, |s| s.download_buffer = download_buffer).await;
+        let roots = core.device_roots(true);
+        let _stream = core.tls(roots, "site.example", port, &[b"h2"]).await.unwrap();
+        let found = timeout(Duration::from_secs(5), windows.recv()).await.expect("the windows in time");
+        assert_eq!(found, Some(expected), "{download_buffer:?}: for a stream and for the connection");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -116,6 +116,7 @@ bind = ["loopback", "lan"]
 port = 8080
 max_connections = 512
 body_buffer = "1MiB"
+download_buffer = "auto"
 over_limit = "passthrough"
 default_level = "connection"
 exclude = []
@@ -467,6 +468,11 @@ Sizes are written as `256KiB`, `8MiB` or `1GiB`. Each limit has a minimum, so th
 | `limits.inflight` | New queries get SERVFAIL |
 | `proxy.max_connections` | `over_limit`: connect without filtering, or refuse. One client gets half |
 | `proxy.body_buffer` | The rest of that page passes unchanged |
+
+`proxy.download_buffer` says how much of a download from an HTTP/2 site waits in the proxy when an inspected device takes
+it slowly or pauses it. `large` is about 2 MiB for each such download, `small` about 0.6 MiB. `small` slows down fast
+downloads from distant servers, to about 35 instead of 138 Mbit/s with a round trip of 40 ms. `auto` chooses `small` for
+new connections while less than 256 MiB of memory are free.
 
 With lists on a RAM disk, as on OpenWrt, an update also has to leave 4 MiB of memory free. If it cannot, the list
 keeps its previous rules, with a warning, and Ampulex tries again after a minute, then after twice the time up to 6 hours.

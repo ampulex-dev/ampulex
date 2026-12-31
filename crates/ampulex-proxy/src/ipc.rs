@@ -6,7 +6,7 @@
 
 use ampulex_protocol::{
     api::CaStatus,
-    config::OverLimit,
+    config::{DownloadBuffer, OverLimit},
     net::{Cidr, Network},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -57,6 +57,7 @@ pub struct Settings {
     pub max_connections: u32,
     pub over_limit: OverLimit,
     pub body_buffer: u64,
+    pub download_buffer: DownloadBuffer,
     pub cosmetics: bool,
     pub scriptlets: bool,
     pub full_urls: bool,

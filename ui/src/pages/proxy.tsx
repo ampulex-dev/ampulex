@@ -91,6 +91,16 @@ export function ProxyPage({ capabilities }: PageProps) {
           minimum="64KiB"
           help="A page that needs more is delivered without changes."
         />
+        <Select
+          path="proxy.download_buffer"
+          label="Buffer for slow downloads"
+          options={[
+            ['auto', 'Automatic: small while less than 256 MiB are free'],
+            ['small', 'Small: saves memory'],
+            ['large', 'Large: faster from distant servers'],
+          ]}
+          help="How much of a download waits here when a device takes it slowly: about 0.6 or 2 MiB. Applies to new connections."
+        />
         {refused.length > 0 && (
           <>
             <h3>Stopped inspecting</h3>

@@ -183,6 +183,8 @@ export interface DnsConfig {
   timeout_ms: number;
 }
 
+export type DownloadBuffer = "auto" | "small" | "large";
+
 export type Empty = Record<string, never>;
 
 /** DNS over TLS and DNS over HTTPS for clients, on the addresses of `dns.bind`. */
@@ -390,6 +392,8 @@ export interface ProxyConfig {
   default_exclusions: boolean;
   /** Level of devices without their own setting. Never `inspect`. */
   default_level: Level;
+  /** How much of a download waits here for a slow device. */
+  download_buffer: DownloadBuffer;
   enabled: boolean;
   /** Hosts that are never inspected. */
   exclude: string[];
