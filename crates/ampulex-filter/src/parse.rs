@@ -75,7 +75,7 @@ pub(crate) fn is_domain(text: &str) -> bool {
 
 /// Has to grow when [`parse_line`] reads any line in another way, because sets
 /// compiled earlier then no longer have the rules of their lists.
-pub const PARSER_REVISION: u32 = 10;
+pub const PARSER_REVISION: u32 = 11;
 
 /// Whether a hosts line with this address blocks its names. Any other address
 /// asks for an answer with it, which is what `dns.record` is for.
@@ -125,14 +125,23 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     if line.starts_with("@@") || matches!(first, b'|' | b'/') {
         return parse_adblock(line, emit);
     }
-    for prefix in ["address=/", "local=/", "server=/"] {
+    // dnsmasq: `address` answers for a domain, `server` and `local` forward it.
+    for (prefix, is_answer) in [("address=/", true), ("local=/", false), ("server=/", false)] {
         if let Some(rest) = line.strip_prefix(prefix) {
             let Some((domain, target)) = rest.split_once('/') else { return false };
-            // A real target means "forward" or "resolve to", not "block".
-            if !is_domain(domain) || !matches!(target, "" | "#" | "0.0.0.0" | "::" | "127.0.0.1") {
+            let allow = match target {
+                "" => false,
+                // Answered with no address, or forwarded to the usual servers,
+                // which excepts the domain from a rule for one above it.
+                "#" => !is_answer,
+                "0.0.0.0" | "::" | "127.0.0.1" if is_answer => false,
+                // Another server or address, which is not for filtering to say.
+                _ => return false,
+            };
+            if !is_domain(domain) {
                 return false;
             }
-            emit(Rule { domain, scope: Scope::Suffix, allow: false, important: false, cancels: false });
+            emit(Rule { domain, scope: Scope::Suffix, allow, important: false, cancels: false });
             return true;
         }
     }
@@ -372,6 +381,31 @@ mod tests {
             ("\u{feff}! byte order mark", vec![]),
         ] {
             assert_eq!(parse(line), (true, expected.iter().map(|s| s.to_string()).collect()), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn dnsmasq_lines_block_only_without_a_server_to_ask() {
+        let block = Some("||x.example^");
+        for (line, rule) in [
+            ("address=/x.example/", block),
+            ("address=/x.example/#", block),
+            ("address=/x.example/0.0.0.0", block),
+            ("address=/x.example/::", block),
+            ("address=/x.example/127.0.0.1", block),
+            ("local=/x.example/", block),
+            ("server=/x.example/", block),
+            // `#` stands for the usual servers, so this excepts the domain.
+            ("server=/x.example/#", Some("@@||x.example^")),
+            ("local=/x.example/#", Some("@@||x.example^")),
+            ("address=/x.example/192.0.2.1", None),
+            ("server=/x.example/127.0.0.1", None),
+            ("server=/x.example/0.0.0.0", None),
+            ("local=/x.example/::", None),
+            ("server=/x.example/192.0.2.1#5353", None),
+        ] {
+            let expected = (rule.is_some(), rule.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            assert_eq!(parse(line), expected, "{line:?} | expected: (understood, rules) as here");
         }
     }
 

@@ -308,10 +308,15 @@ pub(crate) mod tests {
     #[test]
     fn pages_are_refused() {
         let file = TestFile::new("page.gz");
-        let page = "\n <!doctype html><p>Service unavailable ||x^";
-        for (sent, is_gzip) in [(page.as_bytes(), false), (&gzip(page)[..], true)] {
-            let error = store(sent, is_gzip, LIMIT, &file.0).unwrap_err();
-            assert!(error.contains("no usable rules"), "gzip {is_gzip}: {error}");
+        for page in [
+            "\n <!doctype html><p>Service unavailable ||x^",
+            "<!doctype html>\n<style>\n.container\n</style>\n<p>Service unavailable",
+        ] {
+            for (sent, is_gzip) in [(page.as_bytes(), false), (&gzip(page)[..], true)] {
+                let error = store(sent, is_gzip, LIMIT, &file.0)
+                    .expect_err(&format!("{page:?} was taken as a list, gzip {is_gzip}"));
+                assert!(error.contains("no usable rules"), "gzip {is_gzip}: {error}");
+            }
         }
     }
 }

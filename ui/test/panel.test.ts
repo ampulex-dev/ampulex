@@ -149,6 +149,8 @@ test('ids are unique and never reserved', () => {
   expect(uniqueId('My List!', ['my-list'])).toBe('my-list-2');
   expect(uniqueId('custom', [])).toBe('custom-2');
   expect(uniqueId('日本', [])).toBe('item');
+  // Ids of lists may differ in more than case only.
+  expect(uniqueId('ads', ['Ads'])).toBe('ads-2');
 });
 
 test('live entries respect the filters', () => {

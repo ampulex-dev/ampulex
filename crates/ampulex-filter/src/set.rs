@@ -7,7 +7,7 @@
 //! magic[8] version:u32 list_count:u32 seed:u64 checksum:u64
 //! section[4]: { count:u64 bits:u64 at:u64 }
 //! combo_count:u64 masks_at:u64 names_at:u64 names_len:u64
-//! pattern_count:u64 patterns_at:u64
+//! pattern_count:u64 patterns_at:u64 is_partial:u64
 //! for each section that is not empty, at `at`:
 //!     count entries: { rest of the hash: 3 to 7 bytes, combo index: 0 to 2 bytes }
 //!     directory: u32 for each bucket, and one more for the end
@@ -22,7 +22,6 @@
 //! byte is usually enough for full attribution, and a single list needs none.
 
 use crate::{
-    compile::MAX_COMBOS,
     parse::{Rule, Scope},
     pattern::{Record, Subject, Table, written},
 };
@@ -31,9 +30,9 @@ use std::{fmt, fs::File, io, net::IpAddr, path::Path};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 pub(crate) const MAGIC: [u8; 8] = *b"AMPULEXD";
-pub(crate) const VERSION: u32 = 5;
+pub(crate) const VERSION: u32 = 6;
 pub(crate) const SECTIONS: usize = 4;
-pub(crate) const HEADER_LEN: usize = 32 + SECTIONS * 24 + 48;
+pub(crate) const HEADER_LEN: usize = 32 + SECTIONS * 24 + 56;
 /// The checksum covers everything after itself.
 pub(crate) const CHECKSUM_AT: usize = 24;
 
@@ -182,6 +181,7 @@ pub struct DomainSet {
     combo_masks_at: usize,
     lists: Vec<String>,
     patterns: Table,
+    is_partial: bool,
 }
 
 impl fmt::Debug for DomainSet {
@@ -282,7 +282,9 @@ impl DomainSet {
         }
         let names = std::str::from_utf8(names).map_err(|_| invalid("list names"))?;
         let lists = names.lines().map(str::to_owned).collect();
+        let is_partial = read_u64(&bytes, tail + 48) != 0;
         Ok(Self {
+            is_partial,
             seed: read_u64(&bytes, 16),
             sections,
             combo_size,
@@ -305,10 +307,11 @@ impl DomainSet {
         masks.as_chunks().0.iter().map(|mask| u64::from_le_bytes(*mask))
     }
 
-    /// Whether the set knows every list of each rule, so that a later one can
-    /// take rules from it. Out of combos, `Combos::index` dropped lists.
+    /// Whether the set has all rules of its lists and knows every list of each,
+    /// so that a later one can take rules from it. Without room, expressions
+    /// are left out, and `Combos::index` drops lists.
     pub fn can_be_kept(&self) -> bool {
-        self.combo_count < MAX_COMBOS
+        !self.is_partial
     }
 
     /// Every key of a section in order. `masks` has the wanted lists for each

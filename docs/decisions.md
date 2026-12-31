@@ -86,7 +86,7 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   The checksum of gzip also finds damage. A list that comes uncompressed is compressed with the fastest level.
 - **On a RAM disk, no downloaded list stays**, unless the proxy is on, which reads rules of its own from it. There the text
   would take more memory than everything else together. Lists are downloaded and compiled one by one. The text
-  goes while it is read and the hashes go while they are written, unless the set could exceed `limits.lists`. The next set
+  goes while it is read and the hashes go while they are written, unless the set could exceed `limits.lists` or the limit for regular expressions. The next set
   takes all other lists from the one in use. The price is a download when a
   list is enabled again, changes between block and allow, or after an update of Ampulex that reads lists differently; until
   then the previous set stays, or the list is missing.
