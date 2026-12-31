@@ -133,7 +133,10 @@ fn access(config: &Config, acceptor: Option<TlsAcceptor>, addresses: &[Interface
 
 /// Whether the resolver has to take new settings, which empties its cache.
 fn changes_resolver(old: &Config, new: &Config) -> bool {
-    old.dns != new.dns || old.limits != new.limits
+    old.dns != new.dns
+        || old.limits != new.limits
+        // Decides whether answers mention HTTP/3.
+        || old.transparent.enabled != new.transparent.enabled
 }
 
 /// Reads or replaces a value that is only ever swapped whole.
@@ -1098,16 +1101,17 @@ mod tests {
     }
 
     #[test]
-    fn only_dns_and_limits_reach_the_resolver() {
+    fn only_what_the_resolver_uses_reaches_it() {
         let old = Config::default();
         type Change = fn(&mut Config);
-        let changes: [(Change, bool); 6] = [
+        let changes: [(Change, bool); 7] = [
             (|c| c.filter.rules.push("ads.example".into()), false),
             (|c| c.panel.port += 1, false),
             (|c| c.log.anonymize = true, false),
             (|c| c.dns.cache.max_ttl += 1, true),
             (|c| c.dns.pool[0].name = "other".into(), true),
             (|c| c.limits.inflight += 1, true),
+            (|c| c.transparent.enabled = true, true),
         ];
         for (n, (change, expected)) in changes.into_iter().enumerate() {
             let mut new = old.clone();

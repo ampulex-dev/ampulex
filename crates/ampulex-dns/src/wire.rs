@@ -39,6 +39,8 @@ pub mod qtype {
 pub mod parameter {
     /// The keys that a client has to know to use the record.
     pub const MANDATORY: u16 = 0;
+    pub const ALPN: u16 = 1;
+    pub const NO_DEFAULT_ALPN: u16 = 2;
     pub const ECH: u16 = 5;
     pub const IPV6HINT: u16 = 6;
 }
@@ -879,10 +881,81 @@ pub fn write_format_error(out: &mut Vec<u8>, request: &[u8], error: WireError) -
     Some(())
 }
 
-/// Removes the parameters with these keys from HTTPS and SVCB records, also
-/// from the list of mandatory keys. Returns `None` when there is nothing to
-/// remove.
-pub fn strip_parameters(message: &[u8], keys: &[u16]) -> Option<Vec<u8>> {
+/// What a client must not learn from HTTPS and SVCB records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unwanted {
+    pub ech: bool,
+    pub ipv6_hints: bool,
+    pub http3: bool,
+}
+
+/// The protocols without HTTP/3 and its drafts, or `None` if it is not there.
+fn without_http3(protocols: &[u8]) -> Option<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut rest = protocols;
+    while let Some((&length, after)) = rest.split_first() {
+        let (id, next) = after.split_at_checked(length.into())?;
+        if id != b"h3" && !id.starts_with(b"h3-") {
+            kept.push(length);
+            kept.extend_from_slice(id);
+        }
+        rest = next;
+    }
+    (kept.len() < protocols.len()).then_some(kept)
+}
+
+/// The parameters of one record without the unwanted ones. `None` if nothing is
+/// left with which a client could connect.
+fn wanted_parameters(parameters: &[(u16, &[u8])], unwanted: Unwanted, found: &mut bool) -> Option<Vec<u8>> {
+    let protocols = parameters.iter().find(|(key, _)| unwanted.http3 && *key == parameter::ALPN);
+    let protocols = protocols.and_then(|(_, value)| without_http3(value));
+    let has_default = !parameters.iter().any(|(key, _)| *key == parameter::NO_DEFAULT_ALPN);
+    let only_http3 = protocols.as_ref().is_some_and(Vec::is_empty);
+    if protocols.is_some() {
+        *found = true;
+    }
+    if only_http3 && !has_default {
+        return None;
+    }
+    let is_removed = |key: u16| match key {
+        parameter::ECH => unwanted.ech,
+        parameter::IPV6HINT => unwanted.ipv6_hints,
+        // An empty list is not allowed. Without one, HTTP/1.1 is meant.
+        parameter::ALPN => only_http3,
+        _ => false,
+    };
+    let mut data = Vec::new();
+    for &(key, value) in parameters {
+        // A record is invalid when a mandatory key is missing.
+        let mandatory: Vec<u8>;
+        let value = match key {
+            _ if is_removed(key) => {
+                *found = true;
+                continue;
+            }
+            parameter::ALPN => protocols.as_deref().unwrap_or(value),
+            parameter::MANDATORY => {
+                let keys = value.as_chunks::<2>().0.iter();
+                mandatory =
+                    keys.filter(|key| !is_removed(u16::from_be_bytes(**key))).flatten().copied().collect();
+                // The list of them must not be empty.
+                if mandatory.is_empty() {
+                    continue;
+                }
+                &mandatory
+            }
+            _ => value,
+        };
+        data.extend_from_slice(&key.to_be_bytes());
+        data.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        data.extend_from_slice(value);
+    }
+    Some(data)
+}
+
+/// Removes what is unwanted from HTTPS and SVCB records, also from the list of
+/// mandatory keys. Returns `None` when there is nothing to remove.
+pub fn strip_parameters(message: &[u8], unwanted: Unwanted) -> Option<Vec<u8>> {
     let is_service =
         |r: &Record| r.section == Section::Answer && matches!(r.rtype, qtype::HTTPS | qtype::SVCB);
     let parameters = |r: &Record| skip_name(message, r.data + 2).ok().filter(|&at| at <= r.end);
@@ -897,19 +970,15 @@ pub fn strip_parameters(message: &[u8], keys: &[u16]) -> Option<Vec<u8>> {
         if is_service(&record) {
             let mut at = parameters(&record)?;
             data.extend_from_slice(&message[record.data..at]);
+            let mut all = Vec::new();
             while at < record.end {
                 let end = at + 4 + usize::from(u16_at(message, at + 2).ok()?);
-                let parameter = message.get(at..end).filter(|_| end <= record.end)?;
-                let key = u16_at(message, at).ok()?;
-                if keys.contains(&key) {
-                    found = true;
-                } else if key == parameter::MANDATORY {
-                    keep_mandatory(&mut data, &parameter[4..], keys);
-                } else {
-                    data.extend_from_slice(parameter);
-                }
+                let value = message.get(at + 4..end).filter(|_| end <= record.end)?;
+                all.push((u16_at(message, at).ok()?, value));
                 at = end;
             }
+            let Some(wanted) = wanted_parameters(&all, unwanted, &mut found) else { continue };
+            data.extend_from_slice(&wanted);
         } else if record.rtype == qtype::CNAME {
             copy_name(message, record.data, &mut data).ok()?;
         } else {
@@ -937,19 +1006,6 @@ pub fn strip_parameters(message: &[u8], keys: &[u16]) -> Option<Vec<u8>> {
         out.extend_from_slice(&data);
     }
     Some(out)
-}
-
-/// A record is invalid when a mandatory key is missing, and the list of them
-/// must not be empty.
-fn keep_mandatory(data: &mut Vec<u8>, value: &[u8], removed: &[u16]) {
-    let keys = value.as_chunks::<2>().0.iter();
-    let kept: Vec<u8> =
-        keys.filter(|key| !removed.contains(&u16::from_be_bytes(**key))).flatten().copied().collect();
-    if !kept.is_empty() {
-        data.extend_from_slice(&parameter::MANDATORY.to_be_bytes());
-        data.extend_from_slice(&(kept.len() as u16).to_be_bytes());
-        data.extend_from_slice(&kept);
-    }
 }
 
 /// The first address of the range that a name of a reverse zone is about:
@@ -1371,6 +1427,42 @@ mod tests {
         assert_eq!(cname_targets(&out).collect::<Vec<_>>(), [target]);
     }
 
+    const NO_ECH: Unwanted = Unwanted { ech: true, ipv6_hints: false, http3: false };
+
+    #[test]
+    fn http3_is_removed_from_the_protocols() {
+        let query = query("www.example.com", qtype::HTTPS);
+        let port = [0, 3, 0, 2, 1, 187];
+        // The parameters before and after; `None` when the record leaves.
+        for (parameters, expected) in [
+            (&b"\0\x01\0\x06\x02h3\x02h2"[..], Some(&b"\0\x01\0\x03\x02h2"[..])),
+            (b"\0\x01\0\x0c\x05h3-29\x02h2\x02h3", Some(b"\0\x01\0\x03\x02h2")),
+            // Only HTTP/3, beside the HTTP/1.1 that is always meant.
+            (b"\0\x01\0\x03\x02h3", Some(b"")),
+            // mandatory=alpn: the key leaves with the parameter.
+            (b"\0\0\0\x02\0\x01\0\x01\0\x03\x02h3", Some(b"")),
+            (b"\0\0\0\x02\0\x01\0\x01\0\x06\x02h2\x02h3", Some(b"\0\0\0\x02\0\x01\0\x01\0\x03\x02h2")),
+            // no-default-alpn: nothing but HTTP/3.
+            (b"\0\x01\0\x03\x02h3\0\x02\0\0", None),
+        ] {
+            let data = [&[0, 1, 0][..], parameters, &port].concat();
+            let raw = response(&query, 0, &[(qtype::HTTPS, 60, data)], &[]);
+            let unwanted = Unwanted { http3: true, ..Unwanted::default() };
+            let stripped = strip_parameters(&raw, unwanted).expect("expected: HTTP/3 removed");
+            let mut records = Records::new(&stripped).unwrap().map(|r| r.unwrap());
+            let received = records.next().map(|r| stripped[r.data..r.end].to_vec());
+            assert_eq!(received, expected.map(|e| [&[0, 1, 0], e, &port].concat()), "{parameters:?}");
+            assert_eq!(strip_parameters(&stripped, unwanted), None, "nothing is left to remove");
+            assert_eq!(strip_parameters(&raw, NO_ECH), None, "only what is asked");
+        }
+        // Other protocols, and a list that cannot be read.
+        for parameters in [&b"\0\x01\0\x07\x02h2\x03doq"[..], b"\0\x01\0\x04\x02h3\x09"] {
+            let data = [&[0, 1, 0][..], parameters].concat();
+            let raw = response(&query, 0, &[(qtype::HTTPS, 60, data)], &[]);
+            assert_eq!(strip_parameters(&raw, Unwanted { http3: true, ..NO_ECH }), None, "{parameters:?}");
+        }
+    }
+
     #[test]
     fn ech_is_removed_and_other_parameters_survive() {
         let query = query("www.example.com", qtype::HTTPS);
@@ -1387,14 +1479,14 @@ mod tests {
             (qtype::HTTPS, 60, service(&[&alpn[..], &hint, &ech].concat())),
         ];
         let answer = Answer::parse(&response(&query, 0, &records, &[]), &query, LIMITS).unwrap();
-        let stripped = strip_parameters(&answer.message, &[parameter::ECH]).unwrap();
+        let stripped = strip_parameters(&answer.message, NO_ECH).unwrap();
         let expected = service(&[&alpn[..], &hint].concat());
         let records: Vec<_> = Records::new(&stripped).unwrap().map(|r| r.unwrap()).collect();
         assert_eq!(records.len(), 2);
         assert_eq!(&stripped[records[1].data..records[1].end], expected);
         assert_eq!(cname_targets(&stripped).next().unwrap().as_str(), "cdn.example.net");
         assert_eq!(address_hints(&stripped), ["1.2.3.4".parse::<IpAddr>().unwrap()]);
-        assert_eq!(strip_parameters(&stripped, &[parameter::ECH]), None);
+        assert_eq!(strip_parameters(&stripped, NO_ECH), None);
     }
 
     #[test]
@@ -1433,7 +1525,7 @@ mod tests {
         let ech = [0, 1, 0, 0, 5, 0, 1, 9];
         let records = [(qtype::CNAME, 60, target.clone()), (qtype::HTTPS, 60, ech.to_vec())];
         let raw = response(&query, 0, &records, &[]);
-        let stripped = strip_parameters(&raw, &[parameter::ECH]).expect("expected: the ECH key removed");
+        let stripped = strip_parameters(&raw, NO_ECH).expect("expected: the ECH key removed");
         let records: Vec<_> = Records::new(&stripped).unwrap().map(|r| r.unwrap()).collect();
         assert_eq!(&stripped[records[0].data..records[0].end], target, "the alias, byte for byte");
         assert_eq!(&stripped[records[1].data..records[1].end], [0, 1, 0]);
@@ -1451,7 +1543,7 @@ mod tests {
         {
             let data = service(&[mandatory, &alpn, &ech].concat());
             let raw = response(&query, 0, &[(qtype::HTTPS, 60, data)], &[]);
-            let stripped = strip_parameters(&raw, &[parameter::ECH]).unwrap();
+            let stripped = strip_parameters(&raw, NO_ECH).unwrap();
             let record = Records::new(&stripped).unwrap().next().unwrap().unwrap();
             assert_eq!(
                 &stripped[record.data..record.end],
@@ -1536,7 +1628,8 @@ mod tests {
             let _ = write_format_error(&mut out, &message, WireError::BadName);
             if let Ok(answer) = Answer::parse(&message, &query, LIMITS) {
                 write_reply(&mut out, &answer.message, &seed, &query, Age::Fresh(1), 1232);
-                let _ = strip_parameters(&answer.message, &[parameter::ECH, parameter::IPV6HINT]);
+                let _ =
+                    strip_parameters(&answer.message, Unwanted { ech: true, ipv6_hints: true, http3: true });
                 let _ = address_hints(&answer.message);
                 let _ = cname_targets(&answer.message).count();
             }

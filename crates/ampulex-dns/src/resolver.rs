@@ -110,6 +110,8 @@ struct Settings {
     stale_first_for: u32,
     prefetch: bool,
     block_ipv6: bool,
+    /// Whether the router rejects HTTP/3 of devices above level `dns`.
+    rejects_http3: bool,
     keep_browsers_local: bool,
     block_private_relay: bool,
     rebind_protection: bool,
@@ -151,6 +153,7 @@ impl Settings {
             stale_first_for: if dns.cache.stale_first { dns.cache.stale_first_for } else { 0 },
             prefetch: dns.cache.prefetch,
             block_ipv6: dns.block_ipv6,
+            rejects_http3: config.transparent.enabled,
             keep_browsers_local: dns.keep_browsers_local,
             block_private_relay: dns.block_private_relay,
             rebind_protection: dns.rebind_protection,
@@ -1136,17 +1139,17 @@ impl Resolver {
             wire::write_local(out, request, query, code, LocalData::Addresses(&addresses), STALE_TTL, *limit);
         } else {
             if matches!(query.qtype, qtype::HTTPS | qtype::SVCB) {
-                use wire::parameter::{ECH, IPV6HINT};
-                // The proxy needs a readable server name, and the hints are
-                // addresses like those of an AAAA answer.
-                let keys: &[u16] = match (asked.who.level >= Level::Connection, settings.block_ipv6) {
-                    (true, true) => &[ECH, IPV6HINT],
-                    (true, false) => &[ECH],
-                    (false, true) => &[IPV6HINT],
-                    (false, false) => &[],
+                let is_proxied = asked.who.level >= Level::Connection;
+                let unwanted = wire::Unwanted {
+                    // The proxy needs a readable server name.
+                    ech: is_proxied,
+                    // They are addresses like those of an AAAA answer.
+                    ipv6_hints: settings.block_ipv6,
+                    // Firefox would try it first and wait 50 ms for nothing.
+                    http3: is_proxied && settings.rejects_http3,
                 };
-                if !keys.is_empty()
-                    && let Some(stripped) = wire::strip_parameters(out, keys)
+                if unwanted != wire::Unwanted::default()
+                    && let Some(stripped) = wire::strip_parameters(out, unwanted)
                 {
                     *out = stripped;
                 }
@@ -2217,6 +2220,37 @@ mod tests {
                     let received = wire::address_hints(&answer.message);
                     assert_eq!(received.len(), hints, "{attempt}, blocked: {is_blocked}: {received:?}");
                 }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_mention_http3_only_to_devices_that_can_use_it() {
+        // alpn=h3,h2 and alpn=h2.
+        const BOTH: &[u8] = &[0, 1, 0, 0, 1, 0, 6, 2, b'h', b'3', 2, b'h', b'2'];
+        const HTTP2: &[u8] = &[0, 1, 0, 0, 1, 0, 3, 2, b'h', b'2'];
+        for (transparent, level, expected) in [
+            (true, Level::Connection, HTTP2),
+            (true, Level::Inspect, HTTP2),
+            (true, Level::Dns, BOTH),
+            (false, Level::Connection, BOTH),
+        ] {
+            let bench = bench(|c| {
+                (c.proxy.enabled, c.transparent.enabled) = (true, transparent);
+                c.device = vec![DeviceConfig {
+                    id: "pc".into(),
+                    matches: vec![CLIENT.into()],
+                    level: Some(level),
+                    ..DeviceConfig::default()
+                }];
+            });
+            bench.main.set(Behavior::Records(&[(qtype::HTTPS, BOTH)]));
+            // The second answer comes from the cache.
+            for attempt in ["first", "second"] {
+                let message = bench.ask("example.com", qtype::HTTPS).await.message;
+                let record = wire::Records::new(&message).unwrap().next().unwrap().unwrap();
+                let received = &message[record.data..record.end];
+                assert_eq!(received, expected, "{attempt}, transparent: {transparent}, {level:?}");
             }
         }
     }

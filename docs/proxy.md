@@ -117,7 +117,8 @@ interfaces = ["br-lan"]
 `ampulexd` has to start as root. TCP ports 80 and 443 of devices above level `dns` go to the proxy, and QUIC is rejected for
 them. Devices without the certificate work at level `connection`: Ampulex reads only the server name. Other protocols than
 HTTP and TLS on these ports are forwarded, also those in which the server speaks first. A redirected request goes to
-port 80, whatever port its `Host` header names.
+port 80, whatever port its `Host` header names. DNS answers to these devices do not mention HTTP/3, so that browsers do
+not try it first: Firefox would wait 50 ms for it on the first visit to a site.
 
 The proxy connects from the router itself, past the rules for forwarded traffic. So traffic to private networks and to the
 networks of the router's interfaces, also those with public addresses such as an IPv6 guest network, is never redirected,
