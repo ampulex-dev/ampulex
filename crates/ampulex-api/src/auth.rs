@@ -102,7 +102,10 @@ impl fmt::Display for AuthError {
             Self::Locked(seconds) => write!(f, "too many attempts; try again in {seconds} seconds"),
             Self::AlreadySetUp => f.write_str("a password is already set"),
             Self::Weak => {
-                write!(f, "invalid password | expected: {MIN_PASSWORD} to {MAX_PASSWORD} characters")
+                write!(
+                    f,
+                    "invalid password | expected: at least {MIN_PASSWORD} characters and at most {MAX_PASSWORD} bytes"
+                )
             }
             Self::Storage(error) => write!(f, "cannot save credentials: {error}"),
         }
@@ -342,7 +345,8 @@ impl Auth {
 
     /// Replaces the password and ends all sessions.
     pub fn set_password(&self, password: &str) -> Result<(), AuthError> {
-        if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&password.len()) {
+        // Some characters take several bytes.
+        if password.chars().count() < MIN_PASSWORD || password.len() > MAX_PASSWORD {
             return Err(AuthError::Weak);
         }
         let hash = hash_password(password);
@@ -445,6 +449,8 @@ mod tests {
         let token = test.auth.setup_token().unwrap();
         assert_eq!(test.auth.setup(ip(1), "guess", "long enough", WEEK).err(), Some(AuthError::Wrong));
         assert_eq!(test.auth.setup(ip(1), &token, "short", WEEK).err(), Some(AuthError::Weak));
+        let seven_in_nine_bytes = "\u{f1}and\u{fa}es";
+        assert_eq!(test.auth.setup(ip(1), &token, seven_in_nine_bytes, WEEK).err(), Some(AuthError::Weak));
         let session = test.auth.setup(ip(1), &token, "long enough", WEEK).unwrap();
         assert_eq!(test.auth.session(&session.cookie), Some(session.csrf));
         assert_eq!(test.auth.setup(ip(1), &token, "another one", WEEK).err(), Some(AuthError::AlreadySetUp));

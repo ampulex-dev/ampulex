@@ -263,8 +263,19 @@ class Store {
     try {
       const applied = await call<Applied>('PUT', '/config', { revision: this.revision, config: sent });
       this.warnings = saidAfterSave(applied.warnings);
-      // What was sent is saved, also when it cannot be read back.
-      if (await this.loadUnlessMoved(sent?.panel, sent)) this.saved = sent;
+      let isRead = false;
+      try {
+        isRead = !(await this.loadUnlessMoved(sent?.panel, sent));
+      } catch {
+        // What was sent is saved, also when it cannot be read back.
+      }
+      if (!isRead) {
+        this.saved = sent;
+        this.revision = applied.revision;
+        this.issues = [];
+        this.error = '';
+        this.conflict = false;
+      }
       return true;
     } catch (error) {
       if (!(error instanceof ApiFailure)) throw error;
