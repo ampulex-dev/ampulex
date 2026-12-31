@@ -19,7 +19,8 @@ the proxy tries again every 15 seconds.
 The automatic configuration sends names in `dns.local_names` and `dns.record`, and addresses of private networks, past
 the proxy, which connects neither to this server nor to other private networks. It holds those names only when it is
 asked for under an address, a name without dots or one of those names, so a website that leads its own name to this
-server (DNS rebinding) cannot read them.
+server (DNS rebinding) cannot read them. For names that lead to Tailscale addresses, add the suffix, such as `ts.net`, to
+`dns.local_names` with a `[[dns.route]]` to the server that knows them.
 
 Inspection means that this server can read the HTTPS traffic of that device. Banks, health, government and update services
 are left out by default; add your own under **Never inspect**.

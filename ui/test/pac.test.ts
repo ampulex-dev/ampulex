@@ -33,6 +33,11 @@ describe('the automatic proxy configuration', () => {
     ['192.168.1.2', 'DIRECT'],
     ['10.1.2.3', 'DIRECT'],
     ['172.31.0.1', 'DIRECT'],
+    ['100.64.0.1', 'DIRECT'],
+    ['100.101.102.103', 'DIRECT'],
+    ['100.127.255.254', 'DIRECT'],
+    ['100.63.0.1', 'PROXY'],
+    ['100.128.0.1', 'PROXY'],
     ['router', 'DIRECT'],
     // Only what the records and local names say.
     ['example.com', 'PROXY'],

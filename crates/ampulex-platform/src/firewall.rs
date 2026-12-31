@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt::Write as _,
     io::{self, Write as _},
+    net::{IpAddr, Ipv6Addr},
     process::{Command, Stdio},
 };
 
@@ -25,6 +26,19 @@ const LOCAL_V4: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.2
 /// `::ffff:0:0/96` holds the IPv4 addresses: an IPv6 packet that is sent to one
 /// matches no rule for IPv4, not even the one for this machine's own.
 const LOCAL_V6: &str = "::/127, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8";
+
+/// [`LOCAL_V6`] and [`LOCAL_V4`] as NAT64 writes them, below `64:ff9b::/96`.
+/// Public addresses there are the way of IPv6-only devices to IPv4 sites.
+fn local_v6() -> String {
+    let translated = LOCAL_V4.split(", ").filter_map(|network| {
+        let network: Cidr = network.parse().ok()?;
+        let IpAddr::V4(address) = network.address else { return None };
+        let [a, b, c, d] = address.octets().map(u16::from);
+        let address = Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, a << 8 | b, c << 8 | d);
+        Some(format!(", {address}/{}", 96 + network.prefix))
+    });
+    std::iter::once(LOCAL_V6.to_owned()).chain(translated).collect()
+}
 
 /// Which devices are redirected. Rules apply in order; the first match counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +120,7 @@ pub fn script(plan: &Plan) -> Result<String, String> {
         let _ = writeln!(devices, "    {} {action}", condition(&rule.matches)?);
     }
     let others = if plan.others { "goto redirected" } else { "return" };
-    let port = plan.port;
+    let (port, local_v6) = (plan.port, local_v6());
     let mut script = format!(
         "add table {TABLE}\ndelete table {TABLE}\n\
 table {TABLE} {{
@@ -117,7 +131,7 @@ table {TABLE} {{
     iifname != @active return
     fib daddr type local return
     ip daddr {{ {LOCAL_V4} }} return
-    ip6 daddr {{ {LOCAL_V6} }} return
+    ip6 daddr {{ {local_v6} }} return
 {attached}    tcp dport != {{ 80, 443 }} return
     meta l4proto != tcp return
 {devices}    {others}
@@ -127,7 +141,7 @@ table {TABLE} {{
     type filter hook forward priority filter; policy accept;
     iifname != @active return
     ip daddr {{ {LOCAL_V4} }} return
-    ip6 daddr {{ {LOCAL_V6} }} return
+    ip6 daddr {{ {local_v6} }} return
     meta l4proto != udp return
     udp dport != 443 return
 {attached}"
@@ -299,7 +313,7 @@ mod tests {
             let first_device = rules.find("saddr").unwrap();
             for exception in [
                 format!("ip daddr {{ {LOCAL_V4} }} return"),
-                format!("ip6 daddr {{ {LOCAL_V6} }} return"),
+                format!("ip6 daddr {{ {} }} return", local_v6()),
                 "ip daddr 203.0.113.0/24 return".into(),
                 "ip6 daddr 2001:db8:0:1::/64 return".into(),
             ] {
@@ -310,6 +324,12 @@ mod tests {
         for mapped in script.match_indices("ip6 daddr {").map(|(at, _)| &script[at..]) {
             let set = mapped.split('}').next().unwrap();
             assert!(set.contains("::ffff:0:0/96"), "{set} | expected: the IPv4 addresses as IPv6 has them");
+            // The local ones only: the others are how IPv6-only devices reach sites.
+            let translated: Vec<_> = set.split(", ").filter(|n| n.starts_with("64:ff9b::")).collect();
+            assert_eq!(translated.len(), LOCAL_V4.split(", ").count(), "{set}");
+            for expected in ["64:ff9b::a00:0/104", "64:ff9b::6440:0/106", "64:ff9b::c0a8:0/112"] {
+                assert!(translated.contains(&expected), "{translated:?} | expected: {expected}");
+            }
         }
         // Every forwarded packet passes this chain, so few reach these rules.
         let quic = script.split("chain quic").nth(1).unwrap();

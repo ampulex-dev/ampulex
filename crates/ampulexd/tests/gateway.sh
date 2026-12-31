@@ -281,6 +281,9 @@ on router nft delete table inet stray
 check "IPv4: the explicit proxy does not reach them from another network" 502 "$(by_proxy 10.9.0.1 198.51.100.2)"
 check "IPv6: the explicit proxy does not reach them from another network" 502 "$(by_proxy '[fd09::1]' '[2001:db8::2]')"
 check "IPv6: the explicit proxy reaches what is farther away" 200 "$(by_proxy '[fd09::1]' '[2001:db8:1::2]')"
+# Another change comes just before, as when an interface starts.
+on router ip addr add 198.51.100.77/32 dev lan-origin
+sleep 0.05
 on router ip -6 addr add 2001:db8:2::1/64 dev lan-origin nodad
 on origin ip -6 addr add 2001:db8:2::2/64 dev eth0 nodad
 added=$(date +%s%N)
@@ -289,6 +292,7 @@ check "the rules follow a new address" yes "$(wait_until 20 transparent_to 2001:
 waited=$((($(date +%s%N) - added) / 1000000))
 check "the rules follow at once (took $waited ms)" yes "$([ "$waited" -lt 450 ] && echo yes)"
 check "a network that appeared is left alone" "origin 200" "$(fetch '[2001:db8:2::2]' 3 blocked.example)"
+on router ip addr del 198.51.100.77/32 dev lan-origin
 on router ip -6 addr del 2001:db8:2::1/64 dev lan-origin
 on origin ip -6 addr del 2001:db8:2::2/64 dev eth0
 check "the rules follow a removed address" yes "$(wait_until 20 not_transparent_to 2001:db8:2::/64 && echo yes)"
