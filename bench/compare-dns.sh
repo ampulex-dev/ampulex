@@ -10,6 +10,8 @@
 # PROGRAMS="ampulex pihole" measures only these. Each line of results.tsv in the
 # printed directory is one measurement.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(dirname "$0")/lib.sh"
 image=$1 load=$(realpath "$2") upstream=$(realpath "$3") rounds=${5:-3}
 work=$(mktemp -d)
 chmod 755 "$work"
@@ -22,10 +24,10 @@ python3 -m http.server --bind $gateway 5380 >/dev/null 2>&1 & http_pid=$!
 trap 'docker rm -fv ampulex-compared >/dev/null 2>&1; kill $upstream_pid $http_pid; docker network rm $net >/dev/null' EXIT
 
 # Names in the list, names that are not, and names that nobody asked for before.
-grep -oP '^\|\|\K[a-z0-9.-]+(?=\^$)' list.txt | shuf -n 400 --random-source=list.txt > blocked.txt
+grep -oP '^\|\|\K[a-z0-9.-]+(?=\^$)' list.txt | tee names.txt | shuf -n 400 --random-source=list.txt > blocked.txt
 head -1 blocked.txt > probe.txt
 # Blocky does not read AdBlock syntax. Its own syntax for a domain and all below it:
-grep -oP '^\|\|\K[a-z0-9.-]+(?=\^$)' list.txt | sed 's/^/*./' > blocky.txt
+sed 's/^/*./' names.txt > blocky.txt
 seq -f 'host%g.site.example.org' 400 > allowed.txt
 paste -d '\n' allowed.txt blocked.txt > known.txt
 seq -f 'new%g.fresh.example.org' 60000 > fresh.txt
@@ -85,11 +87,6 @@ sys.exit(answer[3] & 15 not in (0, 3) or b"\xc0\x00\x02\x01" in answer)
 PY
 }
 wait_for_filter() { for _ in $(seq 600); do is_filtering && return; sleep 0.1; done; echo "$1 does not block" >&2; docker logs ampulex-compared | tail -20 >&2; exit 1; }
-group() { echo "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' ampulex-compared).scope"; }
-# The proportional memory of all processes. The counters of the group leave out
-# pages of files that an earlier container read first.
-memory() { for pid in $(cat "$(group)/cgroup.procs"); do cat "/proc/$pid/smaps_rollup"; done | awk '/^Pss:/ {s += $2} END {printf "%.1f", s / 1024}'; }
-cpu() { awk '/^usage_usec/ {print $2}' "$(group)/cpu.stat"; }
 record() { printf '%s\t%s\t%s\n' "$program" "$1" "$2" | tee -a results.tsv; }
 measure() { # <name> <names> <seconds> <clients> [rate]
     local before after result
@@ -107,7 +104,7 @@ measure() { # <name> <names> <seconds> <clients> [rate]
 for round in $(seq "$rounds"); do
     for program in ${PROGRAMS:-ampulex adguard pihole blocky}; do
         echo "# round $round: $program"
-        sync; echo 3 > /proc/sys/vm/drop_caches
+        drop_caches
         start "$program"
         wait_for_filter "$program"
         docker restart -t 5 ampulex-compared >/dev/null
@@ -126,9 +123,4 @@ for round in $(seq "$rounds"); do
     done
 done
 
-echo
-echo "Medians of $rounds rounds, from $work/results.tsv"
-sort -t "$(printf '\t')" -k2,2 -k1,1 -k3,3g results.tsv | awk -F '\t' '
-    function flush() { if (count) printf "%-34s %-8s %s\n", what, who, value[int((count + 1) / 2)] }
-    $1 != who || $2 != what { flush(); count = 0; who = $1; what = $2 }
-    { value[++count] = $3 } END { flush() }'
+medians "$rounds" 34 8

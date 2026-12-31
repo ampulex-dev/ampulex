@@ -9,6 +9,8 @@
 # ones, on purpose, so this builds a variant that also trusts this one.
 set -euo pipefail
 source=$(realpath "$(dirname "$0")/..") rounds=${1:-3}
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$source/bench/lib.sh"
 work=$(mktemp -d)
 chmod 755 "$work"
 cd "$work"
@@ -83,7 +85,7 @@ max_filedescriptors 65536
 SQUID
 sed 's/^MODE/ssl_bump splice all/' squid.conf > squid-tunnel.conf
 sed 's/^MODE/ssl_bump peek step1\nssl_bump bump all/' squid.conf > squid-inspect.conf
-{ echo '{+block{ads}}'; sed 's/^/./' domains.txt; } > privoxy-tunnel.action
+{ echo '{+block{ads}}'; cat squid-domains.txt; } > privoxy-tunnel.action
 { echo '{+https-inspection}'; echo '/'; cat privoxy-tunnel.action; } > privoxy-inspect.action
 for mode in tunnel inspect; do printf 'listen-address 0.0.0.0:8080\nconfdir /etc/privoxy\nactionsfile /c/privoxy-%s.action\nca-directory /c\nca-cert-file ca.crt\nca-key-file ca.key\ncertificate-directory /certs\ntrusted-cas-file /c/root.pem\nmax-client-connections 2000\nkeep-alive-timeout 60\nconnection-sharing 1\ntoggle 1\n' $mode > privoxy-$mode.conf; done
 cat > block.py <<'PY'
@@ -129,10 +131,6 @@ start() { # <program> <tunnel|inspect>
         privoxy) docker run "${common[@]}" ampulex-bench-proxies privoxy --no-daemon "/c/privoxy-$2.conf" ;;
     esac >/dev/null
 }
-group() { echo "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' ampulex-compared).scope"; }
-# See compare-dns.sh.
-memory() { for pid in $(cat "$(group)/cgroup.procs"); do cat "/proc/$pid/smaps_rollup"; done | awk '/^Pss:/ {s += $2} END {printf "%.1f", s / 1024}'; }
-cpu() { awk '/^usage_usec/ {print $2}' "$(group)/cpu.stat"; }
 record() { printf '%s\t%s\t%s\n' "$program" "$mode: $1" "$2" | tee -a results.tsv; }
 through() { taskset -c 8-"$(($(nproc) - 1))" oha --no-tui --insecure --output-format json -x http://$server:8080 --connect-to "origin.example.org:443:$origin:443" "$@"; }
 measure() { # <name> <oha options...>
@@ -169,7 +167,7 @@ for round in $(seq "$rounds"); do for mode in ${MODES:-tunnel inspect}; do for p
     # A new container each time, so that no measurement affects the next.
     for test in small page large new; do
         docker rm -fv ampulex-compared >/dev/null 2>&1 || true
-        sync; echo 3 > /proc/sys/vm/drop_caches
+        drop_caches
         cat site/* >/dev/null # The origin does not wait for the disk.
         start "$program" "$mode"
         for _ in $(seq 100); do curl -sko /dev/null -x http://$server:8080 -m 2 $url/small.txt && break; sleep 0.2; done
@@ -191,9 +189,4 @@ for round in $(seq "$rounds"); do for mode in ${MODES:-tunnel inspect}; do for p
     docker rm -fv ampulex-compared >/dev/null
 done; done; done
 
-echo
-echo "Medians of $rounds rounds, from $work/results.tsv"
-sort -t "$(printf '\t')" -k2,2 -k1,1 -k3,3g results.tsv | awk -F '\t' '
-    function flush() { if (count) printf "%-52s %-10s %s\n", what, who, value[int((count + 1) / 2)] }
-    $1 != who || $2 != what { flush(); count = 0; who = $1; what = $2 }
-    { value[++count] = $3 } END { flush() }'
+medians "$rounds" 52 10
