@@ -150,3 +150,64 @@ describe('changes of attributes', () => {
     });
   }
 });
+
+/** `generic.js` in a page whose requests and timers the test controls. */
+async function genericPage(answer: () => Promise<unknown>) {
+  const source = await Bun.file(new URL('../generic.js', directory)).text();
+  const requests: { classes: string[]; ids: string[] }[] = [];
+  const timers: { id: number; run: () => unknown; delay: number }[] = [];
+  let lastTimer = 0;
+  const delays: number[] = [];
+  let observer: (changes: unknown[]) => void = () => {};
+  const element = (id: string, ...classList: string[]) => ({
+    nodeType: 1,
+    id,
+    classList,
+    querySelectorAll: () => [],
+  });
+  const root = element('root', 'dark');
+  const page = createContext({
+    fetch: async (_: string, init: { body: string }) => {
+      requests.push(JSON.parse(init.body));
+      return answer();
+    },
+    setTimeout: (run: () => unknown, delay: number) => {
+      timers.push({ id: ++lastTimer, run, delay });
+      return lastTimer;
+    },
+    clearTimeout: (id: number) => {
+      const at = timers.findIndex((timer) => timer.id === id);
+      if (at >= 0) timers.splice(at, 1);
+    },
+    location: { href: 'https://site.example/' },
+    document: { querySelectorAll: () => [root], adoptedStyleSheets: [] },
+    MutationObserver: class {
+      constructor(report: (changes: unknown[]) => void) {
+        observer = report;
+      }
+      observe() {}
+    },
+  });
+  runInContext('var window = globalThis;', page);
+  runInContext(`(${source})('https://a.example/generic')`, page);
+  /** Runs the timers until there are none, and records their delays. */
+  const run = async () => {
+    for (let timer = timers.shift(); timer; timer = timers.shift()) {
+      delays.push(timer.delay);
+      await timer.run();
+      await settled();
+    }
+  };
+  const add = (name: string) => observer([{ type: 'childList', addedNodes: [element('', name)] }]);
+  return { requests, delays, run, add };
+}
+
+describe('generic rules', () => {
+  const nothing = () => Promise.resolve({ ok: true, json: async () => [] });
+
+  test('are asked for the class and id of the root element', async () => {
+    const page = await genericPage(nothing);
+    await page.run();
+    expect(page.requests).toEqual([expect.objectContaining({ classes: ['dark'], ids: ['root'] })]);
+  });
+});

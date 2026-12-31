@@ -54,4 +54,7 @@
     }
     schedule();
   }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["class", "id"] });
+  // What is there already, such as the class of `<html>`, is never reported.
+  for (const element of document.querySelectorAll("[id],[class]")) scan(element);
+  schedule();
 }
