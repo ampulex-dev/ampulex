@@ -40,13 +40,11 @@ api_types! {
     #[derive(Default)]
     pub struct Capabilities {
         pub proxy: bool,
-        pub quic: bool,
         /// Transparent mode needs Linux, nftables and a daemon started as root.
         pub transparent: bool,
         /// The CA key is out of reach of the DNS process.
         pub isolated_ca: bool,
         pub mac_matching: bool,
-        pub platform: String,
     }
 
     pub struct SetupRequest {
@@ -218,8 +216,6 @@ api_types! {
         pub state: HealthState,
         /// Smoothed answer time in microseconds; 0 before the first answer.
         pub latency_us: u32,
-        /// Time that 95% of recent answers beat.
-        pub p95_us: u32,
         pub queries: u64,
         pub failures: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,7 +319,6 @@ api_types! {
         pub fingerprint: String,
         /// Unix time in seconds.
         pub expires: u64,
-        pub intermediate_expires: u64,
         /// The root key was exported and removed from this machine.
         pub root_offline: bool,
     }

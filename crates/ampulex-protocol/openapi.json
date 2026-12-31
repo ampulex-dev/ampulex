@@ -146,11 +146,6 @@
             "description": "SHA-256 of the root certificate.",
             "type": "string"
           },
-          "intermediate_expires": {
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
           "root_offline": {
             "description": "The root key was exported and removed from this machine.",
             "type": "boolean"
@@ -159,7 +154,6 @@
         "required": [
           "fingerprint",
           "expires",
-          "intermediate_expires",
           "root_offline"
         ],
         "type": "object"
@@ -223,13 +217,7 @@
           "mac_matching": {
             "type": "boolean"
           },
-          "platform": {
-            "type": "string"
-          },
           "proxy": {
-            "type": "boolean"
-          },
-          "quic": {
             "type": "boolean"
           },
           "transparent": {
@@ -239,11 +227,9 @@
         },
         "required": [
           "proxy",
-          "quic",
           "transparent",
           "isolated_ca",
-          "mac_matching",
-          "platform"
+          "mac_matching"
         ],
         "type": "object"
       },
@@ -2229,12 +2215,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "p95_us": {
-            "description": "Time that 95% of recent answers beat.",
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
-          },
           "pool": {
             "type": "string"
           },
@@ -2255,7 +2235,6 @@
           "url",
           "state",
           "latency_us",
-          "p95_us",
           "queries",
           "failures"
         ],

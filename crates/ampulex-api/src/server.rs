@@ -663,7 +663,7 @@ async fn api<B: Backend>(
             backend.flush_cache();
             empty()
         }
-        RouteId::Proxy => ok(backend.proxy().await),
+        RouteId::Proxy => ok(backend.proxy()),
         RouteId::ProxyCa => {
             let mut response = Response::new(self::body(backend.proxy_ca()?));
             let headers = response.headers_mut();
@@ -679,7 +679,7 @@ async fn api<B: Backend>(
             empty()
         }
         RouteId::ClearPassthrough => {
-            backend.clear_passthrough().await?;
+            backend.clear_passthrough();
             empty()
         }
         RouteId::Tokens => ok(auth.tokens()),
@@ -882,7 +882,7 @@ mod tests {
         }
         fn pause(&self, _: u64) {}
         fn flush_cache(&self) {}
-        async fn proxy(&self) -> ProxyStatus {
+        fn proxy(&self) -> ProxyStatus {
             unimplemented!()
         }
         fn proxy_ca(&self) -> ApiResult<String> {
@@ -891,7 +891,7 @@ mod tests {
         async fn rotate_ca(&self) -> ApiResult<()> {
             unimplemented!()
         }
-        async fn clear_passthrough(&self) -> ApiResult<()> {
+        fn clear_passthrough(&self) {
             unimplemented!()
         }
     }

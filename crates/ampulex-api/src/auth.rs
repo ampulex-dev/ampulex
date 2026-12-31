@@ -385,7 +385,7 @@ impl Auth {
             if stored.tokens.len() >= MAX_TOKENS {
                 return None;
             }
-            let (id, token) = (secret::<4>(), format!("tpt_{}", secret::<32>()));
+            let (id, token) = (secret::<4>(), format!("ampulex_{}", secret::<32>()));
             let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let name = name.chars().filter(|c| !c.is_control()).take(64).collect();
             stored.tokens.push(StoredToken { id: id.clone(), name, created, hash: sha256(&token) });
@@ -515,7 +515,7 @@ mod tests {
     fn tokens_are_stored_hashed_and_can_be_revoked() {
         let test = TestAuth::ready("tokens");
         let created = test.auth.create_token("backup\nscript").unwrap().unwrap();
-        assert!(test.auth.is_token(&created.token) && !test.auth.is_token("tpt_0"));
+        assert!(test.auth.is_token(&created.token) && !test.auth.is_token("ampulex_0"));
         assert!(test.auth.is_token(test.auth.local_token()));
         assert_eq!(test.auth.tokens()[0].name, "backupscript");
         let file = fs::read_to_string(&test.path).unwrap();

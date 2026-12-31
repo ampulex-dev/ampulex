@@ -345,10 +345,6 @@ impl Authority {
         self.root_expires.unix_timestamp()
     }
 
-    pub fn intermediate_expires(&self) -> i64 {
-        self.intermediate_expires.unix_timestamp()
-    }
-
     fn is_outdated(&self) -> bool {
         let intermediate = (self.intermediate_starts, self.intermediate_expires);
         let root = (self.root_starts, self.root_expires);

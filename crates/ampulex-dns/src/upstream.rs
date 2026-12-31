@@ -542,7 +542,6 @@ impl Upstreams {
                     url: upstream.url.to_string(),
                     state: health.state(),
                     latency_us: health.latency_us(),
-                    p95_us: health.p95_us(),
                     queries: upstream.queries.load(Ordering::Relaxed),
                     failures: upstream.failures.load(Ordering::Relaxed),
                     last_error: lock(&upstream.last_error).clone(),
