@@ -18,4 +18,4 @@ cp -R "$1/." "$work/panel"
 find "$work/panel" -type f -exec gzip -9n {} +
 cp "$root/LICENSE" "$work/panel"
 find "$work/panel" -type d -exec chmod 755 {} + -o -exec chmod 644 {} +
-tar -C "$work/panel" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - . | gzip -9n > "$2"
+tar -C "$work/panel" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -I 'gzip -9n' -cf "$2" .

@@ -8,11 +8,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 seconds=${1:-60}
+failed=
 for target in dns client_hello lists domain_set urls page; do
     mkdir -p "fuzz/corpus/$target"
     set -- "fuzz/corpus/$target"
     [ ! -d "fuzz/seeds/$target" ] || set -- "$@" "fuzz/seeds/$target"
     echo "# $target"
-    cargo +nightly fuzz run "$target" "$@" -- -max_total_time="$seconds" -max_len=4096 -timeout=10 -print_final_stats=1
+    cargo +nightly fuzz run "$target" "$@" -- -max_total_time="$seconds" -max_len=4096 -timeout=10 -print_final_stats=1 || failed="$failed $target"
 done
+[ -z "$failed" ] || { echo "FAILED:$failed | expected: no target fails"; exit 1; }
 echo "no target failed"
