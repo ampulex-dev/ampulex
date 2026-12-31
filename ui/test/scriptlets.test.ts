@@ -4,9 +4,11 @@ import { createContext, runInContext } from 'node:vm';
 
 const directory = new URL('../../crates/ampulex-rewrite/src/scriptlets/', import.meta.url);
 
+const sourceOf = (name: string) => Bun.file(new URL(`${name}.js`, directory)).text();
+
 /** Stands in for a page: a global object with what the scriptlets use. */
 async function fakePage(name: string, ...args: string[]) {
-  const source = await Bun.file(new URL(`${name}.js`, directory)).text();
+  const source = await sourceOf(name);
   const page = createContext({ addEventListener: () => {} });
   const run = (code: string) => runInContext(code, page);
   run('var window = globalThis; var document = { currentScript: null };');
@@ -67,4 +69,27 @@ test('abort-current-script keeps an accessor that the object inherits', async ()
   expect(page.run('document.cookie')).toBe('c=3');
   page.run("document.currentScript = { textContent: 'advert()' }");
   expect(() => page.run('document.cookie')).toThrow('ampulex-');
+});
+
+describe('rules below one object that the page has not created yet', () => {
+  const create = 'window.lib = window.lib || {}; window.lib = window.lib || {}; lib.ads = lib.ads || {};';
+
+  for (const [name, first, second] of [
+    ['set-constant', ['lib.ads.show', 'false'], ['lib.ads.track', 'false']],
+    ['set-constant', ['lib.first', 'false'], ['lib.second', 'false']],
+    ['abort-on-property-read', ['lib.ads.show'], ['lib.ads.track']],
+    ['abort-on-property-read', ['lib.first'], ['lib.second']],
+  ] as const) {
+    test(`${name}: ${first[0]} and ${second[0]}`, async () => {
+      const page = await fakePage(name, ...first);
+      const other = await sourceOf(name);
+      page.install();
+      page.run(`(${other})(...${JSON.stringify(second)})`);
+      page.run(create);
+      for (const path of [first[0], second[0]]) {
+        if (name === 'set-constant') expect([path, page.run(path)]).toEqual([path, false]);
+        else expect(() => page.run(path), path).toThrow('ampulex-');
+      }
+    });
+  }
 });
