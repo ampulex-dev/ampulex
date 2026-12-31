@@ -53,6 +53,9 @@ struct Meta {
     file_bytes: u64,
     domains: u64,
     skipped: u64,
+    /// Bytes of its regular expressions, see [`Compiler::surely_fits`].
+    #[serde(default)]
+    regex_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,12 +515,14 @@ impl Lists {
         let new: Vec<_> = new.map(|(index, input)| (index as u8, input)).collect();
         // A set that is too large needs the text again as soon as the limit
         // changes, so usually the text goes while it is read, else later.
-        let (rules, text_bytes) = {
+        let (rules, regex_bytes, text_bytes) = {
             let state = self.state();
             let lists = new.iter().filter_map(|(_, input)| state.index.lists.get(&input.0));
-            lists.fold((0, 0), |(rules, bytes), m| (rules + m.domains, bytes + m.file_bytes))
+            lists.fold((0, 0, 0), |(rules, regex, bytes), m| {
+                (rules + m.domains, regex + m.regex_bytes, bytes + m.file_bytes)
+            })
         };
-        let takes = deletes && compiler.surely_fits(new.len() as u32, rules);
+        let takes = deletes && compiler.surely_fits(new.len() as u32, rules, regex_bytes);
         let has_room = |needed| {
             self.check_room(needed).inspect_err(|_| {
                 // The text would only take the memory that is missing.
@@ -687,6 +692,7 @@ impl Lists {
                     file_bytes,
                     domains: found.count.domains,
                     skipped: found.count.skipped,
+                    regex_bytes: found.count.regex_bytes,
                     etag: validators.etag,
                     modified: validators.modified,
                     ..Meta::default()
@@ -1710,6 +1716,19 @@ mod tests {
             // Both hash with the seed of the first set.
             assert!(read_set(&fixture) == quick, "{what}: another set than from a full compilation");
         }
+    }
+
+    /// Any two of these expressions fit into a set, but not all three.
+    #[tokio::test]
+    async fn an_expression_that_was_dropped_for_lack_of_room_comes_back() {
+        let texts = ["/(.?){400}a[.]com/\n", "/(.?){400}b[.]com/\n", "/(.?){400}c[.]com/\n"];
+        let mut fixture = Fixture::new("dropped", &texts);
+        let set = fixture.update(1).await.unwrap();
+        assert!(blocks(&set, "b.com") && !blocks(&set, "c.com"), "expected: room for the first two only");
+        fixture.config.filter.list[0].enabled = false;
+        let set = fixture.lists.compile(&fixture.config, 2).unwrap();
+        assert!(!blocks(&set, "a.com"));
+        assert!(blocks(&set, "c.com"), "c.com is not blocked although its list has room now");
     }
 
     #[tokio::test]

@@ -31,6 +31,8 @@ pub struct ListCount {
     /// Whether this is a list at all, and not a web page or other text. Lists
     /// of only cosmetic or URL rules have no domains but are fine.
     pub is_list: bool,
+    /// Bytes that its regular expressions take in a set, see `regex.rs`.
+    pub regex_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -145,7 +147,7 @@ impl Compiler {
     /// The new set hashes with the seed of the earlier one, so this has to come
     /// before the first rule.
     ///
-    /// Returns `false` if the set may not know every list of each rule.
+    /// Returns `false` if the set cannot be kept, see [`DomainSet::can_be_kept`].
     pub fn keep(&mut self, set: DomainSet, places: &[Option<u8>]) -> bool {
         assert!(self.runs.iter().all(Vec::is_empty), "rules were added before those of the earlier set");
         if !set.can_be_kept() {
@@ -169,8 +171,9 @@ impl Compiler {
 
     /// Whether the set will be within the limit and [`Plan::can_be_kept`], even
     /// if `lists` more lists with `rules` rules in all have nothing in common
-    /// with the others.
-    pub fn surely_fits(&self, lists: u32, rules: u64) -> bool {
+    /// with the others. Their regular expressions take `regex_bytes`, see
+    /// [`ListCount::regex_bytes`].
+    pub fn surely_fits(&self, lists: u32, rules: u64, regex_bytes: u64) -> bool {
         const MAX_ENTRY: u64 = 7 + 2;
         const TABLES: u64 = 64 << 10;
         let known = self.runs.iter().flatten().map(|run| run.keys.len()).sum::<usize>()
@@ -185,7 +188,10 @@ impl Compiler {
         // Any of the new rules may be a pattern, up to the most that a list can have.
         let new_patterns = u64::from(lists) * max_size(new_rules);
         let size = size.saturating_add(new_patterns + size_of_patterns(&self.patterns));
-        has_few_combos && size <= self.limit.min(u32::MAX.into())
+        let texts = self.patterns.keys().filter_map(|pattern| str::from_utf8(&pattern.text).ok());
+        let expressions = texts.filter(|text| text.starts_with('/')).filter_map(self::size).sum::<usize>();
+        let has_regex_room = regex_bytes.saturating_add(expressions as u64) <= MAX_SIZE as u64;
+        has_few_combos && has_regex_room && size <= self.limit.min(u32::MAX.into())
     }
 
     pub fn add_rule(&mut self, list: u8, rule: Rule<'_>) {
@@ -258,7 +264,7 @@ impl Compiler {
     pub fn plan(mut self) -> Result<Plan, CompileError> {
         self.apply_cancelled();
         // One pattern that a set refuses would cost all its rules.
-        let mut regex_size = 0;
+        let (mut regex_size, mut lacks_room) = (0, false);
         self.patterns.retain(|pattern, _| {
             let Some(text) = str::from_utf8(&pattern.text).ok().filter(|text| is_intact(text)) else {
                 return false;
@@ -266,9 +272,10 @@ impl Compiler {
             if !text.starts_with('/') {
                 return true;
             }
-            let size = size(text);
-            regex_size += size.unwrap_or(0);
-            size.is_some() && regex_size <= MAX_SIZE
+            let Some(size) = size(text) else { return false };
+            regex_size += size;
+            lacks_room |= regex_size > MAX_SIZE;
+            regex_size <= MAX_SIZE
         });
         // `add_rule` leaves runs unsorted, and merging those would lose rules.
         self.runs.iter_mut().flatten().for_each(Run::settle);
@@ -293,7 +300,9 @@ impl Compiler {
             return Err(CompileError::TooLarge { needed, limit });
         }
         let (runs, patterns, kept) = (self.runs, self.patterns, self.kept);
-        Ok(Plan { seed: self.seed, lists: self.lists.len(), names, runs, patterns, kept, sections, combos })
+        let is_partial = lacks_room || combos.is_full;
+        let lists = self.lists.len();
+        Ok(Plan { seed: self.seed, lists, names, runs, patterns, kept, sections, combos, is_partial })
     }
 
     /// Builds the set in memory; meant for short custom rule sets.
@@ -318,6 +327,8 @@ pub struct Plan {
     kept: Option<Kept>,
     sections: [SectionPlan; SECTIONS],
     combos: Combos,
+    /// Expressions or lists of rules were left out for lack of room.
+    is_partial: bool,
 }
 
 struct SectionPlan {
@@ -350,7 +361,7 @@ impl SectionPlan {
 impl Plan {
     /// Whether [`Compiler::keep`] will accept the set.
     pub fn can_be_kept(&self) -> bool {
-        self.combos.masks.len() < MAX_COMBOS
+        !self.is_partial
     }
 
     /// Bytes that the file takes beyond the memory that its keys give back while
@@ -414,6 +425,7 @@ impl Plan {
         push(self.names.len() as u64)?;
         push(self.patterns.len() as u64)?;
         push(at + combo_count * 8 + self.names.len() as u64)?;
+        push(self.is_partial.into())?;
         for number in 0..SECTIONS {
             if self.sections[number].count > 0 {
                 self.write_section(number, &mut body)?;
@@ -713,10 +725,12 @@ fn read_rules(
             && matches!(text, Cow::Borrowed(_))
             && parse_line(&text, |rule| {
                 let is_pattern = rule.scope == Scope::Pattern;
+                let mut regex_bytes = 0;
                 if is_pattern && rule.domain.starts_with('/') {
                     regexes += 1;
                     let size = if regexes <= MAX_REGEXES { size(rule.domain) } else { None };
-                    regex_size += size.unwrap_or(0);
+                    regex_bytes = size.unwrap_or(0);
+                    regex_size += regex_bytes;
                     is_excess = size.is_none() || regex_size > MAX_SIZE;
                 } else if is_pattern {
                     patterns += 1;
@@ -727,6 +741,7 @@ fn read_rules(
                 if is_excess {
                     return;
                 }
+                count.regex_bytes += regex_bytes as u64;
                 emit(rule);
                 (has_domains, has_pattern) = (true, is_pattern);
                 count.domains += u64::from(!rule.cancels);
@@ -1002,7 +1017,12 @@ mod tests {
         let text = "||good.com^\n1.2.3.4*\n/(?u)\\bads\\b/\n/(/\n/^ok[.]/\n";
         assert_eq!(
             inspect_list(text.as_bytes()).unwrap().count,
-            ListCount { domains: 3, skipped: 2, is_list: true }
+            ListCount {
+                domains: 3,
+                skipped: 2,
+                is_list: true,
+                regex_bytes: size("/^ok[.]/").unwrap() as u64
+            }
         );
         let mut compiler = Compiler::new(1, vec!["own".into()]);
         for line in text.lines() {
@@ -1020,7 +1040,7 @@ mod tests {
     fn allow_lists_invert_rules_and_case_is_ignored() {
         let mut compiler = Compiler::new(1, vec!["good".into()]);
         let count = compiler.add_list(0, true, &b"||Example.COM^\n||bad.com^$third-party\n"[..]).unwrap();
-        assert_eq!(count, ListCount { domains: 1, skipped: 1, is_list: true });
+        assert_eq!(count, ListCount { domains: 1, skipped: 1, is_list: true, regex_bytes: 0 });
         assert!(compiler.build().unwrap().lookup(b"www.example.com", ALL).unwrap().allow);
     }
 
@@ -1268,32 +1288,50 @@ mod tests {
         for (count, limit) in [(0, 80 << 10), (1, 80 << 10), (5_000, 640 << 10), (60_000, 2 << 20)] {
             let text: String = (0..count).map(|n| format!("||host{n}.example^\n")).collect();
             let mut compiler = Compiler::new(1, vec!["a".into(), "b".into()]).limit(limit);
-            assert!(compiler.surely_fits(2, 2 * count), "{count} rules twice in {limit} bytes");
+            assert!(compiler.surely_fits(2, 2 * count, 0), "{count} rules twice in {limit} bytes");
             for list in 0..2 {
                 compiler.add_list(list, list == 1, text.as_bytes()).unwrap();
             }
-            assert!(compiler.surely_fits(0, 0), "{count} known rules in {limit} bytes");
+            assert!(compiler.surely_fits(0, 0, 0), "{count} known rules in {limit} bytes");
             assert!(compiler.plan().is_ok_and(|plan| plan.can_be_kept()));
         }
         // Patterns take far more room than other rules.
         let long = |n| format!("||{n:04}{}*.example^\n", "a".repeat(80));
         let text: String = (0..MAX_PATTERNS).map(long).collect();
         let mut compiler = Compiler::new(1, vec!["a".into()]).limit(280 << 10);
-        assert!(compiler.surely_fits(1, MAX_PATTERNS as u64));
+        assert!(compiler.surely_fits(1, MAX_PATTERNS as u64, 0));
         compiler.add_list(0, false, text.as_bytes()).unwrap();
-        assert!(!compiler.surely_fits(1, MAX_PATTERNS as u64), "as many patterns again");
+        assert!(!compiler.surely_fits(1, MAX_PATTERNS as u64, 0), "as many patterns again");
         let plan = compiler.plan().unwrap();
         assert!(plan.extra_bytes() > 110 << 10, "{} bytes for patterns", plan.extra_bytes());
         let compiler = Compiler::new(1, Vec::new()).limit(1 << 20);
-        assert!(!compiler.surely_fits(1, 200_000), "200,000 rules do not fit into 1 MiB");
-        assert!(!compiler.surely_fits(1, u64::MAX));
-        assert!(!Compiler::new(1, Vec::new()).surely_fits(16, 100), "16 lists can form 65,536 groups");
-        assert!(!Compiler::new(1, Vec::new()).surely_fits(64, 100));
+        assert!(!compiler.surely_fits(1, 200_000, 0), "200,000 rules do not fit into 1 MiB");
+        assert!(!compiler.surely_fits(1, u64::MAX, 0));
+        assert!(!Compiler::new(1, Vec::new()).surely_fits(16, 100, 0), "16 lists can form 65,536 groups");
+        assert!(!Compiler::new(1, Vec::new()).surely_fits(64, 100, 0));
         let mut one = Compiler::new(1, vec!["a".into()]);
         one.add_list(0, false, &b"||a.com^\n"[..]).unwrap();
         let mut compiler = Compiler::new(1, vec!["a".into()]);
         assert!(compiler.keep(one.build().unwrap(), &[Some(0)]));
-        assert!(!compiler.surely_fits(63, 100), "63 lists double the one known group 63 times");
+        assert!(!compiler.surely_fits(63, 100, 0), "63 lists double the one known group 63 times");
+    }
+
+    /// Without its text, a list whose expression is left out could only be
+    /// downloaded again, over and over.
+    #[test]
+    fn a_set_surely_fits_only_with_room_for_every_expression() {
+        let rule = "/(.?){400}first/";
+        let bytes = inspect_list(rule.as_bytes()).unwrap().count.regex_bytes;
+        assert_eq!(bytes, size(rule).unwrap() as u64);
+        let room = MAX_SIZE as u64;
+        let mut compiler = Compiler::new(1, vec!["a".into()]);
+        for (new, expected) in [(room, true), (room + 1, false), (u64::MAX, false)] {
+            let fits = compiler.surely_fits(1, 1, new);
+            assert_eq!(fits, expected, "{new} bytes of expressions fit: {fits} | expected: {expected}");
+        }
+        compiler.add_list(0, false, rule.as_bytes()).unwrap();
+        assert!(compiler.surely_fits(1, 1, room - bytes), "no room beside the known expression");
+        assert!(!compiler.surely_fits(1, 1, room - bytes + 1), "the known expression takes no room");
     }
 
     /// `count` random rules of every kind for up to `hosts` names.
@@ -1388,6 +1426,43 @@ mod tests {
         assert_eq!(shortened, 164, "domains with one list left");
     }
 
+    /// Single lists that are among the groups already need no new place, so the
+    /// count of groups ends below the most that there can be.
+    #[test]
+    fn a_set_that_forgot_lists_cannot_be_kept_whatever_its_count() {
+        let mut compiler = Compiler::new(1, (0..17).map(|n| format!("list{n}")).collect());
+        for mask in 1u64..70_000 {
+            let domain = format!("host{mask}.example");
+            let rule = Rule {
+                domain: &domain,
+                scope: Scope::Suffix,
+                allow: false,
+                important: false,
+                cancels: false,
+            };
+            (0..17).filter(|list| mask >> list & 1 == 1).for_each(|list| compiler.add_rule(list, rule));
+        }
+        let plan = compiler.plan().unwrap();
+        assert!(!plan.can_be_kept(), "a plan with forgotten lists can be kept | expected: it cannot");
+        let set = DomainSet::from_bytes(plan.into_bytes().unwrap().into()).unwrap();
+        let groups = set.combos().len();
+        assert!(groups < MAX_COMBOS, "{groups} groups | expected: fewer than {MAX_COMBOS}");
+        assert!(!set.can_be_kept(), "a set with forgotten lists can be kept | expected: it cannot");
+        assert!(!Compiler::new(1, Vec::new()).keep(set, &[None; 17]), "kept a set with forgotten lists");
+    }
+
+    #[test]
+    fn a_set_that_dropped_an_expression_cannot_be_kept() {
+        let lists = ["/(.?){400}first/", "/(.?){400}second/", "/(.?){400}third/"];
+        let sizes = lists.map(|rule| size(rule).unwrap());
+        assert!(sizes.iter().all(|bytes| *bytes <= MAX_SIZE), "{sizes:?} | expected: each fits alone");
+        assert!(sizes.iter().sum::<usize>() > MAX_SIZE, "{sizes:?} | expected: not all together");
+        let set = compile(&lists);
+        assert_eq!(set.len(), 2);
+        assert!(!set.can_be_kept(), "a set without one of its expressions can be kept");
+        assert!(compile(&lists[..2]).can_be_kept(), "a set with all its expressions cannot be kept");
+    }
+
     #[test]
     fn exactly_as_many_groups_as_fit_are_all_kept() {
         let mut combos = Combos::default();
@@ -1408,7 +1483,7 @@ mod tests {
     #[test]
     fn counting_agrees_with_adding() {
         let list = b"||a.com^\n||a.com^\n# comment\n0.0.0.0 b.com c.com\nx.com##.ad\n\xff\xfe\n@@||d.com^";
-        let expected = ListCount { domains: 5, skipped: 2, is_list: true };
+        let expected = ListCount { domains: 5, skipped: 2, is_list: true, regex_bytes: 0 };
         assert_eq!(inspect_list(&list[..]).unwrap().count, expected);
         assert_eq!(Compiler::new(0, vec!["a".into()]).add_list(0, false, &list[..]).unwrap(), expected);
     }
@@ -1467,7 +1542,7 @@ mod tests {
     fn hostile_files_are_rejected_for_the_right_reason() {
         const SECTION: usize = 32 + 3 * 24;
         const TAIL: usize = SECTION + 24;
-        const PATTERNS: usize = HEADER_LEN - 16;
+        const PATTERNS: usize = HEADER_LEN - 24;
         const DIRECTORY: usize = HEADER_LEN + 100 * 8;
         let bytes = intact_file();
         assert_eq!(forge(&bytes, &[]).unwrap().len(), 102);
@@ -1510,6 +1585,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn files_of_an_earlier_format_are_refused() {
+        let error = forge(&intact_file(), &[(8, &5u32.to_le_bytes())]).unwrap_err().to_string();
+        assert!(error.contains("different format version"), "{error}");
+        // An empty set of version 5 is shorter than the header of this one.
+        let mut old = vec![0; HEADER_LEN - 8];
+        old[..8].copy_from_slice(&MAGIC);
+        old[8..12].copy_from_slice(&5u32.to_le_bytes());
+        assert!(DomainSet::from_bytes(old.into()).is_err(), "a short file of version 5 was accepted");
+    }
+
     /// Like the fuzz target `domain_set`, but part of every test run.
     #[test]
     fn forged_files_never_panic() {
@@ -1538,7 +1624,7 @@ mod tests {
         let mut compiler = Compiler::new(3, vec!["a".into()]);
         let text = format!("{}\n||ok.com^\n", "a".repeat(MAX_LINE * 3));
         let count = compiler.add_list(0, false, io::BufReader::with_capacity(16, text.as_bytes())).unwrap();
-        assert_eq!(count, ListCount { domains: 1, skipped: 1, is_list: true });
+        assert_eq!(count, ListCount { domains: 1, skipped: 1, is_list: true, regex_bytes: 0 });
     }
 
     fn inspect(text: &str, buffer: usize) -> Inspection {
