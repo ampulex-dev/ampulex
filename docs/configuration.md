@@ -206,8 +206,8 @@ extra_authorities = ["/etc/ampulex/home-ca.pem"]
 
 They count in addition to the public authorities, and a certificate still needs the right name and must not have expired.
 The user `ampulex` must be able to read the files, up to 16 of at most 1 MiB each; under the systemd unit they cannot be below
-`/home`. A file that cannot be used is refused when you change the setting. If one stops loading later, those in use
-stay until a restart. A start leaves it out, so that DNS works, and the panel names it. Changed files are read
+`/home`. A file that cannot be used is refused when you add it. If one stops loading later, its previous version stays
+in use until a restart. A start leaves it out, so that DNS works. The panel names it in both cases. Changed files are read
 again within an hour, or at once with `ampulex reload`. This is not for sites that inspected devices visit: one with a
 private certificate is passed through, and the browser checks it.
 

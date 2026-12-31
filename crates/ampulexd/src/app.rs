@@ -1,7 +1,7 @@
 //! The running daemon: owns every module and applies configuration changes.
 
 use crate::{
-    authorities::Authorities,
+    authorities::{self, Authorities, Problem},
     certificate::{self, Encrypted},
     config_file::{self, ConfigError, ConfigFile, Document},
     fetch::{self, Lookup},
@@ -193,14 +193,6 @@ fn rule_warnings(config: &Config) -> Arc<[String]> {
         .collect()
 }
 
-/// Says which files of `server.extra_authorities` do not load, after what
-/// happens `instead`.
-fn authority_problem(issues: &[ConfigIssue], instead: &str) -> Option<String> {
-    let errors: Vec<_> = issues.iter().map(|issue| issue.message.as_str()).collect();
-    (!errors.is_empty())
-        .then(|| format!("{instead} some of your certificate authorities: {}", errors.join("; ")))
-}
-
 /// A configuration that is ready to be applied.
 struct Prepared {
     new: Arc<Document>,
@@ -239,8 +231,9 @@ impl App {
         let has_disk = !files::is_in_memory(paths.cache());
         let lists = Lists::open(paths.cache().join("lists"), has_disk)
             .map_err(|e| format!("cannot open the list directory: {e}"))?;
-        let (authorities, issues) = Authorities::load(&config.server.extra_authorities);
-        let trusted = Trusted::new(authorities, authority_problem(&issues, "Works without"));
+        let (authorities, problems) =
+            Authorities::load(&config.server.extra_authorities, &Authorities::default());
+        let trusted = Trusted::new(authorities, authorities::describe(&problems));
         if let Some(problem) = &trusted.problem {
             eprintln!("ampulexd: {problem}");
         }
@@ -371,20 +364,25 @@ impl App {
         true
     }
 
-    /// The authorities of `config`. While the setting stays the same, files that
-    /// do not load any more do not stop a change: those in use stay.
+    /// The authorities of `config`. A file that the setting had before does not
+    /// stop a change when it does not load any more.
     fn trusted_by(&self, old: &Config, config: &Config) -> Result<Trusted, Vec<ConfigIssue>> {
         let paths = &config.server.extra_authorities;
-        let (authorities, issues) = Authorities::load(paths);
+        let (authorities, problems) = Authorities::load(paths, &read(&self.trusted).authorities);
+        let is_new = |problem: &&Problem| !old.server.extra_authorities.contains(&paths[problem.index]);
+        let issues: Vec<_> = problems
+            .iter()
+            .filter(is_new)
+            .map(|problem| ConfigIssue {
+                path: format!("server.extra_authorities.{}", problem.index),
+                message: problem.error.clone(),
+            })
+            .collect();
         if issues.is_empty() {
-            return Ok(Trusted::new(authorities, None));
+            Ok(Trusted::new(authorities, authorities::describe(&problems)))
+        } else {
+            Err(issues)
         }
-        if *paths != old.server.extra_authorities {
-            return Err(issues);
-        }
-        let current = read(&self.trusted);
-        let problem = current.problem.or_else(|| authority_problem(&issues, "Keeps the previous version of"));
-        Ok(Trusted { problem, ..current })
     }
 
     /// Lets list downloads use these authorities. The resolver has them already.

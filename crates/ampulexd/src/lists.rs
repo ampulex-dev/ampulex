@@ -144,6 +144,8 @@ struct State {
     requested: Vec<Option<String>>,
     /// Sets in a row that could not be written after their lists were deleted.
     failed_writes: u32,
+    /// Calls of [`Lists::retry_failed`].
+    retries: u64,
 }
 
 impl State {
@@ -313,7 +315,10 @@ impl Lists {
     /// Tells the update task to try failed lists again without the usual pause,
     /// because the reason may be gone.
     pub fn retry_failed(&self) {
-        self.state().index.lists.values_mut().for_each(|meta| meta.retry_at = 0);
+        let mut state = self.state();
+        state.retries += 1;
+        state.index.lists.values_mut().for_each(|meta| meta.retry_at = 0);
+        drop(state);
         self.wake.notify_one();
     }
 
@@ -641,12 +646,15 @@ impl Lists {
         lists: Vec<ListConfig>,
         config: &Config,
         lookup: &impl Lookup,
-        tls: &TlsConnector,
+        tls: impl Fn() -> TlsConnector,
     ) {
         for list in lists {
-            let result = self.update_one(&list, config, lookup, tls).await;
+            let retries = self.state().retries;
+            // Asked for each list, as the authorities can change meanwhile.
+            let result = self.update_one(&list, config, lookup, &tls()).await;
             let now = unix_seconds();
             let mut state = self.state();
+            let is_outdated = state.retries != retries;
             let meta = state.index.lists.entry(list.id.clone()).or_default();
             match result {
                 Ok(Some(new)) => *meta = new,
@@ -658,7 +666,9 @@ impl Lists {
                     }
                     meta.failures = meta.failures.saturating_add(1);
                     let first = if meta.updated == 0 { FIRST_DOWNLOAD_RETRY } else { FIRST_RETRY };
-                    meta.retry_at = now + retry_delay(first, meta.failures);
+                    // Without a pause if it failed under what is replaced by now.
+                    let pause = if is_outdated { 0 } else { retry_delay(first, meta.failures) };
+                    meta.retry_at = now + pause;
                     meta.error = Some(error);
                 }
             }
@@ -788,7 +798,7 @@ impl Lists {
             let requested = self.take_requests();
             let config = settings();
             for lists in self.due_groups(&config, &requested) {
-                self.update(lists, &config, lookup, &tls()).await;
+                self.update(lists, &config, lookup, &tls).await;
                 compile(config.clone()).await;
             }
             is_woken = self.wait(&config).await;
@@ -867,7 +877,7 @@ mod tests {
         /// One pass over all lists, as the daemon does it.
         async fn update_due(&self, config: &Config, lookup: &impl Lookup, tls: &TlsConnector) {
             for lists in self.due_groups(config, &self.take_requests()) {
-                self.update(lists, config, lookup, tls).await;
+                self.update(lists, config, lookup, || tls.clone()).await;
             }
         }
     }
@@ -930,6 +940,42 @@ mod tests {
 
     fn blocks(set: &DomainSet, name: &str) -> bool {
         set.lookup(name.as_bytes(), u64::MAX).is_some()
+    }
+
+    /// Finds no address, and may have failed lists tried again meanwhile.
+    struct RetryDuringLookup<'a> {
+        lists: &'a Lists,
+        is_retried: bool,
+    }
+
+    impl Lookup for RetryDuringLookup<'_> {
+        async fn addresses(&self, _: &str) -> Vec<std::net::IpAddr> {
+            if self.is_retried {
+                self.lists.retry_failed();
+            }
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn new_authorities_count_for_the_next_list_of_a_running_update() {
+        for is_retried in [false, true] {
+            let mut fixture = Fixture::new("authorities", &["", ""]);
+            for list in &mut fixture.config.filter.list {
+                list.url = format!("https://{}.example/list", list.id);
+            }
+            let lookup = RetryDuringLookup { lists: &fixture.lists, is_retried };
+            let asked = std::cell::Cell::new(0);
+            let tls = || {
+                asked.set(asked.get() + 1);
+                fixture.tls.clone()
+            };
+            fixture.lists.update(fixture.config.filter.list.clone(), &fixture.config, &lookup, tls).await;
+            assert_eq!(asked.get(), 2, "times that the TLS settings were asked for, with two lists");
+            // Each failed under what may have been replaced during its download.
+            let due = fixture.lists.due_now(&fixture.config, unix_seconds()).len();
+            assert_eq!(due, if is_retried { 2 } else { 0 }, "lists due at once, retried: {is_retried}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1452,7 +1498,7 @@ mod tests {
             for (n, group) in (1..).zip(self.lists.due_groups(&self.config, &requested)) {
                 assert_eq!(group.len(), 1, "lists that take memory at the same time");
                 downloaded.push(group[0].id.clone());
-                self.lists.update(group, &self.config, &NoLookup, &self.tls).await;
+                self.lists.update(group, &self.config, &NoLookup, || self.tls.clone()).await;
                 self.lists.compile(&self.config, seed + n);
             }
             downloaded
@@ -1694,7 +1740,7 @@ mod tests {
         fixture.rewrite(0, "||c.com^\n");
         fixture.lists.request_update(Some("list0".into()));
         let group = fixture.lists.due_groups(&fixture.config, &fixture.lists.take_requests()).concat();
-        fixture.lists.update(group, &fixture.config, &NoLookup, &fixture.tls).await;
+        fixture.lists.update(group, &fixture.config, &NoLookup, || fixture.tls.clone()).await;
         let file = fixture.lists.file("list0");
         let mut bytes = fs::read(&file).unwrap();
         let end = bytes.len();

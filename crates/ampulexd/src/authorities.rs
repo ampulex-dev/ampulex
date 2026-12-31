@@ -2,7 +2,6 @@
 //! downloads accept in addition to the public ones.
 
 use ampulex_dns::Resources;
-use ampulex_protocol::config::ConfigIssue;
 use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
@@ -15,32 +14,53 @@ use std::{
 /// Enough for a whole system store in one file.
 const MAX_FILE: u64 = 1 << 20;
 
-/// The certificates of `server.extra_authorities` that are in use.
+/// The certificates of each file of `server.extra_authorities` that is in use.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Authorities(Vec<CertificateDer<'static>>);
+pub struct Authorities(Vec<(String, Vec<CertificateDer<'static>>)>);
+
+/// Why a file is not in use as it is now.
+#[derive(Debug)]
+pub struct Problem {
+    /// Its position in the setting.
+    pub index: usize,
+    pub error: String,
+    /// Its version from before stays in use.
+    pub is_kept: bool,
+}
 
 impl Authorities {
-    /// Reads what can be read, and says what is wrong with the other files.
-    pub fn load(paths: &[String]) -> (Self, Vec<ConfigIssue>) {
-        let (mut certificates, mut issues) = (Vec::new(), Vec::new());
-        for (n, path) in paths.iter().enumerate() {
-            match read(path) {
-                Ok(found) => certificates.extend(found),
-                Err(message) => {
-                    issues.push(ConfigIssue { path: format!("server.extra_authorities.{n}"), message });
-                }
-            }
+    /// Reads the files at `paths`. For each that does not load, its version in
+    /// `previous` stays, if there is one.
+    pub fn load(paths: &[String], previous: &Self) -> (Self, Vec<Problem>) {
+        let (mut files, mut problems) = (Vec::new(), Vec::new());
+        for (index, path) in paths.iter().enumerate() {
+            let certificates = read(path).or_else(|error| {
+                let kept = previous.0.iter().find(|(known, _)| known == path);
+                problems.push(Problem { index, error, is_kept: kept.is_some() });
+                kept.map(|(_, certificates)| certificates.clone()).ok_or(())
+            });
+            files.extend(certificates.map(|certificates| (path.clone(), certificates)));
         }
-        (Self(certificates), issues)
+        (Self(files), problems)
     }
 
     /// These and the public authorities.
     pub fn roots(&self) -> RootCertStore {
         let mut roots = Resources::public_roots();
         // `read` has checked them.
-        roots.add_parsable_certificates(self.0.iter().cloned());
+        roots.add_parsable_certificates(self.0.iter().flat_map(|(_, certificates)| certificates).cloned());
         roots
     }
+}
+
+/// What the panel says about files that do not load.
+pub fn describe(problems: &[Problem]) -> Option<String> {
+    let each = problems.iter().map(|Problem { error, is_kept, .. }| {
+        let effect = if *is_kept { "its previous version stays in use" } else { "it is left out" };
+        format!("{error}; {effect}")
+    });
+    (!problems.is_empty())
+        .then(|| format!("Your certificate authorities: {}", each.collect::<Vec<_>>().join(". ")))
 }
 
 fn read(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
@@ -101,15 +121,23 @@ mod tests {
         params.self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap().pem()
     }
 
+    fn count(authorities: &Authorities) -> usize {
+        authorities.roots().len() - Resources::public_roots().len()
+    }
+
+    fn load(paths: &[&String], previous: &Authorities) -> (Authorities, Vec<Problem>) {
+        let paths: Vec<_> = paths.iter().map(|path| (*path).clone()).collect();
+        Authorities::load(&paths, previous)
+    }
+
     #[test]
     fn they_are_added_to_the_public_ones() {
         let folder = Folder::new("added");
         let both = folder.write("both.pem", authority() + &authority());
         let one = folder.write("one.pem", authority());
-        let (authorities, issues) = Authorities::load(&[both, one]);
-        assert_eq!(issues, []);
-        assert_eq!(authorities.roots().len(), Resources::public_roots().len() + 3);
-        assert_eq!(Authorities::default().roots().len(), Resources::public_roots().len());
+        let (authorities, problems) = load(&[&both, &one], &Authorities::default());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!((count(&authorities), count(&Authorities::default())), (3, 0));
     }
 
     #[test]
@@ -124,12 +152,34 @@ mod tests {
             (folder.write("text.pem", "hello"), "has no certificate"),
             (folder.write("damaged.pem", damaged), "invalid certificate"),
         ] {
-            let (authorities, issues) = Authorities::load(&[good.clone(), path.clone()]);
-            assert_eq!(authorities.0.len(), 1, "authorities next to {path}");
-            let [issue] = &issues[..] else { panic!("{path}: {issues:?} | expected: one problem") };
-            assert_eq!(issue.path, "server.extra_authorities.1");
-            assert!(issue.message.contains(expected), "{path}: {:?} | expected: {expected}", issue.message);
+            let (authorities, problems) = load(&[&good, &path], &Authorities::default());
+            assert_eq!(count(&authorities), 1, "authorities next to {path}");
+            let [Problem { index: 1, error, is_kept: false }] = &problems[..] else {
+                panic!("{path}: {problems:?} | expected: a problem with the second file")
+            };
+            assert!(error.contains(expected) && error.contains(&path), "{error} | expected: {expected}");
         }
+    }
+
+    #[test]
+    fn a_file_that_breaks_does_not_hold_back_the_others() {
+        let folder = Folder::new("kept");
+        let (broken, renewed) =
+            (folder.write("broken.pem", authority()), folder.write("renewed.pem", authority()));
+        let (before, _) = load(&[&broken, &renewed], &Authorities::default());
+        folder.write("broken.pem", "half a file");
+        folder.write("renewed.pem", authority());
+        let (after, problems) = load(&[&broken, &renewed], &before);
+        assert_eq!(after.0[0], before.0[0], "the previous version of the broken file");
+        assert_ne!(after.0[1], before.0[1], "the new version of the other");
+        let text = describe(&problems).unwrap();
+        assert!(text.contains("broken.pem") && text.contains("previous version stays"), "{text}");
+        assert!(!text.contains("renewed.pem"), "{text}");
+        assert_eq!(count(&load(&[&renewed], &after).0), 1, "a file that left the setting");
+        // At a start there is no previous version.
+        let text = describe(&load(&[&broken], &Authorities::default()).1).unwrap();
+        assert!(text.contains("left out"), "{text}");
+        assert_eq!(describe(&[]), None);
     }
 
     #[test]
@@ -138,8 +188,9 @@ mod tests {
         let mut pem = authority().into_bytes();
         for (size, is_accepted) in [(MAX_FILE, true), (MAX_FILE + 1, false)] {
             pem.resize(size as usize, b'\n');
-            let (_, issues) = Authorities::load(&[folder.write("large.pem", &pem)]);
-            assert_eq!(issues.is_empty(), is_accepted, "{size} bytes: {issues:?}");
+            let path = folder.write("large.pem", &pem);
+            let (_, problems) = load(&[&path], &Authorities::default());
+            assert_eq!(problems.is_empty(), is_accepted, "{size} bytes: {problems:?}");
         }
     }
 }
