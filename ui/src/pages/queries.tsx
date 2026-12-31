@@ -72,6 +72,10 @@ export const isAnonymized = ({ client, device }: QueryEntry) =>
 export const isRebinding = (entry: QueryEntry) =>
   entry.reason?.lists.includes('dns.rebind_protection') ?? false;
 
+/** Whether the device did not accept the certificate, which ends once the host is not inspected. */
+const refusedCertificate = (entry: QueryEntry) =>
+  entry.reason?.lists.includes('proxy.refused_certificate') ?? false;
+
 /** Many upstream servers block a name with such an address, and then an exception does not help. */
 export const isBlockedUpstream = (entry: QueryEntry) =>
   isRebinding(entry) && ['0.0.0.0', '::'].includes(entry.reason?.rule ?? '');
@@ -385,7 +389,7 @@ function Row({ entry, open, toggle }: RowProps) {
                 </Action>
               )
             )}{' '}
-            {(entry.outcome === 'inspected' || entry.url) && (
+            {(entry.outcome === 'inspected' || entry.url || refusedCertificate(entry)) && (
               <Action run={() => stopInspecting(entry.domain)}>Never inspect {entry.domain}</Action>
             )}
             <p class="help" role="status">

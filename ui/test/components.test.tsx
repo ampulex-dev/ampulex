@@ -136,6 +136,7 @@ const policy = (name: string, lists?: string[]) => ({
   lists,
   block: [],
   allow: [],
+  refused_certificate: 'pass' as const,
 });
 
 const entry = (id: number, over: Partial<QueryEntry> = {}) =>
@@ -528,6 +529,14 @@ describe('lists that policies use', () => {
     expect(own()?.block_mode).toBe('nxdomain');
     await choose(control('Hide IPv6 addresses'), '');
     expect([shown('Hide IPv6 addresses'), own()?.block_ipv6]).toEqual(['As the network: Yes', null]);
+  });
+
+  test('a policy that blocks refused certificates warns about devices without one', async () => {
+    await filters(undefined);
+    const warning = 'loses all inspected HTTPS sites';
+    expect(page.root.textContent).not.toContain(warning);
+    await choose(control('Apps that refuse the inspection certificate'), 'block');
+    expect(page.root.textContent).toContain(warning);
   });
 
   test('an id that no list has can be removed from a policy', async () => {
@@ -1226,7 +1235,8 @@ test('only limits that refuse something turn red', async () => {
 test('hosts that are not inspected are listed by reason', async () => {
   const pair = (host: string, reason: PassthroughReason) => ({ device: 'tv', host, since: 0, reason });
   let passthrough = [pair('bank.example', 'client-certificate')];
-  page.daemon.on('GET /proxy', () => ({ running: false, passthrough }));
+  let refused: typeof passthrough = [];
+  page.daemon.on('GET /proxy', () => ({ running: false, passthrough, refused }));
   const listening = {
     proxy: { exclude: [], bind: [] },
     enroll: { bind: [] },
@@ -1250,6 +1260,13 @@ test('hosts that are not inspected are listed by reason', async () => {
     expect.stringContaining('bank.example on tv'),
   ]);
   expect(listed()[0]).not.toContain('bank.example');
+
+  // Those of a policy that goes on inspecting do not connect at all.
+  [passthrough, refused] = [[], [pair('game.example', 'certificate-refused')]];
+  await settle(3000);
+  expect(page.root.textContent).toContain('these apps get no connection');
+  expect(page.root.textContent).not.toContain('Try inspecting them again');
+  expect(listed()).toEqual([expect.stringContaining('game.example on tv')]);
 });
 
 test('the address for devices is one that they can reach', () => {
