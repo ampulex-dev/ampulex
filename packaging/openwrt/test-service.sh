@@ -44,7 +44,8 @@ check() { # <description> <expected> <received>
     fi
 }
 pid() { inside 'pidof ampulexd' || echo none; }
-is_serving() { inside 'netstat -lnu | grep -q "127.0.0.1:5354 "'; }
+# The panel starts after DNS, which takes a moment on a slow machine.
+is_serving() { inside 'netstat -lnu | grep -q "127.0.0.1:5354 " && netstat -lnt | grep -q "127.0.0.1:8053 "'; }
 wait_for_service() {
     for _ in $(seq 1 60); do
         if is_serving; then echo yes; return; fi
