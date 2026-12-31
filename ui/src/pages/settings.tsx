@@ -123,8 +123,7 @@ function MemorySum({ status }: { status: Status | null }) {
   const total = useMemoryTotal();
   return (
     <>
-      The memory limits add up to {bytes(total)}.{' '}
-      {status && `${bytes(status.memory.available)} are free on this machine.`}
+      The memory limits add up to {bytes(total)}. {status && `${bytes(status.memory.available)} are free.`}
     </>
   );
 }
@@ -133,7 +132,7 @@ function MemoryWarning({ status }: { status: Status | null }) {
   const total = useMemoryTotal();
   const free = (status?.memory.available ?? 0) + (status?.memory.resident ?? 0);
   if (free === 0 || total <= free) return null;
-  return <p class="issue">These limits allow more memory than this machine has free.</p>;
+  return <p class="issue">These limits allow more memory than is free.</p>;
 }
 
 /** Asks for the status now and then: what is in use needs no live stream. */

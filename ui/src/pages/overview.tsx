@@ -160,7 +160,7 @@ export function Overview() {
       <div class="columns">
         <Card
           title="Limits"
-          help={`Ampulex uses ${bytes(memory.resident)} of memory. ${bytes(memory.available)} are free on this machine.`}
+          help={`Ampulex uses ${bytes(memory.resident)} of memory. ${bytes(memory.available)} are free.`}
         >
           {memory.limits.map((limit) => (
             <Meter

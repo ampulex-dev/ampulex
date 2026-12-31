@@ -102,7 +102,7 @@ api_types! {
     pub struct MemoryUse {
         /// Resident memory of the core process; 0 when unknown.
         pub resident: u64,
-        /// Memory available on this machine; 0 when unknown.
+        /// Memory that Ampulex can still use; 0 when unknown.
         pub available: u64,
         pub limits: Vec<LimitUse>,
     }

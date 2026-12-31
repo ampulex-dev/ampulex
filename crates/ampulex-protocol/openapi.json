@@ -1291,7 +1291,7 @@
       "MemoryUse": {
         "properties": {
           "available": {
-            "description": "Memory available on this machine; 0 when unknown.",
+            "description": "Memory that Ampulex can still use; 0 when unknown.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"

@@ -309,7 +309,7 @@ export interface LoginRequest {
 }
 
 export interface MemoryUse {
-  /** Memory available on this machine; 0 when unknown. */
+  /** Memory that Ampulex can still use; 0 when unknown. */
   available: number;
   limits: LimitUse[];
   /** Resident memory of the core process; 0 when unknown. */
