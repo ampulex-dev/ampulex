@@ -152,9 +152,16 @@ async fn origin_response(
                 .body(Empty::new().boxed_unsync())
                 .unwrap()
         }
-        path => builder
-            .body(Full::from(format!("{path} for {}", host.unwrap_or_default())).boxed_unsync())
-            .unwrap(),
+        "/encoding" => {
+            let asked = request.headers().get("accept-encoding").map(|v| v.to_str().unwrap().to_owned());
+            builder.body(Full::from(asked.unwrap_or_default()).boxed_unsync()).unwrap()
+        }
+        _ => {
+            let target = request.uri().path_and_query().map_or("/", |p| p.as_str());
+            builder
+                .body(Full::from(format!("{target} for {}", host.unwrap_or_default())).boxed_unsync())
+                .unwrap()
+        }
     })
 }
 
@@ -841,6 +848,86 @@ async fn plain_http_is_filtered_and_forwarded() {
     let other =
         sender.send_request(get(&format!("http://other.example:{port}/x"), "document")).await.unwrap();
     assert_eq!(text(other).await, format!("/x for other.example:{port}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_are_asked_compressed_only_for_clients_that_take_it() {
+    let authority = FakeAuthority::new();
+    let port = origin(None).await;
+    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    core.load(RULES).await;
+    let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
+    for (accepted, expected) in
+        [(Some("identity"), "identity"), (None, "identity"), (Some("br, gzip"), "gzip")]
+    {
+        let mut request = get(&format!("http://site.example:{port}/encoding"), "document");
+        if let Some(accepted) = accepted {
+            request.headers_mut().insert("accept-encoding", accepted.parse().unwrap());
+        }
+        sender.ready().await.unwrap();
+        let asked = text(sender.send_request(request).await.unwrap()).await;
+        assert_eq!(asked, expected, "the client accepts {accepted:?}");
+    }
+}
+
+/// Written by hand, as HTTP libraries add the missing `/` themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_with_only_a_query_reaches_the_origin() {
+    let authority = FakeAuthority::new();
+    let port = origin(None).await;
+    let core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut stream = TcpStream::connect(core.proxy).await.unwrap();
+    let host = format!("other.example:{port}");
+    let request = format!("GET http://{host}?x=1 HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(Duration::from_secs(5), stream.read_to_string(&mut response)).await.unwrap().unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response} | expected: the page of the origin");
+    assert!(response.ends_with(&format!("/?x=1 for {host}")), "{response}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_for_websockets_match_their_scheme() {
+    let authority = FakeAuthority::new();
+    let tls = origin(Some(authority.server("site.example", false, &[b"http/1.1"]))).await;
+    let plain = origin(None).await;
+    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    core.load("|wss://site.example^\n|ws://$domain=page.example\n").await;
+    let socket = |uri: String| {
+        Request::builder()
+            .uri(uri)
+            .header("host", "site.example")
+            .header("origin", "http://page.example")
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .body(Empty::<Bytes>::new())
+            .unwrap()
+    };
+    let stream =
+        core.tls(core.device_roots(&authority, true), "site.example", tls, &[b"http/1.1"]).await.unwrap();
+    let secure = http1(stream).await.send_request(socket("/socket".into())).await.unwrap();
+    assert_eq!(secure.status(), StatusCode::FORBIDDEN, "expected: blocked by the wss rule");
+    let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
+    let response = sender.send_request(socket(format!("http://site.example:{plain}/socket"))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "expected: blocked by the ws rule");
+}
+
+/// A container sees another address than the one that the browser used.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_trust_test_holds_under_the_address_of_the_page() {
+    let authority = FakeAuthority::new();
+    let core = FakeCore::start(&authority, &[], |_| {}).await;
+    let mut sender = http1(TcpStream::connect(core.enroll).await.unwrap()).await;
+    for host in ["192.0.2.55:8081", "[2001:db8::55]:8081"] {
+        let request = Request::builder().uri("/").header("host", host).body(Empty::new()).unwrap();
+        sender.ready().await.unwrap();
+        text(sender.send_request(request).await.unwrap()).await;
+    }
+    for address in ["192.0.2.55", "2001:db8::55", "127.0.0.1"] {
+        let stream = TcpStream::connect(core.settings.enroll_test[0]).await.unwrap();
+        let result = connect_tls(stream, core.device_roots(&authority, true), address, &[]).await;
+        assert!(result.is_ok(), "{address}: {:?} | expected: a certificate for it", result.err());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

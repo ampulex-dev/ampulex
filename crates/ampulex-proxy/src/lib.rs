@@ -193,6 +193,7 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
         connections: Default::default(),
         per_client: Default::default(),
         failures: Default::default(),
+        page_addresses: Default::default(),
     });
     let mut services = Services::default();
     let mut retry_at = listen(&mut services, &shared).await;

@@ -19,7 +19,15 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::{convert::Infallible, fmt::Write as _, io, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    fmt::Write as _,
+    io,
+    net::IpAddr,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -41,6 +49,36 @@ enum Platform {
     MacOs,
     Windows,
     Linux,
+}
+
+/// Addresses that are remembered for the trust test.
+const PAGE_ADDRESSES: usize = 8;
+
+/// The addresses under which the enrollment page was opened last. In a
+/// container they differ from the one that a connection arrives at.
+#[derive(Default)]
+pub struct PageAddresses(Mutex<VecDeque<IpAddr>>);
+
+impl PageAddresses {
+    /// Notes the address in `host`, if it is one. Names arrive in the handshake.
+    fn note(&self, host: &str) {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let Ok(address) = bare.parse::<IpAddr>() else { return };
+        let address = address.to_canonical();
+        let mut addresses = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        addresses.retain(|other| *other != address);
+        addresses.push_front(address);
+        addresses.truncate(PAGE_ADDRESSES);
+    }
+
+    /// Those and `local`, each once and in a fixed order.
+    fn with(&self, local: IpAddr) -> Vec<IpAddr> {
+        let mut all: Vec<_> = self.0.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect();
+        all.push(local);
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
 }
 
 /// Order matters: Android names Linux, and iPhones name Mac OS.
@@ -304,6 +342,8 @@ fn handle(shared: &Shared, request: &Request<Incoming>) -> Response<Body> {
     let authority = shared.authority.load();
     match request.uri().path() {
         "/" => {
+            // The page asks for the trust test under the same address.
+            shared.page_addresses.note(host);
             let mut response =
                 respond("text/html; charset=utf-8", page(shared, host, text(header::USER_AGENT)));
             response.headers_mut().insert(
@@ -337,14 +377,19 @@ pub async fn serve_http(shared: Arc<Shared>, stream: impl AsyncRead + AsyncWrite
     activity.until_idle(2 * TIMEOUT, std::pin::pin!(serve)).await;
 }
 
-/// The HTTPS side of the trust test, with a certificate for the address the
-/// browser used.
+/// The HTTPS side of the trust test, with a certificate for the name or address
+/// that the browser used.
 pub async fn serve_test(shared: Arc<Shared>, stream: TcpStream) -> io::Result<()> {
-    let local = stream.local_addr()?.ip().to_canonical().to_string();
+    let local = stream.local_addr()?.ip().to_canonical();
     let (stream, hello) = crate::hello::peek(stream).await?;
     let Some(hello) = hello else { return Ok(()) };
-    let host = hello.server_name.unwrap_or(local);
-    let certificate = shared.authority.load().leaf(&host).map_err(io::Error::other)?;
+    let authority = shared.authority.load();
+    let certificate = match &hello.server_name {
+        Some(name) => authority.leaf(name),
+        // A browser that used an address names none.
+        None => authority.address_leaf(&shared.page_addresses.with(local)),
+    }
+    .map_err(io::Error::other)?;
     let config = server_config(certificate, vec![b"http/1.1".to_vec()]).map_err(io::Error::other)?;
     let stream = timeout(TIMEOUT, TlsAcceptor::from(config).accept(stream)).await??;
     serve_http(shared, stream).await;
@@ -378,6 +423,23 @@ mod tests {
         ] {
             assert_eq!(platform(agent), expected, "{agent}");
         }
+    }
+
+    #[test]
+    fn the_last_addresses_of_the_page_are_remembered() {
+        let pages = PageAddresses::default();
+        let local: IpAddr = "172.17.0.2".parse().unwrap();
+        for host in ["ampulex.lan", "192.168.1.2", "[fd00::2]", "::ffff:192.168.1.2", "[", ""] {
+            pages.note(host);
+        }
+        let known: Vec<_> = pages.with(local).iter().map(ToString::to_string).collect();
+        assert_eq!(known, ["172.17.0.2", "192.168.1.2", "fd00::2"], "expected: addresses, each once");
+        for n in 0..PAGE_ADDRESSES {
+            pages.note(&format!("10.0.0.{n}"));
+        }
+        let known = pages.with(local);
+        assert_eq!(known.len(), PAGE_ADDRESSES + 1, "{known:?}");
+        assert!(!known.contains(&"192.168.1.2".parse().unwrap()), "the oldest stays: {known:?}");
     }
 
     #[test]

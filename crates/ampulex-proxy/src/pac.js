@@ -7,7 +7,8 @@ function FindProxyForURL(url, host) {
     isPlainHostName(host) ||
     shExpMatch(host, '*.local') ||
     shExpMatch(host, '*.lan') ||
-    /^(127|10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(host) ||
+    // Only of addresses: names such as 10.ads.example are public.
+    (/^\d+\.\d+\.\d+\.\d+$/.test(host) && /^(127|10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(host)) ||
     host.indexOf(':') >= 0
   )
     return 'DIRECT';
