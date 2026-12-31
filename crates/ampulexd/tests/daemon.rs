@@ -512,6 +512,15 @@ fn configuration_changes_are_atomic() {
     assert_eq!(resolve("nas.lan").addresses(), ["192.168.7.7".parse::<IpAddr>().unwrap()]);
     assert_eq!(resolve("other.lan").code, rcode::NXDOMAIN);
 
+    // A record comes before the rules, and the check of a name says so too.
+    let own = json!([{ "name": "own.custom.example", "value": "192.168.7.8", "ttl": 60 }]);
+    assert_eq!(edit(&|c| c["dns"]["record"] = own.clone()).status, 200);
+    assert_eq!(resolve("own.custom.example").addresses(), ["192.168.7.8".parse::<IpAddr>().unwrap()]);
+    for (name, blocked) in [("own.custom.example", false), ("a.custom.example", true)] {
+        let check = daemon.api("POST", "/check", Some(&json!({ "domain": name })));
+        assert_eq!(check.json()["blocked"], json!(blocked), "{name}: {}", check.body);
+    }
+
     // The raw editor follows the same rules.
     let mut raw = daemon.api("GET", "/config/raw", None).json();
     raw["toml"] = json!("[dns]\nbogus = 1");

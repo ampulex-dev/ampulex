@@ -686,6 +686,13 @@ impl Resolver {
         if self.paused_seconds() > 0 { Verdict::Default } else { filter.decide(who, name) }
     }
 
+    /// Policy for a name that a client wants to reach. Its own record comes
+    /// before the rules, as in `answer`: the user said where it leads.
+    pub fn decide_host(&self, filter: &Filter, who: Client, host: &str) -> Verdict {
+        let has_record = self.settings.load().record(host).is_some();
+        if has_record { Verdict::Default } else { self.decide(filter, who, host.as_bytes()) }
+    }
+
     /// Counts one unit of work against the rate limit of a client. `false`
     /// means that none is left, which counts as a refused query.
     fn within_rate(&self, settings: &Settings, client: IpAddr, now_ms: u64) -> bool {
@@ -1206,7 +1213,7 @@ impl Resolver {
             return Ok(vec![ip]);
         }
         let Ok(name) = lower(host).parse::<Name>() else { return Ok(Vec::new()) };
-        let verdict = self.decide(filter, who, name.as_bytes());
+        let verdict = self.decide_host(filter, who, name.as_str());
         if verdict.is_blocked() {
             return Err((verdict, name.as_str().into()));
         }

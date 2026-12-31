@@ -897,7 +897,7 @@ impl Backend for App {
         };
         let filter = self.resolver.filter();
         let who = self.resolver.identify(client);
-        let verdict = self.resolver.decide(&filter, who, domain.as_bytes());
+        let verdict = self.resolver.decide_host(&filter, who, &domain);
         Ok(CheckResult {
             blocked: verdict.is_blocked(),
             policy: filter.policy.policy_name(who).into(),

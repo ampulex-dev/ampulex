@@ -211,8 +211,8 @@ name = "*.apps.lan"
 value = "192.168.1.3"
 ```
 
-A record says where its name leads: Ampulex answers A and AAAA queries from it, and HTTPS and SVCB queries get no data, so
-that no other address gets past it. Other types, such as MX and TXT, are asked upstream for the name, unless the name
+A record comes before blocking, in the proxy too. It says where its name leads: Ampulex answers A and AAAA queries from
+it, and HTTPS and SVCB queries get no data, so that no other address gets past it. Other types, such as MX and TXT, are asked upstream for the name, unless the name
 stays on this network, as one without a dot does unless a route names it. A name with a record always exists, so it gets
 an answer without data instead of "no such name". Reverse lookups find the names of exact records, not of wildcards.
 A name may lead to another name with a record, over up to eight such steps. Aliases that go in a circle, and longer
