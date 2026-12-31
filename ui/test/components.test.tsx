@@ -383,6 +383,15 @@ describe('the configuration file as text', () => {
     });
   }
 
+  test('a reload asks about the text and the settings when both would be lost', async () => {
+    await edit();
+    await type(text(), '# new');
+    await act(() => store.set('server.name', 'not saved'));
+    await click(button(page.root, 'Reload from disk'));
+    expect(asked).toEqual(['Unsaved changes of the text and of the settings above are lost. Continue?']);
+    expect([text().value, store.value('server.name')]).toEqual(['# new', 'not saved']);
+  });
+
   test('stays while another page is shown', async () => {
     await edit();
     await type(text(), '# new');
