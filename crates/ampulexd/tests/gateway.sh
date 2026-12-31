@@ -109,6 +109,9 @@ class Page(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+if len(sys.argv) > 3:
+    Server.address_family = socket.AF_INET
+    Server((sys.argv[3], int(sys.argv[1])), Page).serve_forever()
 Server(("::", int(sys.argv[1])), Page).serve_forever()
 PYTHON
 on origin python3 "$work/web.py" 80 origin >/dev/null 2>&1 &
@@ -180,6 +183,73 @@ check "IPv6: QUIC is rejected" rejected "$(quic 2001:db8:1::2)"
 check "IPv4: QUIC to other local networks is left alone" sent "$(quic 10.8.0.2)"
 check "IPv6: QUIC to other local networks is left alone" sent "$(quic fd08::2)"
 
+echo "# IPv4 addresses written as IPv6"
+# The client sends what connects to 2001:db8:1::2 to another address instead,
+# as a program with raw sockets could.
+mapped() { # <IPv4 address>
+    on client nft -f - <<NFT
+table ip6 mapped
+delete table ip6 mapped
+table ip6 mapped {
+  chain out {
+    type filter hook output priority 0;
+    ip6 daddr 2001:db8:1::2 tcp dport 80 ip6 daddr set ::ffff:$1
+  }
+  chain in {
+    type filter hook input priority 0;
+    ip6 saddr ::ffff:$1 tcp sport 80 ip6 saddr set 2001:db8:1::2
+  }
+}
+NFT
+    fetch '[2001:db8:1::2]' 3 good.example | tail -c 5
+}
+on router ip addr add 192.0.2.77/32 dev lo
+on origin ip addr add 100.101.102.103/32 dev lo
+on router ip route add 100.101.102.103/32 via 198.51.100.2
+ip netns exec router python3 "$work/web.py" 80 loopback 127.0.0.1 >/dev/null 2>&1 &
+loopback_server=$!
+ip netns exec router python3 "$work/web.py" 80 router 192.0.2.77 >/dev/null 2>&1 &
+router_server=$!
+on router nft -f - <<'NFT'
+table inet seen {
+  chain packets {
+    type filter hook prerouting priority -300;
+    ip6 daddr ::ffff:0:0/96 counter
+  }
+}
+NFT
+# The rules of the router: nobody there is for this client.
+on router nft -f - <<'NFT'
+table inet guard {
+  chain input { type filter hook input priority filter; iifname "lan-client" ip daddr 192.0.2.77 tcp dport 80 reject; }
+  chain forward { type filter hook forward priority filter; ip daddr 100.101.102.103 tcp dport 80 reject; }
+}
+NFT
+check "a server for this machine alone stays there" none "$(mapped 0.0.0.0)"
+check "what the router forbids on its own address stays forbidden" none "$(mapped 192.0.2.77)"
+check "what the router forbids behind it stays forbidden" none "$(mapped 100.101.102.103)"
+check "such packets reach the router" yes \
+    "$(on router nft list table inet seen | grep -q 'packets [1-9]' && echo yes)"
+# Should the rules of Ampulex ever redirect one, the proxy refuses it itself.
+on router nft -f - <<'NFT'
+table inet stray {
+  chain connections {
+    type nat hook prerouting priority dstnat + 10; policy accept;
+    ip6 daddr ::ffff:0:0/96 tcp dport 80 redirect to :8443
+    ip daddr 192.0.2.77 tcp dport 80 redirect to :8443
+  }
+}
+NFT
+check "the proxy refuses a mapped destination" none "$(mapped 0.0.0.0)"
+on client nft delete table ip6 mapped
+check "the proxy refuses the router's own address" none "$(fetch 192.0.2.77 3 good.example | tail -c 5)"
+on router nft delete table inet stray
+on router nft delete table inet guard
+on router nft delete table inet seen
+kill "$loopback_server" "$router_server"
+by_proxy() { on client curl -s -m 5 -x "http://$1:8080" -w ' %{http_code}' "http://$2/" 2>/dev/null | tail -c 3; }
+check "the explicit proxy does not reach Tailscale's addresses" 502 "$(by_proxy 10.9.0.1 100.101.102.103)"
+
 echo "# networks of the router with public addresses"
 check "IPv4: they are left alone" "origin 200" "$(fetch 198.51.100.2 3 blocked.example)"
 check "IPv6: they are left alone" "origin 200" "$(fetch '[2001:db8::2]' 3 blocked.example)"
@@ -208,13 +278,16 @@ table inet stray {
 NFT
 check "the proxy refuses them as well" none "$(fetch '[2001:db8::2]' 3 good.example | tail -c 5)"
 on router nft delete table inet stray
-by_proxy() { on client curl -s -m 5 -x "http://$1:8080" -w ' %{http_code}' "http://$2/" 2>/dev/null | tail -c 3; }
 check "IPv4: the explicit proxy does not reach them from another network" 502 "$(by_proxy 10.9.0.1 198.51.100.2)"
 check "IPv6: the explicit proxy does not reach them from another network" 502 "$(by_proxy '[fd09::1]' '[2001:db8::2]')"
 check "IPv6: the explicit proxy reaches what is farther away" 200 "$(by_proxy '[fd09::1]' '[2001:db8:1::2]')"
 on router ip -6 addr add 2001:db8:2::1/64 dev lan-origin nodad
 on origin ip -6 addr add 2001:db8:2::2/64 dev eth0 nodad
+added=$(date +%s%N)
 check "the rules follow a new address" yes "$(wait_until 20 transparent_to 2001:db8:2::/64 && echo yes)"
+# Listeners wait half a second for addresses to settle, the rules do not.
+waited=$((($(date +%s%N) - added) / 1000000))
+check "the rules follow at once (took $waited ms)" yes "$([ "$waited" -lt 450 ] && echo yes)"
 check "a network that appeared is left alone" "origin 200" "$(fetch '[2001:db8:2::2]' 3 blocked.example)"
 on router ip -6 addr del 2001:db8:2::1/64 dev lan-origin
 on origin ip -6 addr del 2001:db8:2::2/64 dev eth0

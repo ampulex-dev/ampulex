@@ -525,7 +525,18 @@ impl App {
             loop {
                 tokio::select! {
                     _ = ticks.tick() => {}
-                    () = changes.changed() => tokio::time::sleep(INTERFACE_SETTLE).await,
+                    () = changes.changed() => {
+                        // The proxy hears at once: a network that appeared is
+                        // open until it knows it. Listeners wait until the
+                        // addresses have settled.
+                        {
+                            let _services = app.services.lock().await;
+                            if let Ok(addresses) = interfaces::addresses() {
+                                app.proxy.configure_networks(&app.settings(), &addresses);
+                            }
+                        }
+                        tokio::time::sleep(INTERFACE_SETTLE).await;
+                    }
                 }
                 let mut services = app.services.lock().await;
                 let config = app.settings();

@@ -9,7 +9,7 @@ use crate::{
     state::{Held, Shared, Slot},
 };
 use ampulex_platform::activity::Watched;
-use ampulex_protocol::net::{Cidr, canonical, is_private};
+use ampulex_protocol::net::{Cidr, canonical, is_internal};
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::Incoming,
@@ -167,23 +167,33 @@ pub async fn transparent(shared: Arc<Shared>, stream: TcpStream, peer: SocketAdd
     let Some(target) = ampulex_platform::redirect::original_destination(&stream) else { return };
     // The firewall rules leave these alone, so this is the second line of
     // defence.
-    if is_for_the_router(canonical(peer.ip()), target.ip(), shared.on_link()) {
+    let client = canonical(peer.ip());
+    // The settings are only borrowed here, not for as long as the connection.
+    let is_refused =
+        is_for_the_router(client, target.ip(), shared.on_link(), &shared.settings.load().own_addresses);
+    if is_refused {
         return;
     }
     redirected(shared, stream, peer, slot, target).await;
 }
 
-/// Whether only the router may connect `client` to `ip`: connecting from here
-/// would bypass what it forbids between its networks. So private addresses, and
-/// those of another network attached to this machine, also public ones.
-fn is_for_the_router(client: IpAddr, ip: IpAddr, on_link: impl Iterator<Item = Cidr>) -> bool {
+/// Whether the proxy must not connect `client` to `ip`: connecting from here
+/// would bypass what the router forbids between its networks, or reach the
+/// router itself. So internal addresses, this machine's own, multicast, and
+/// those of another attached network, also public ones.
+fn is_for_the_router(
+    client: IpAddr,
+    ip: IpAddr,
+    on_link: impl Iterator<Item = Cidr>,
+    own: &[IpAddr],
+) -> bool {
     let ip = canonical(ip);
     let (mut is_attached, mut is_neighbor) = (false, false);
     for network in on_link.filter(|network| network.contains(ip)) {
         is_attached = true;
         is_neighbor |= network.contains(client);
     }
-    is_private(ip) || (is_attached && !is_neighbor)
+    is_internal(ip) || ip.is_multicast() || own.contains(&ip) || (is_attached && !is_neighbor)
 }
 
 /// A redirected connection that was going to `target`.
@@ -203,11 +213,17 @@ async fn redirected(
             return;
         }
         let Ok((stream, hello)) = hello::peek(stream).await else { return };
-        if hello.is_none() && !context.unfiltered() {
+        if hello.is_some() {
+            // TLS names its host on this port as on any other. Boxed like the
+            // requests below: rare here, and held twice otherwise.
+            let host = target.ip().to_string();
+            let _ = Box::pin(tunnel(&context, stream, &host, 80, None, addresses)).await;
+        } else if context.unfiltered() {
+            let _ = pass(&context, stream, &addresses, 80).await;
+        } else {
             // Boxed for the same reason as `inspect`.
-            return Box::pin(web(context, stream, target.ip())).await;
+            Box::pin(web(context, stream, target.ip())).await;
         }
-        let _ = pass(&context, stream, &addresses, target.port()).await;
     });
     held.run(work).await;
 }
@@ -562,7 +578,10 @@ async fn plain_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ipc::Settings, link::Link};
+    use crate::{
+        ipc::{MAX_TO_CORE, Settings, read},
+        link::Link,
+    };
     use ampulex_ca::Authority;
     use ampulex_protocol::config::OverLimit;
 
@@ -619,6 +638,7 @@ mod tests {
             enroll_test_port: 0,
             allow: vec!["private".into()],
             on_link: Vec::new(),
+            own_addresses: Vec::new(),
             max_connections: 16,
             over_limit: OverLimit::Refuse,
             body_buffer: 1 << 20,
@@ -682,6 +702,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    /// A browser that is asked for `https://host:80/`.
+    #[tokio::test]
+    async fn tls_on_port_80_is_decided_by_its_name() {
+        let directory = std::env::temp_dir().join(format!("ampulex-proxy-tls80-{}", std::process::id()));
+        let (shared, mut core) = with_a_silent_core(&directory).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let slot = shared.take_slot(peer.ip()).unwrap();
+        let target = "127.0.0.1:80".parse().unwrap();
+        let served = tokio::spawn(redirected(shared.clone(), stream, peer, slot, target));
+        client.write_all(&client_hello("blocked.example")).await.unwrap();
+        // The greeting comes first, then what the proxy asks.
+        let question = async {
+            loop {
+                if let ToCore::Ask { id, host, secure, .. } = read(&mut core, MAX_TO_CORE).await.unwrap() {
+                    return (id, host, secure);
+                }
+            }
+        };
+        let asked = timeout(Duration::from_secs(5), question).await;
+        let (id, host, secure) = asked.expect("a question to the core | expected: one for blocked.example");
+        assert_eq!((host.as_str(), secure), ("blocked.example", true));
+        shared.link.answer(id, Decision { action: Action::Block, addresses: Vec::new(), lists: None });
+        let mut alert = [0; 7];
+        tokio::io::AsyncReadExt::read_exact(&mut client, &mut alert).await.unwrap();
+        assert_eq!(alert, ACCESS_DENIED, "expected: access denied");
+        drop(client);
+        timeout(Duration::from_secs(5), served).await.expect("the connection ends").unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     #[test]
     fn other_networks_are_left_to_the_router() {
         let on_link: Vec<Cidr> =
@@ -697,9 +749,25 @@ mod tests {
             ("192.168.1.5", "10.0.0.1", true),
             ("192.168.1.5", "198.51.100.2", false),
             ("2001:db8:0:1::5", "2001:db8:9::1", false),
+            // Unspecified leads to this machine, also written as IPv6.
+            ("192.168.1.5", "0.0.0.0", true),
+            ("2001:db8:0:1::5", "::ffff:0.0.0.0", true),
+            ("2001:db8:0:1::5", "::", true),
+            ("192.168.1.5", "224.0.0.1", true),
+            ("2001:db8:0:1::5", "ff02::1", true),
+            // Tailscale, and private addresses behind NAT64.
+            ("192.168.1.5", "100.101.102.103", true),
+            ("2001:db8:0:1::5", "64:ff9b::10.0.0.1", true),
+            ("2001:db8:0:1::5", "64:ff9b::198.51.100.2", false),
+            // This machine's own, which no network names.
+            ("192.168.1.5", "192.0.2.77", true),
+            ("192.168.1.5", "::ffff:192.0.2.77", true),
+            ("2001:db8:0:1::5", "2001:db8:7::7", true),
         ] {
+            let own: [IpAddr; 2] = ["192.0.2.77", "2001:db8:7::7"].map(|a| a.parse().unwrap());
             let ip_address = ip.parse().unwrap();
-            let found = is_for_the_router(client.parse().unwrap(), ip_address, on_link.iter().copied());
+            let client_address = client.parse().unwrap();
+            let found = is_for_the_router(client_address, ip_address, on_link.iter().copied(), &own);
             assert_eq!(found, expected, "client {client} to {ip}: left to the router | expected: {expected}");
         }
     }

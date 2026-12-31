@@ -13,7 +13,7 @@ use ampulex_policy::Action as PolicyAction;
 use ampulex_protocol::{
     api::{Outcome, PassthroughPair, PassthroughReason, ProxyStatus, Reason},
     config::{Config, Level},
-    net::{Cidr, InterfaceAddress, canonical, is_private},
+    net::{Cidr, InterfaceAddress, canonical, is_internal, is_private},
 };
 use ampulex_proxy::ipc::{
     self, Action, Bootstrap, Decision, Report, RuleSet, Selection, Settings, ToCore, ToProxy,
@@ -389,13 +389,14 @@ impl Passthrough {
 impl Local {
     /// Whether the proxy may connect to `ip` for `client`. Never to this
     /// machine, which may have services that listen only locally, and to
-    /// private addresses and those of attached networks only in the client's
+    /// internal addresses and those of attached networks only in the client's
     /// own network. Anything else would bypass a router that separates
     /// networks.
     fn is_reachable(&self, client: IpAddr, ip: IpAddr) -> bool {
         let ip = canonical(ip);
         let is_neighbor = || self.networks.iter().any(|net| net.contains(client) && net.contains(ip));
-        let is_separated = || is_private(ip) || self.networks.iter().any(|net| net.contains(ip));
+        // Tailscale's peers have addresses of one, which no network here holds.
+        let is_separated = || is_internal(ip) || self.networks.iter().any(|net| net.contains(ip));
         !is_special(ip, &self.addresses) && (!is_separated() || client.is_loopback() || is_neighbor())
     }
 }
@@ -466,6 +467,7 @@ fn wanted(config: &Config, addresses: &[InterfaceAddress], can_redirect: bool) -
         enroll_test_port: config.enroll.test_port,
         allow: config.dns.allow.clone(),
         on_link: on_link.iter().map(ToString::to_string).collect(),
+        own_addresses: own_addresses(addresses),
         max_connections: proxy.max_connections,
         over_limit: proxy.over_limit,
         body_buffer: proxy.body_buffer.bytes(),
@@ -476,6 +478,14 @@ fn wanted(config: &Config, addresses: &[InterfaceAddress], can_redirect: bool) -
         record_names: config.dns.record.iter().map(|record| record.name.clone()).collect(),
     };
     Some(Wanted { settings, redirect })
+}
+
+/// Every address of this machine, each once.
+fn own_addresses(addresses: &[InterfaceAddress]) -> Vec<IpAddr> {
+    let mut own: Vec<_> = addresses.iter().map(|a| canonical(a.address)).collect();
+    own.sort_unstable();
+    own.dedup();
+    own
 }
 
 fn random_token() -> String {
@@ -503,10 +513,7 @@ impl ProxyModule {
 
     /// Moves the proxy to a configuration; returns at once.
     pub fn configure(&self, config: &Config, addresses: &[InterfaceAddress]) {
-        *self.local.write().unwrap_or_else(PoisonError::into_inner) = Local {
-            addresses: addresses.iter().map(|a| canonical(a.address)).collect(),
-            networks: on_link(addresses),
-        };
+        self.learn(addresses);
         let new = wanted(config, addresses, self.launcher.abilities().firewall);
         self.wanted.send_if_modified(|current| {
             let is_changed = *current != new;
@@ -514,6 +521,30 @@ impl ProxyModule {
             is_changed
         });
         self.rules_changed.notify_one();
+    }
+
+    /// As [`Self::configure`], but only for what the proxy must not reach and
+    /// the firewall must leave alone. The addresses to listen on stay, as new
+    /// ones may not be ready yet.
+    pub fn configure_networks(&self, config: &Config, addresses: &[InterfaceAddress]) {
+        self.learn(addresses);
+        let Some(new) = wanted(config, addresses, self.launcher.abilities().firewall) else { return };
+        self.wanted.send_if_modified(|current| {
+            let Some(current) = current else { return false };
+            let before = current.clone();
+            current.settings.on_link = new.settings.on_link;
+            current.settings.own_addresses = new.settings.own_addresses;
+            current.redirect = new.redirect;
+            *current != before
+        });
+    }
+
+    /// Notes this machine's addresses, for the decisions about destinations.
+    fn learn(&self, addresses: &[InterfaceAddress]) {
+        *self.local.write().unwrap_or_else(PoisonError::into_inner) = Local {
+            addresses: addresses.iter().map(|a| canonical(a.address)).collect(),
+            networks: on_link(addresses),
+        };
     }
 
     pub fn status(&self) -> ProxyStatus {
@@ -720,6 +751,10 @@ impl ProxyModule {
                     }
                     if new.redirect.is_none() && current.redirect.is_some() {
                         self.launcher.redirect(None);
+                    } else if new.redirect != current.redirect && lock(&self.state).redirecting {
+                        // A network that appeared is open until the rules name
+                        // it, so the next report is too long to wait.
+                        self.renew_redirect(new.redirect.as_ref());
                     }
                     current = new;
                 }
@@ -1413,7 +1448,7 @@ mod tests {
                 Ok(net) => net.contains(ip),
                 Err(_) => ampulex_protocol::net::parse_mac(&rule.matches) == Some(mac),
             };
-            let plan = redirect_plan(&config).unwrap();
+            let plan = redirect_plan(&config, &[]).unwrap();
             let found = plan.rules.iter().find(is_match).unwrap();
             assert_eq!(found.redirect, expected, "{address} with {matches:?} | the policy: {expected}");
         }
@@ -1448,6 +1483,40 @@ mod tests {
         // A new address gives another plan, which the supervisor installs.
         addresses.push(address("203.0.113.1", 24));
         assert_eq!(attached(&addresses), ["203.0.113.0/24", "2001:db8:0:1::/64"]);
+    }
+
+    #[test]
+    fn the_proxy_learns_every_address_of_this_machine() {
+        let address = |address: &str, prefix| InterfaceAddress {
+            interface: "wan".into(),
+            address: address.parse().unwrap(),
+            prefix,
+            index: 3,
+            up: true,
+        };
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        let addresses = [address("192.0.2.77", 32), address("2001:db8::7", 128), address("192.0.2.77", 32)];
+        let own = wanted(&config, &addresses, false).unwrap().settings.own_addresses;
+        let own: Vec<_> = own.iter().map(ToString::to_string).collect();
+        assert_eq!(own, ["192.0.2.77", "2001:db8::7"], "expected: each once, also without a network");
+    }
+
+    #[test]
+    fn internal_addresses_are_reached_only_from_their_own_network() {
+        let local = Local { addresses: HashSet::new(), networks: vec!["192.168.1.0/24".parse().unwrap()] };
+        let resident = IpAddr::from([192, 168, 1, 9]);
+        for (address, expected) in [
+            ("100.101.102.103", false),
+            ("64:ff9b::192.168.1.2", false),
+            ("64:ff9b::100.101.102.103", false),
+            ("64:ff9b::93.184.216.34", true),
+            ("93.184.216.34", true),
+        ] {
+            let ip = address.parse().unwrap();
+            assert_eq!(local.is_reachable(resident, ip), expected, "{address} from {resident}");
+            assert!(local.is_reachable(IpAddr::from([127, 0, 0, 1]), ip), "{address} from this machine");
+        }
     }
 
     #[test]
@@ -1803,6 +1872,32 @@ mod tests {
         let resources = ampulex_dns::Resources::new(Vec::new(), ampulex_dns::Resources::public_roots());
         let resolver = Resolver::new(&config, &resources, filter, journal.clone()).unwrap();
         ProxyModule::new(Launcher::direct(directory.join("ca")), resolver, journal, directory)
+    }
+
+    #[tokio::test]
+    async fn new_networks_leave_the_listen_addresses_alone() {
+        let directory = std::env::temp_dir().join(format!("ampulexd-networks-{}", std::process::id()));
+        let module = module_in(&directory);
+        let address = |address: &str| InterfaceAddress {
+            interface: "br-lan".into(),
+            address: address.parse().unwrap(),
+            prefix: 64,
+            index: 3,
+            up: true,
+        };
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        config.proxy.bind = vec!["if:br-lan".into()];
+        module.configure(&config, &[address("fd00::1")]);
+        module.configure_networks(&config, &[address("fd00::1"), address("2001:db8:2::1")]);
+        let settings = module.wanted.borrow().clone().unwrap().settings;
+        assert_eq!(settings.on_link, ["2001:db8:2::/64", "fd00::/64"]);
+        assert_eq!(settings.own_addresses.len(), 2, "{:?}", settings.own_addresses);
+        let listening: Vec<_> = settings.explicit.iter().map(ToString::to_string).collect();
+        assert_eq!(listening, ["[fd00::1]:8080"], "expected: only what was bound before");
+        let resident = "fd00::9".parse().unwrap();
+        assert!(!module.local.read().unwrap().is_reachable(resident, "2001:db8:2::9".parse().unwrap()));
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[tokio::test]

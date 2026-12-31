@@ -274,6 +274,7 @@ impl FakeCore {
             enroll_test_port: test.port(),
             allow: vec!["private".into()],
             on_link: Vec::new(),
+            own_addresses: Vec::new(),
             max_connections: 100,
             over_limit: OverLimit::Refuse,
             body_buffer: 1 << 20,

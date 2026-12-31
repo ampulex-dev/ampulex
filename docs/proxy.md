@@ -62,6 +62,12 @@ you decide whether to replace the CA.
 - **Remove it completely:** turn off the proxy, delete the certificate from each device as the enrollment page describes,
   and delete `/var/lib/ampulex-proxy`.
 
+## Ports
+
+The explicit proxy opens whatever port of a public address a client asks for, and connects from this server, past the
+rules for forwarded traffic. When your firewall allows a network only some ports, such as 80 and 443 for guests, close the
+proxy's port (8080) to that network.
+
 ## Rules
 
 The proxy uses the enabled block lists and your own rules, in AdBlock syntax. DNS lists contain mostly domains, so add a

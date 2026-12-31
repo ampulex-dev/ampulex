@@ -22,7 +22,9 @@ const ACTIVE: &str = "active";
 /// [`Plan::attached`]. The proxy would connect to them from the router itself,
 /// past the rules that separate them.
 const LOCAL_V4: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3";
-const LOCAL_V6: &str = "::/127, fc00::/7, fe80::/10, ff00::/8";
+/// `::ffff:0:0/96` holds the IPv4 addresses: an IPv6 packet that is sent to one
+/// matches no rule for IPv4, not even the one for this machine's own.
+const LOCAL_V6: &str = "::/127, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8";
 
 /// Which devices are redirected. Rules apply in order; the first match counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,9 +128,9 @@ table {TABLE} {{
     iifname != @active return
     ip daddr {{ {LOCAL_V4} }} return
     ip6 daddr {{ {LOCAL_V6} }} return
-{attached}    meta l4proto != udp return
+    meta l4proto != udp return
     udp dport != 443 return
-"
+{attached}"
     );
     // Without QUIC, browsers use TCP, which the proxy understands.
     script += &format!("{devices}    {others}\n").replace("goto redirected", "goto rejected");
@@ -305,6 +307,14 @@ mod tests {
                 assert!(is_first, "{chain} | expected before the devices: {exception} | received:\n{rules}");
             }
         }
+        for mapped in script.match_indices("ip6 daddr {").map(|(at, _)| &script[at..]) {
+            let set = mapped.split('}').next().unwrap();
+            assert!(set.contains("::ffff:0:0/96"), "{set} | expected: the IPv4 addresses as IPv6 has them");
+        }
+        // Every forwarded packet passes this chain, so few reach these rules.
+        let quic = script.split("chain quic").nth(1).unwrap();
+        let attached = quic.find("ip daddr 203.0.113.0/24 return");
+        assert!(quic.find("udp dport != 443 return") < attached, "attached before the port: {quic}");
     }
 
     #[test]
