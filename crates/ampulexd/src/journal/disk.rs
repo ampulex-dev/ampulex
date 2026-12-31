@@ -407,30 +407,36 @@ impl Files {
     fn enforce_limit(&mut self) {
         // With the disk log off, existing files stay until they expire or the
         // user clears the log.
-        while self.limit > 0 && self.used() > self.limit {
-            if self.segments.len() <= 1 {
-                self.current = None;
-            }
-            // Another program can hold the file. It gets another try with the next write.
-            if !self.remove_oldest().unwrap_or(false) {
-                return;
+        let mut at = 0;
+        while self.limit > 0 && self.used() > self.limit && at < self.segments.len() {
+            // Another program can hold a file. It still counts and gets another
+            // try with the next write, and the ones after it make room.
+            if self.remove(at).is_err() {
+                at += 1;
             }
         }
     }
 
-    /// Whether there was a file. One that cannot be removed still counts.
-    fn remove_oldest(&mut self) -> io::Result<bool> {
-        let Some(oldest) = self.segments.front() else { return Ok(false) };
-        match fs::remove_file(oldest.path(&self.directory)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(self.segments.pop_front().is_some()),
+    /// Deletes a file and forgets it, unless it is still there.
+    fn remove(&mut self, at: usize) -> io::Result<()> {
+        if at + 1 == self.segments.len() {
+            self.current = None;
         }
+        match fs::remove_file(self.segments[at].path(&self.directory)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => self.segments.remove(at),
+        };
+        Ok(())
     }
 
     fn clear(&mut self) -> io::Result<()> {
         self.current = None;
-        while self.remove_oldest()? {}
-        Ok(())
+        let mut result = Ok(());
+        // From the end, so that the places of the others stay.
+        for at in (0..self.segments.len()).rev() {
+            result = self.remove(at).and(result);
+        }
+        result
     }
 }
 
@@ -583,19 +589,25 @@ mod tests {
         };
         fill(0);
         let oldest = || *lock(&test.journal.disk.files).segments.front().unwrap();
-        let held = oldest();
         // Like a file that another program holds, a directory cannot be deleted as a file.
-        fs::remove_file(held.path(&test.directory)).unwrap();
-        fs::create_dir(held.path(&test.directory)).unwrap();
+        let hold = |segment: Segment| {
+            fs::remove_file(segment.path(&test.directory)).unwrap();
+            fs::create_dir(segment.path(&test.directory)).unwrap();
+        };
+        let held = oldest();
+        hold(held);
         fill(30_000);
         assert!(oldest() == held, "the log forgot a file that is still there");
-        assert!(test.journal.clear().is_err(), "clearing left a file and said nothing");
+        let used = test.journal.disk_used();
+        assert!(used <= 1 << 20, "{used} bytes used while a file is held | expected: up to 1 MiB");
 
         fs::remove_dir(held.path(&test.directory)).unwrap();
         fill(60_000);
         assert!(oldest() != held, "a file that is gone still counts");
-        let used = test.journal.disk_used();
-        assert!(used <= 1 << 20, "{used} bytes used | expected: up to 1 MiB");
+
+        hold(oldest());
+        assert!(test.journal.clear().is_err(), "clearing left a file and said nothing");
+        assert_eq!(lock(&test.journal.disk.files).segments.len(), 1, "files left after clearing");
     }
 
     #[tokio::test(start_paused = true)]
