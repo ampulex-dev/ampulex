@@ -1,6 +1,6 @@
 #!/bin/sh
 # Checks that the linker packed the relocations of a musl build, which it skips
-# with no more than a warning:  packaging/test-relocations.sh <tipitid>
+# with no more than a warning:  packaging/test-relocations.sh <ampulexd>
 set -eu
 # Rust links static programs for ARM64 to a fixed address, without relocations.
 if readelf -hW "$1" | grep -q 'Type: *EXEC'; then

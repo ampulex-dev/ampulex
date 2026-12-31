@@ -57,6 +57,128 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "ampulex-ca"
+version = "0.1.0"
+dependencies = [
+ "ampulex-platform",
+ "aws-lc-rs",
+ "rcgen",
+ "rustls",
+ "time",
+ "x509-parser",
+]
+
+[[package]]
+name = "ampulex-dns"
+version = "0.1.0"
+dependencies = [
+ "ampulex-filter",
+ "ampulex-platform",
+ "ampulex-policy",
+ "ampulex-protocol",
+ "arc-swap",
+ "aws-lc-rs",
+ "bytes",
+ "h2",
+ "hashbrown",
+ "http",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "ampulex-filter"
+version = "0.1.0"
+dependencies = [
+ "adblock",
+ "base64",
+ "memchr",
+ "memmap2",
+ "regex-automata",
+ "serde_json",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "ampulex-fuzz"
+version = "0.0.0"
+dependencies = [
+ "ampulex-dns",
+ "ampulex-filter",
+ "ampulex-proxy",
+ "ampulex-rewrite",
+ "libfuzzer-sys",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "ampulex-platform"
+version = "0.1.0"
+dependencies = [
+ "ampulex-protocol",
+ "if-addrs",
+ "libc",
+ "quinn-udp",
+ "serde",
+ "socket2",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ampulex-policy"
+version = "0.1.0"
+dependencies = [
+ "ampulex-filter",
+ "ampulex-protocol",
+]
+
+[[package]]
+name = "ampulex-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "ampulex-proxy"
+version = "0.1.0"
+dependencies = [
+ "ampulex-ca",
+ "ampulex-filter",
+ "ampulex-platform",
+ "ampulex-protocol",
+ "ampulex-rewrite",
+ "arc-swap",
+ "aws-lc-rs",
+ "base64",
+ "bytes",
+ "h2",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "qrcodegen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+]
+
+[[package]]
+name = "ampulex-rewrite"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "flate2",
+ "lol_html",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1448,128 +1570,6 @@ checksum = "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a"
 dependencies = [
  "displaydoc",
  "zerovec",
-]
-
-[[package]]
-name = "tipiti-ca"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "rcgen",
- "rustls",
- "time",
- "tipiti-platform",
- "x509-parser",
-]
-
-[[package]]
-name = "tipiti-dns"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "aws-lc-rs",
- "bytes",
- "h2",
- "hashbrown",
- "http",
- "rustls",
- "tipiti-filter",
- "tipiti-platform",
- "tipiti-policy",
- "tipiti-protocol",
- "tokio",
- "tokio-rustls",
- "webpki-roots",
- "xxhash-rust",
-]
-
-[[package]]
-name = "tipiti-filter"
-version = "0.1.0"
-dependencies = [
- "adblock",
- "base64",
- "memchr",
- "memmap2",
- "regex-automata",
- "serde_json",
- "xxhash-rust",
-]
-
-[[package]]
-name = "tipiti-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "tipiti-dns",
- "tipiti-filter",
- "tipiti-proxy",
- "tipiti-rewrite",
- "xxhash-rust",
-]
-
-[[package]]
-name = "tipiti-platform"
-version = "0.1.0"
-dependencies = [
- "if-addrs",
- "libc",
- "quinn-udp",
- "serde",
- "socket2",
- "tipiti-protocol",
- "tokio",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "tipiti-policy"
-version = "0.1.0"
-dependencies = [
- "tipiti-filter",
- "tipiti-protocol",
-]
-
-[[package]]
-name = "tipiti-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "tipiti-proxy"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "aws-lc-rs",
- "base64",
- "bytes",
- "h2",
- "http-body-util",
- "hyper",
- "hyper-util",
- "qrcodegen",
- "rustls",
- "serde",
- "serde_json",
- "tipiti-ca",
- "tipiti-filter",
- "tipiti-platform",
- "tipiti-protocol",
- "tipiti-rewrite",
- "tokio",
- "tokio-rustls",
- "webpki-roots",
-]
-
-[[package]]
-name = "tipiti-rewrite"
-version = "0.1.0"
-dependencies = [
- "encoding_rs",
- "flate2",
- "lol_html",
 ]
 
 [[package]]

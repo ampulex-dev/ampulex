@@ -2,7 +2,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tipiti_proxy::hello::{Parsed, parse};
+use ampulex_proxy::hello::{Parsed, parse};
 
 fuzz_target!(|bytes: &[u8]| {
     let whole = parse(bytes);

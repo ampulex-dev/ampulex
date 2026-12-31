@@ -84,7 +84,7 @@ export async function call<T>(
 ): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers['content-type'] = 'application/json';
-  if (method !== 'GET') headers['x-tipiti-csrf'] = csrf;
+  if (method !== 'GET') headers['x-ampulex-csrf'] = csrf;
   let response: Response;
   try {
     response = await fetch(`/api/v1${path}`, {

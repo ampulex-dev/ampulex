@@ -1,0 +1,16 @@
+[package]
+name = "ampulex-cli"
+description = "Command-line client of the Ampulex daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ampulex"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+ampulex-protocol.workspace = true

@@ -1,7 +1,7 @@
 # Fuzz targets for everything that reads untrusted bytes. Needs nightly Rust
 # and cargo-fuzz, so it is a workspace of its own. See fuzz/run.sh.
 [package]
-name = "tipiti-fuzz"
+name = "ampulex-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -14,10 +14,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-tipiti-dns = { path = "../crates/tipiti-dns", default-features = false }
-tipiti-filter = { path = "../crates/tipiti-filter" }
-tipiti-proxy = { path = "../crates/tipiti-proxy" }
-tipiti-rewrite = { path = "../crates/tipiti-rewrite" }
+ampulex-dns = { path = "../crates/ampulex-dns", default-features = false }
+ampulex-filter = { path = "../crates/ampulex-filter" }
+ampulex-proxy = { path = "../crates/ampulex-proxy" }
+ampulex-rewrite = { path = "../crates/ampulex-rewrite" }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [[bin]]

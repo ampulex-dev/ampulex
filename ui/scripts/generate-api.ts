@@ -15,7 +15,7 @@ type Schema = {
 };
 
 const root = join(import.meta.dir, '../..');
-const document = await Bun.file(join(root, 'crates/tipiti-protocol/openapi.json')).json();
+const document = await Bun.file(join(root, 'crates/ampulex-protocol/openapi.json')).json();
 
 function type(schema: Schema): string {
   if (schema.$ref) return schema.$ref.split('/').pop() ?? 'never';

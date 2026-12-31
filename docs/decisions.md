@@ -15,11 +15,11 @@
 | Non-root container | Root supervisor that splits into two users | One non-root user could not protect the CA key from the DNS process. `docker run --user 953` still works, without that protection. |
 
 The *Decided* items of the plan are unchanged: DNS and proxy in one product, `hedged` by default, one full build with
-runtime switches, a minimal OpenWrt build, configurable limits, and an enrollment page served by Tipiti.
+runtime switches, a minimal OpenWrt build, configurable limits, and an enrollment page served by Ampulex.
 
 ## Choices worth knowing
 
-- **DNSSEC** is validated by the upstream. Tipiti passes the results on and does not retry a bogus answer elsewhere.
+- **DNSSEC** is validated by the upstream. Ampulex passes the results on and does not retry a bogus answer elsewhere.
 - **SERVFAIL** gives way to an expired answer, as when no upstream can be reached. First, the upstreams that sent it are
   asked again without validation, because many do not say why they fail. If one then has an answer, its validation failed,
   and the expired answer stays unused.
@@ -30,14 +30,14 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 - **Failures are remembered** for 5 seconds (RFC 9520), so that a name that cannot be resolved does not reach the upstreams
   with every retry. Only a name without an expired answer is affected, and not one that no upstream replied for.
 - **A clock that is behind** does not stop encrypted upstreams or list downloads. Routers and small boards start with an old
-  date after a power cut, and correcting it needs DNS. Authorities do not issue certificates for the future, so Tipiti checks
+  date after a power cut, and correcting it needs DNS. Authorities do not issue certificates for the future, so Ampulex checks
   a chain that is not valid yet at the time from which it is, and never at a time before this was written. Wrong names still
   fail, and so do expired certificates, except one that ended later than that while the clock is behind.
 - **Encrypted Client Hello** keys are removed from DNS answers for devices at level `connection` or `inspect`; otherwise the
   proxy could not see the server name. Devices at level `dns` keep them.
 - **Discovery of encrypted resolvers** (`resolver.arpa`, RFC 9462) gets an answer without data. The upstream would name its
   own endpoints, and clients that go there are no longer filtered.
-  The same holds with Tipiti's own encrypted DNS turned on. A client that follows such a designation checks that the
+  The same holds with Ampulex's own encrypted DNS turned on. A client that follows such a designation checks that the
   certificate covers the address it asked, and public authorities issue none for private addresses, so devices are given
   the name by hand.
 - **Encrypted DNS** shares the connection limits of plain DNS over TCP, and a connection over HTTPS has at most 32 streams
@@ -55,7 +55,7 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   `RDRAND` or `RNDR` still add theirs. Builds with the proxy keep the second source, because they create the key of a CA.
 - **The proxy never connects** to loopback, link-local or this server's own addresses, so it is no way to reach services
   that listen only locally.
-- **Invalid origin certificates**: Tipiti connects to the origin first. If the certificate is not valid, it passes the
+- **Invalid origin certificates**: Ampulex connects to the origin first. If the certificate is not valid, it passes the
   connection through, and the browser shows the original error.
 - **TLS sessions with origins** are kept in memory for the 128 hosts used last, with 256 tickets for all of them together.
   All inspected devices share them, so a site can tell by a ticket that two connections come through the same proxy, even
@@ -88,10 +88,10 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   would take more memory than everything else together. Lists are downloaded and compiled one by one. The text
   goes while it is read and the hashes go while they are written, unless the set could exceed `limits.lists`. The next set
   takes all other lists from the one in use. The price is a download when a
-  list is enabled again, changes between block and allow, or after an update of Tipiti that reads lists differently; until
+  list is enabled again, changes between block and allow, or after an update of Ampulex that reads lists differently; until
   then the previous set stays, or the list is missing.
 - **An update on a RAM disk leaves 4 MiB of memory free**, or it is refused and that list keeps its previous rules.
-  Otherwise the kernel would end Tipiti, which would start again and run out of memory again, without DNS in between.
+  Otherwise the kernel would end Ampulex, which would start again and run out of memory again, without DNS in between.
 - **The query log on disk** (`queries-*.blocks`) has the same blocks, each with its length and a checksum. Every write is a
   block of its own, so a crash costs the last one at most. An entry takes 13 to 40 bytes instead of about 214 as JSON, and
   half of what `gzip` for each write would take. After a start, the log in memory and the counts of the last day are

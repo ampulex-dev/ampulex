@@ -1,0 +1,2 @@
+u ampulex - "Ampulex DNS filter" /var/lib/ampulex
+u ampulex-proxy - "Ampulex filtering proxy" /var/lib/ampulex-proxy

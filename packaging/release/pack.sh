@@ -14,10 +14,10 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/$name"
 case $1 in
     linux)
-        install -m755 "$2/tipitid" "$2/tipiti" "$here/systemd/install.sh" "$work/$name"
-        install -m644 "$here/systemd/tipitid.service" "$here/systemd/tipiti.sysusers" "$work/$name"
+        install -m755 "$2/ampulexd" "$2/ampulex" "$here/systemd/install.sh" "$work/$name"
+        install -m644 "$here/systemd/ampulexd.service" "$here/systemd/ampulex.sysusers" "$work/$name"
         ;;
-    windows) cp "$2/tipitid.exe" "$2/tipiti.exe" "$here/windows/install.ps1" "$work/$name" ;;
+    windows) cp "$2/ampulexd.exe" "$2/ampulex.exe" "$here/windows/install.ps1" "$work/$name" ;;
     *) echo "invalid system: $1 | expected: linux or windows" >&2; exit 1 ;;
 esac
 install -m644 "$here/../LICENSE" "$work/$name"

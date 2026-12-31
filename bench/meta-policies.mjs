@@ -5,13 +5,13 @@
 //
 // Needs playwright-core and the browser. No page comes from the network. Also
 // lists the elements after which a policy still counts; they must be the ones
-// in HEAD in crates/tipiti-rewrite/src/inject.rs, except html, whose end tag starts the body.
+// in HEAD in crates/ampulex-rewrite/src/inject.rs, except html, whose end tag starts the body.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as playwright from "playwright-core";
 
 const policy = `<meta http-equiv=Content-Security-Policy content="connect-src 'none'">`;
-const table = JSON.parse(readFileSync(join(import.meta.dirname, "../crates/tipiti-rewrite/tests/meta-policies.json"), "utf8"));
+const table = JSON.parse(readFileSync(join(import.meta.dirname, "../crates/ampulex-rewrite/tests/meta-policies.json"), "utf8"));
 const elements = `a abbr address applet area article aside audio b base basefont bdi bdo bgsound big blink
   blockquote body br button canvas caption center cite code col colgroup command content data datalist dd del
   details dfn dialog dir div dl dt em embed fencedframe fieldset figcaption figure font footer form frame

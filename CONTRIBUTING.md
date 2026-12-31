@@ -1,7 +1,7 @@
 # Contributing
 
 Contributions are welcome under the [Developer Certificate of Origin](https://developercertificate.org). Sign off each
-commit with `git commit -s`. You keep your copyright; the project stays GPL-3.0, and `tipiti-protocol` stays MIT or
+commit with `git commit -s`. You keep your copyright; the project stays GPL-3.0, and `ampulex-protocol` stays MIT or
 Apache-2.0. GPL code cannot move into that crate without its author's agreement.
 
 ## Rules
@@ -30,11 +30,11 @@ program of tests after the other.
 After changing the API types, update what is generated from them:
 
 ```sh
-cargo run -p tipiti-protocol --example openapi --features openapi > crates/tipiti-protocol/openapi.json
+cargo run -p ampulex-protocol --example openapi --features openapi > crates/ampulex-protocol/openapi.json
 cd ui && bun run api
 ```
 
-On Linux, as root, `crates/tipitid/tests/gateway.sh target/debug/tipitid` tests transparent mode in network namespaces.
+On Linux, as root, `crates/ampulexd/tests/gateway.sh target/debug/ampulexd` tests transparent mode in network namespaces.
 `bench/budgets.sh` checks size and memory. Programs that intercept local connections, such as AdGuard for Windows, make
 some proxy tests fail at random.
 

@@ -1,13 +1,13 @@
-# Installs or upgrades Tipiti as a service of Windows. In a terminal of an
+# Installs or upgrades Ampulex as a service of Windows. In a terminal of an
 # administrator, with Windows PowerShell 5.1 or PowerShell 7:
 #
 #   powershell -ExecutionPolicy Bypass -File install.ps1                                      from a release
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1 target\release    from a build
 #   powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 #
-# Uninstalling keeps the configuration and data in C:\ProgramData\Tipiti.
+# Uninstalling keeps the configuration and data in C:\ProgramData\Ampulex.
 param(
-    # The directory with tipitid.exe and tipiti.exe. In a release, they are
+    # The directory with ampulexd.exe and ampulex.exe. In a release, they are
     # beside this script.
     [string] $Programs = $PSScriptRoot,
     [switch] $Uninstall,
@@ -16,12 +16,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$name = 'tipitid'
+$name = 'ampulexd'
 # An account that exists only for this service and has no rights of its own.
 $account = "NT SERVICE\$name"
-$target = Join-Path $env:ProgramFiles 'Tipiti'
-$settings = Join-Path $env:ProgramData 'Tipiti'
-$program = Join-Path $target 'tipitid.exe'
+$target = Join-Path $env:ProgramFiles 'Ampulex'
+$settings = Join-Path $env:ProgramData 'Ampulex'
+$program = Join-Path $target 'ampulexd.exe'
 $messages = Join-Path $settings 'data\messages.log'
 
 # Programs report a failure only by their exit code.
@@ -32,7 +32,7 @@ function Invoke-Program([string] $File, [string[]] $Arguments) {
     }
 }
 
-function Stop-Tipiti {
+function Stop-Ampulex {
     $strangers = @(Get-Process -IncludeUserName | Where-Object { $_.Path -eq $program -and $_.UserName -ne $account })
     if ($strangers) { throw "$program also runs outside the service: end process $($strangers.Id -join ', ') first" }
     $service = Get-Service $name -ErrorAction SilentlyContinue
@@ -87,18 +87,18 @@ if (-not $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrat
 }
 
 if ($Uninstall) {
-    Stop-Tipiti
+    Stop-Ampulex
     if (Get-Service $name -ErrorAction SilentlyContinue) { Invoke-Program sc.exe @('delete', $name) }
     Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-    Write-Output "Tipiti is removed. Configuration and data are still in $settings."
+    Write-Output "Ampulex is removed. Configuration and data are still in $settings."
     return
 }
 
-$files = foreach ($file in 'tipitid.exe', 'tipiti.exe') {
+$files = foreach ($file in 'ampulexd.exe', 'ampulex.exe') {
     $path = Join-Path $Programs $file
     if (-not (Test-Path -LiteralPath $path)) {
-        throw "install.ps1: $path is missing | usage: install.ps1 [directory with tipitid.exe and tipiti.exe | -Uninstall]"
+        throw "install.ps1: $path is missing | usage: install.ps1 [directory with ampulexd.exe and ampulex.exe | -Uninstall]"
     }
     $path
 }
@@ -110,8 +110,8 @@ Copy-Item -LiteralPath $files[0] -Destination "$program.new" -Force
 # Disabled until everything is in place, so that an installation that failed
 # does not start with Windows, with other rights or with files of someone else.
 if (-not (Get-Service $name -ErrorAction SilentlyContinue)) {
-    $command = "`"$program`" --config `"$settings\tipiti.toml`" --data `"$settings\data`" service"
-    $null = New-Service -Name $name -DisplayName 'Tipiti' -StartupType Disabled `
+    $command = "`"$program`" --config `"$settings\ampulex.toml`" --data `"$settings\data`" service"
+    $null = New-Service -Name $name -DisplayName 'Ampulex' -StartupType Disabled `
         -Description 'Network-wide DNS filter with a control panel' -BinaryPathName $command
 }
 Invoke-Program sc.exe @('config', $name, 'obj=', $account)
@@ -119,7 +119,7 @@ Invoke-Program sc.exe @('config', $name, 'obj=', $account)
 Invoke-Program sc.exe @('failure', $name, 'reset=', '86400', 'actions=', 'restart/5000/restart/5000/restart/60000')
 Invoke-Program sc.exe @('failureflag', $name, '1')
 Initialize-Settings
-Stop-Tipiti
+Stop-Ampulex
 Move-Item -LiteralPath "$program.new" -Destination $program -Force
 
 # Only on request, because an administrator had better not follow the service
@@ -131,11 +131,11 @@ if ($Repair -and (Get-ChildItem -Force $settings)) {
 Set-Service $name -StartupType Automatic
 # Windows asks nobody about a service, it only blocks it.
 Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-$null = New-NetFirewallRule -Name $name -DisplayName 'Tipiti' -Direction Inbound -Action Allow `
+$null = New-NetFirewallRule -Name $name -DisplayName 'Ampulex' -Direction Inbound -Action Allow `
     -Program $program -Profile Domain, Private
 
 Start-Service $name
-Write-Output "Tipiti is running. Its messages are in $messages."
+Write-Output "Ampulex is running. Its messages are in $messages."
 Write-Output 'Other devices reach it only while Windows treats this network as private.'
 # Only what an address can contain goes to the terminal of the administrator.
 $setup = Get-Content -LiteralPath $messages -Encoding UTF8 |

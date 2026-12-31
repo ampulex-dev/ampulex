@@ -2,7 +2,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createContext, runInContext } from 'node:vm';
 
-const script = await Bun.file(new URL('../../crates/tipiti-proxy/src/pac.js', import.meta.url)).text();
+const script = await Bun.file(new URL('../../crates/ampulex-proxy/src/pac.js', import.meta.url)).text();
 
 /** The script behind the names that the proxy puts ahead of it. */
 function findProxy(host: string): string {

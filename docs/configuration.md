@@ -1,11 +1,11 @@
 # Configuration
 
-One TOML file holds every setting: `/etc/tipiti/tipiti.toml`, or `C:\ProgramData\Tipiti\tipiti.toml` on Windows. The panel,
-the API and `tipiti set` edit it and keep comments and order. A change is checked as a whole: if anything is invalid or
-cannot start, the running configuration stays. After editing by hand, use `tipiti reload` or `systemctl reload tipitid`.
-Until then the panel and the API save nothing, so that the edit is not lost. `tipitid check` only validates the file. A
-symbolic link to the file stays a link, and the user `tipiti` must be able to write to the file that it leads to. Under the systemd unit, the directory of that file
-also needs a `ReadWritePaths=` line (`systemctl edit tipitid`), and it cannot be below `/home`. The
+One TOML file holds every setting: `/etc/ampulex/ampulex.toml`, or `C:\ProgramData\Ampulex\ampulex.toml` on Windows. The panel,
+the API and `ampulex set` edit it and keep comments and order. A change is checked as a whole: if anything is invalid or
+cannot start, the running configuration stays. After editing by hand, use `ampulex reload` or `systemctl reload ampulexd`.
+Until then the panel and the API save nothing, so that the edit is not lost. `ampulexd check` only validates the file. A
+symbolic link to the file stays a link, and the user `ampulex` must be able to write to the file that it leads to. Under the systemd unit, the directory of that file
+also needs a `ReadWritePaths=` line (`systemctl edit ampulexd`), and it cannot be below `/home`. The
 file keeps its mode, so `chmod 600` stays. A file that cannot be replaced, such as one mounted into a container on its
 own, is written in place.
 
@@ -15,7 +15,7 @@ You only need to write what differs from the defaults.
 
 ```toml
 [server]
-name = "Tipiti"
+name = "Ampulex"
 workers = 0
 
 [dns]
@@ -137,7 +137,7 @@ port = 8443
 
 ## Where to listen
 
-`bind` lists accept these values, in any combination. Tipiti follows changes of addresses, such as a new DHCP lease.
+`bind` lists accept these values, in any combination. Ampulex follows changes of addresses, such as a new DHCP lease.
 
 | Value | Listens on |
 |---|---|
@@ -157,7 +157,7 @@ To answer them, add the network: `allow = ["private", "100.64.0.0/10"]` under `d
 the panel.
 
 `dns.rate_limit` is the number of queries per second for each client; an IPv6 network of the size `/64` counts as one. A
-router or server that forwards for many devices is a single client to Tipiti. `dns.rate_limit_exempt` takes its address or
+router or server that forwards for many devices is a single client to Ampulex. `dns.rate_limit_exempt` takes its address or
 network, such as `["192.168.1.2", "fd00:1::/64"]`. Queries over loopback never have a limit.
 
 ## DNS
@@ -184,11 +184,11 @@ upstreams = [
 | `parallel` | All at once; the first answer wins |
 | `sticky` | Each client keeps its upstream |
 
-Tipiti tries the addresses of an upstream in the listed order and does not wait for a slow one before it starts the
+Ampulex tries the addresses of an upstream in the listed order and does not wait for a slow one before it starts the
 next. The default `reserve` pool has an IPv4 and an IPv6 address for each server, so that it works on either network.
 
 The `fallback` pool gets a query when no upstream of the first pool answers within half of `dns.timeout_ms`. After several
-failures, queries go to the fallback at once until the first pool works again. Tipiti tests an upstream with a question
+failures, queries go to the fallback at once until the first pool works again. Ampulex tests an upstream with a question
 about the root of the DNS. Outside the first pool, any reply to it counts, because servers for single zones refuse it.
 
 **Routes** send domains to another pool. With `fallback = "none"`, these names never leave that pool, even when it is down:
@@ -208,7 +208,7 @@ name = "*.apps.lan"
 value = "192.168.1.3"
 ```
 
-A record says where its name leads: Tipiti answers A and AAAA queries from it, and HTTPS and SVCB queries get no data, so
+A record says where its name leads: Ampulex answers A and AAAA queries from it, and HTTPS and SVCB queries get no data, so
 that no other address gets past it. Other types, such as MX and TXT, are asked upstream for the name, unless the name
 stays on this network, as one without a dot does unless a route names it. A name with a record always exists, so it gets
 an answer without data instead of "no such name". Reverse lookups find the names of exact records, not of wildcards.
@@ -225,7 +225,7 @@ is down, and first for one client as above. With `0`, neither happens.
 
 `dns.block_ipv6` answers AAAA queries without data and removes the IPv6 hints from HTTPS and SVCB answers.
 
-**Services with their own DNS** ask the network first. `dns.keep_browsers_local` keeps Firefox on Tipiti, unless its user
+**Services with their own DNS** ask the network first. `dns.keep_browsers_local` keeps Firefox on Ampulex, unless its user
 turned on DNS over HTTPS. `dns.block_private_relay` tells Apple devices that iCloud Private Relay is not available. With
 `false`, those that use it are no longer filtered in Safari.
 
@@ -251,7 +251,7 @@ as local, too. The protection cannot know which public IPv6 addresses belong to 
 
 ## Encrypted queries
 
-Tipiti can also answer over DNS over TLS and DNS over HTTPS, so that others on the network cannot read the queries. Both
+Ampulex can also answer over DNS over TLS and DNS over HTTPS, so that others on the network cannot read the queries. Both
 are off until you turn them on, listen on the addresses of `dns.bind`, and follow the same access list, rate limit,
 connection limits, policies and query log as plain DNS. A new connection counts against the rate limit like a query.
 Turning one off closes its connections. A device is known by its address here too.
@@ -260,17 +260,17 @@ Turning one off closes its connections. A device is known by its address here to
 [dns.encrypted]
 tls = true                     # DNS over TLS on port 853
 https = true                   # DNS over HTTPS on port 443, at /dns-query
-cert = "/etc/tipiti/dns.pem"   # the full chain
-key = "/etc/tipiti/dns.key"
+cert = "/etc/ampulex/dns.pem"   # the full chain
+key = "/etc/ampulex/dns.key"
 ```
 
-Without `cert` and `key`, Tipiti uses the certificate of the panel: `panel.cert` and `panel.key`, or else its self-signed
+Without `cert` and `key`, Ampulex uses the certificate of the panel: `panel.cert` and `panel.key`, or else its self-signed
 one. Most clients accept only a certificate of a public authority, issued for the name that they are given. Get one for a
 name of your own, for example from Let's Encrypt with a DNS challenge, and let that name lead to this server in your
 network with a `[[dns.record]]`. Renewed files are loaded within an hour, without a restart. An idle connection is closed
 after 10 seconds, and clients open a new one, which costs little because they resume the session.
 
-If another web server has port 443, choose another `https_port`. Do not set `dns.allow` to `any` to reach Tipiti from
+If another web server has port 443, choose another `https_port`. Do not set `dns.allow` to `any` to reach Ampulex from
 outside your network, because that opens plain DNS to everyone too; use a VPN.
 
 **Android** (9 and later): turn on `tls`, then under Settings, Network & internet, Private DNS, give the name of the
@@ -288,7 +288,7 @@ The OpenWrt and other minimal builds have DNS over TLS only.
 
 ## OpenWrt
 
-As installed, Tipiti listens on port 5354 of the router itself, and dnsmasq can send its queries there. Tipiti then sees
+As installed, Ampulex listens on port 5354 of the router itself, and dnsmasq can send its queries there. Ampulex then sees
 only the router as client:
 
 ```sh
@@ -297,17 +297,17 @@ uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5354'
 uci commit dhcp && /etc/init.d/dnsmasq restart
 ```
 
-The package `tipiti-panel` adds the control panel, which takes about 30 KB. It is then at `https://192.168.1.1:8053` with
-the address of your router, once `/etc/tipiti/tipiti.toml` lets the local network reach it:
+The package `ampulex-panel` adds the control panel, which takes about 30 KB. It is then at `https://192.168.1.1:8053` with
+the address of your router, once `/etc/ampulex/ampulex.toml` lets the local network reach it:
 
 ```toml
 [panel]
 bind = ["localhost", "lan"]
 ```
 
-`/etc/init.d/tipitid reload` applies this, and `logread | grep setup` shows the address for the first login.
+`/etc/init.d/ampulexd reload` applies this, and `logread | grep setup` shows the address for the first login.
 
-For policies per device, Tipiti takes port 53 instead, and dnsmasq keeps DHCP and the names of the local network. If you
+For policies per device, Ampulex takes port 53 instead, and dnsmasq keeps DHCP and the names of the local network. If you
 ran the commands above, [go back](#going-back) first.
 
 ```sh
@@ -323,7 +323,7 @@ On another port, dnsmasq no longer tells devices over DHCP which DNS server to u
 own name, such as `dhcp.guest.dhcp_option` for a guest network. A network whose options already have a `6,` entry, as
 `uci get dhcp.lan.dhcp_option` shows them, names its own servers: leave it, or remove that entry with `uci del_list` first.
 
-In `/etc/tipiti/tipiti.toml`, set `bind = ["loopback", "lan"]` and `port = 53` below `[dns]`, and add a pool and a route.
+In `/etc/ampulex/ampulex.toml`, set `bind = ["loopback", "lan"]` and `port = 53` below `[dns]`, and add a pool and a route.
 Without the route, names such as `printer.lan` and reverse lookups of private addresses do not exist:
 
 ```toml
@@ -344,20 +344,20 @@ fallback = "none"
 If your network is in `172.16.0.0/12`, also add its reverse zone to `domains`, such as `20.172.in-addr.arpa` for
 `172.20.x.x`.
 
-Then `/etc/init.d/tipitid restart`. dnsmasq refuses public names that lead to private addresses, and this ends when Tipiti
-takes the port. For the same in Tipiti, set `rebind_protection = true` below `[dns]` and copy the domains of dnsmasq's
-`rebind_domain` to `rebind_exceptions`. Unlike dnsmasq there, Tipiti also refuses `127.0.0.0/8`.
+Then `/etc/init.d/ampulexd restart`. dnsmasq refuses public names that lead to private addresses, and this ends when Ampulex
+takes the port. For the same in Ampulex, set `rebind_protection = true` below `[dns]` and copy the domains of dnsmasq's
+`rebind_domain` to `rebind_exceptions`. Unlike dnsmasq there, Ampulex also refuses `127.0.0.0/8`.
 
-A firmware upgrade with `sysupgrade` that keeps settings also keeps `/etc/tipiti`, with the password, API tokens and
+A firmware upgrade with `sysupgrade` that keeps settings also keeps `/etc/ampulex`, with the password, API tokens and
 certificate. Lists and logs are not kept.
 
 ### Going back
 
-Do this before you remove the package or flash an image without Tipiti. Otherwise dnsmasq still relies on Tipiti, and
+Do this before you remove the package or flash an image without Ampulex. Otherwise dnsmasq still relies on Ampulex, and
 neither your devices nor the router can look up names. The commands assume the defaults of OpenWrt: if you had set one of
 these options yourself, set your value again instead.
 
-If dnsmasq sends its queries to Tipiti:
+If dnsmasq sends its queries to Ampulex:
 
 ```sh
 uci del_list dhcp.@dnsmasq[0].server='127.0.0.1#5354'
@@ -365,11 +365,11 @@ uci delete dhcp.@dnsmasq[0].noresolv
 uci commit dhcp && /etc/init.d/dnsmasq restart
 ```
 
-If Tipiti has port 53, with the last `dhcp_option` line once for every network that you added it to:
+If Ampulex has port 53, with the last `dhcp_option` line once for every network that you added it to:
 
 ```sh
-/etc/init.d/tipitid disable
-/etc/init.d/tipitid stop
+/etc/init.d/ampulexd disable
+/etc/init.d/ampulexd stop
 uci delete dhcp.@dnsmasq[0].port
 uci delete dhcp.@dnsmasq[0].noresolv
 uci set dhcp.@dnsmasq[0].cachesize='1000'
@@ -377,8 +377,8 @@ uci del_list dhcp.lan.dhcp_option='6,0.0.0.0'
 uci commit dhcp && /etc/init.d/dnsmasq restart
 ```
 
-Removing the package leaves the settings, the password and the lists. `rm -r /etc/tipiti /var/lib/tipiti` deletes them. The
-user `tipiti` also stays, as with every package of OpenWrt.
+Removing the package leaves the settings, the password and the lists. `rm -r /etc/ampulex /var/lib/ampulex` deletes them. The
+user `ampulex` also stays, as with every package of OpenWrt.
 
 ## Lists, policies and devices
 
@@ -441,7 +441,7 @@ None of them can take time that grows faster than the name.
 
 A list can have 1,024 rules with parts of names and 256 regular expressions. Those of all lists may take 64 KiB, and own
 rules have another 64 KiB: enough for about a hundred usual ones, but only a few such as `/.{500}/`. Rules of a list that
-are beyond its limits, or that Tipiti cannot apply, count as skipped.
+are beyond its limits, or that Ampulex cannot apply, count as skipped.
 
 ## Limits
 
@@ -458,14 +458,14 @@ Sizes are written as `256KiB`, `8MiB` or `1GiB`. Each limit has a minimum, so th
 | `proxy.body_buffer` | The rest of that page passes unchanged |
 
 With lists on a RAM disk, as on OpenWrt, an update also has to leave 4 MiB of memory free. If it cannot, the list
-keeps its previous rules, with a warning, and Tipiti tries again after a minute, then after twice the time up to 6 hours.
+keeps its previous rules, with a warning, and Ampulex tries again after a minute, then after twice the time up to 6 hours.
 Other lists are still updated.
 
 DNS never waits for the disk log. If the disk is so slow that more than 1 MiB of entries waits for it (or a quarter of
-`limits.log_disk`, if that is less), new entries are not written to it, and Tipiti prints how many. If the disk refuses
+`limits.log_disk`, if that is less), new entries are not written to it, and Ampulex prints how many. If the disk refuses
 them, for example because it is full, the panel shows a warning until a write works again.
 
-`tipitid --profile minimal|standard|full` chooses initial limits on the first start. It changes nothing when there
+`ampulexd --profile minimal|standard|full` chooses initial limits on the first start. It changes nothing when there
 is a configuration file already. The one of the OpenWrt package contains the minimal limits.
 
 ## Query log
@@ -489,119 +489,119 @@ The log and the statistics are there again after a restart only with `limits.log
 ## Panel access
 
 `panel.tls` is `auto` (HTTPS, and plain HTTP from this machine only), `required`, or `off` behind a reverse proxy that adds
-HTTPS. `cert` and `key` are PEM files; without them Tipiti creates a certificate. A host name other than the machine's own
+HTTPS. `cert` and `key` are PEM files; without them Ampulex creates a certificate. A host name other than the machine's own
 addresses has to be in `panel.hosts`. A reverse proxy also has to pass on the original
 `Host` header, or every login is refused as a request from another site; nginx needs
 `proxy_set_header Host $http_host;` for that. Within an hour after the files of `cert` or `key` change, for example after an ACME
-client renewed them, Tipiti loads them without a restart; if it cannot, it keeps the previous certificate and shows a
-warning. With every setting, the `tipiti` command reaches the daemon over plain HTTP from the
+client renewed them, Ampulex loads them without a restart; if it cannot, it keeps the previous certificate and shows a
+warning. With every setting, the `ampulex` command reaches the daemon over plain HTTP from the
 same machine; it needs the panel to be enabled.
 
-`tipitid health` exits successfully if the running daemon answers DNS, with or without the panel. The container uses it as
+`ampulexd health` exits successfully if the running daemon answers DNS, with or without the panel. The container uses it as
 its health check. The command asks where the running daemon says in its data directory, not where the configuration file
 says, so it needs the same `--data` as the daemon.
 
-A forgotten password: `echo 'new password' | sudo tipitid set-password`, then restart.
+A forgotten password: `echo 'new password' | sudo ampulexd set-password`, then restart.
 
 ## Files
 
 | Path | Option, variable | Content |
 |---|---|---|
-| `/etc/tipiti/tipiti.toml` | `--config`, `TIPITI_CONFIG` | Configuration |
-| `/var/lib/tipiti`, on OpenWrt `/etc/tipiti/data` | `--data`, `TIPITI_DATA` | Password hash, API tokens, lists, logs |
-| same | `--cache`, `TIPITI_CACHE` | Another place for lists and logs, such as a RAM disk |
-| `/var/lib/tipiti-proxy` | `--proxy-data`, `TIPITI_PROXY_DATA` | Certificate authority, compiled URL rules |
-| `/usr/share/tipiti/panel` | `--panel`, `TIPITI_PANEL` | Panel files for builds without an embedded panel |
+| `/etc/ampulex/ampulex.toml` | `--config`, `AMPULEX_CONFIG` | Configuration |
+| `/var/lib/ampulex`, on OpenWrt `/etc/ampulex/data` | `--data`, `AMPULEX_DATA` | Password hash, API tokens, lists, logs |
+| same | `--cache`, `AMPULEX_CACHE` | Another place for lists and logs, such as a RAM disk |
+| `/var/lib/ampulex-proxy` | `--proxy-data`, `AMPULEX_PROXY_DATA` | Certificate authority, compiled URL rules |
+| `/usr/share/ampulex/panel` | `--panel`, `AMPULEX_PANEL` | Panel files for builds without an embedded panel |
 
-Only the account that runs Tipiti can enter the data directories, on Windows also administrators and the system. Tipiti sets
+Only the account that runs Ampulex can enter the data directories, on Windows also administrators and the system. Ampulex sets
 this at every start, so use directories that nothing else needs. On Windows it refuses one that belongs to another account. FAT and exFAT cannot protect files from other users.
 
 ### Windows
 
-The files are in `C:\ProgramData\Tipiti`, and `install.ps1` from the release or `packaging\windows` installs the service
-`tipitid`. It copies the programs to `C:\Program Files\Tipiti`, so run the one of a new release to upgrade. The service
-starts with Windows, comes back after a crash and runs as `NT SERVICE\tipitid`, an account of its own without rights elsewhere. What it prints, such as
-the setup address, is in `data\messages.log`. The script also opens the firewall for Tipiti in private and domain networks,
-not in public ones. `-Uninstall` removes all of that and keeps `C:\ProgramData\Tipiti`.
+The files are in `C:\ProgramData\Ampulex`, and `install.ps1` from the release or `packaging\windows` installs the service
+`ampulexd`. It copies the programs to `C:\Program Files\Ampulex`, so run the one of a new release to upgrade. The service
+starts with Windows, comes back after a crash and runs as `NT SERVICE\ampulexd`, an account of its own without rights elsewhere. What it prints, such as
+the setup address, is in `data\messages.log`. The script also opens the firewall for Ampulex in private and domain networks,
+not in public ones. `-Uninstall` removes all of that and keeps `C:\ProgramData\Ampulex`.
 
-Use `tipiti.exe` in a terminal of an administrator.
+Use `ampulex.exe` in a terminal of an administrator.
 
-Any user may create directories in `C:\ProgramData`, so the script refuses a `C:\ProgramData\Tipiti` that it did not make,
-such as the one of `tipitid.exe` in a terminal. To move your settings from there, in a terminal of an administrator:
+Any user may create directories in `C:\ProgramData`, so the script refuses a `C:\ProgramData\Ampulex` that it did not make,
+such as the one of `ampulexd.exe` in a terminal. To move your settings from there, in a terminal of an administrator:
 
 ```powershell
-Rename-Item C:\ProgramData\Tipiti Tipiti.old
+Rename-Item C:\ProgramData\Ampulex Ampulex.old
 powershell -ExecutionPolicy Bypass -File install.ps1
-Stop-Service tipitid
-Copy-Item C:\ProgramData\Tipiti.old\* C:\ProgramData\Tipiti -Recurse -Force
+Stop-Service ampulexd
+Copy-Item C:\ProgramData\Ampulex.old\* C:\ProgramData\Ampulex -Recurse -Force
 powershell -ExecutionPolicy Bypass -File install.ps1 -Repair
 ```
 
 `-Repair` gives the service all files in its directory. The last three commands also restore a
-backup, with its path in place of `C:\ProgramData\Tipiti.old`.
+backup, with its path in place of `C:\ProgramData\Ampulex.old`.
 
 ## Back up and move
 
 A backup is a copy of the configuration and the data directories. It holds the password hash, and with the proxy also the
-keys of the CA, so keep it as private as those. Stop Tipiti first, so that no file changes while it is copied. To move an
-installation, install Tipiti on the new machine, and restore there.
+keys of the CA, so keep it as private as those. Stop Ampulex first, so that no file changes while it is copied. To move an
+installation, install Ampulex on the new machine, and restore there.
 
 These can be left out: `lists` in the data directory (downloaded again, so nothing is blocked by them until then), `log`
 (the query log and its statistics, gone for good) and `url-rules` in the proxy's directory (compiled again). Copy list
 files and certificates that the configuration names in other places, too.
 
-**Linux with systemd.** Leave `var/lib/tipiti-proxy` out of the command if you never turned the proxy on:
+**Linux with systemd.** Leave `var/lib/ampulex-proxy` out of the command if you never turned the proxy on:
 
 ```sh
-sudo systemctl stop tipitid
-sudo sh -c 'umask 077 && tar -czf tipiti-backup.tar.gz -C / etc/tipiti var/lib/tipiti var/lib/tipiti-proxy'
-sudo systemctl start tipitid
+sudo systemctl stop ampulexd
+sudo sh -c 'umask 077 && tar -czf ampulex-backup.tar.gz -C / etc/ampulex var/lib/ampulex var/lib/ampulex-proxy'
+sudo systemctl start ampulexd
 ```
 
-To restore, on a machine where Tipiti is installed:
+To restore, on a machine where Ampulex is installed:
 
 ```sh
-sudo systemctl stop tipitid
-sudo tar -xzpf tipiti-backup.tar.gz -C /
-sudo systemctl start tipitid
+sudo systemctl stop ampulexd
+sudo tar -xzpf ampulex-backup.tar.gz -C /
+sudo systemctl start ampulexd
 ```
 
-**Windows.** In a terminal of an administrator, `Stop-Service tipitid`, copy `C:\ProgramData\Tipiti`, then
-`Start-Service tipitid`. [Windows](#windows) above has the commands to restore it.
+**Windows.** In a terminal of an administrator, `Stop-Service ampulexd`, copy `C:\ProgramData\Ampulex`, then
+`Start-Service ampulexd`. [Windows](#windows) above has the commands to restore it.
 
 **Docker.** The image has no shell, so another container reads and writes the volumes:
 
 ```sh
-docker stop tipiti
-docker run --rm -v tipiti-config:/all/etc/tipiti -v tipiti-data:/all/var/lib -v "$PWD":/backup alpine \
-  sh -c 'umask 077 && tar -czf /backup/tipiti-backup.tar.gz -C /all etc/tipiti var/lib'
-docker start tipiti
+docker stop ampulex
+docker run --rm -v ampulex-config:/all/etc/ampulex -v ampulex-data:/all/var/lib -v "$PWD":/backup alpine \
+  sh -c 'umask 077 && tar -czf /backup/ampulex-backup.tar.gz -C /all etc/ampulex var/lib'
+docker start ampulex
 ```
 
 To restore, stop the container if there is one, and unpack into the volumes before you start it:
 
 ```sh
-docker run --rm -v tipiti-config:/all/etc/tipiti -v tipiti-data:/all/var/lib -v "$PWD":/backup alpine \
-  tar -xzpf /backup/tipiti-backup.tar.gz -C /all
+docker run --rm -v ampulex-config:/all/etc/ampulex -v ampulex-data:/all/var/lib -v "$PWD":/backup alpine \
+  tar -xzpf /backup/ampulex-backup.tar.gz -C /all
 ```
 
-**OpenWrt.** Everything to keep is in `/etc/tipiti`; lists and logs are in memory. Copy the file to another machine:
+**OpenWrt.** Everything to keep is in `/etc/ampulex`; lists and logs are in memory. Copy the file to another machine:
 
 ```sh
-/etc/init.d/tipitid stop
-(umask 077 && tar -czf /tmp/tipiti-backup.tar.gz -C / etc/tipiti)
-/etc/init.d/tipitid start
+/etc/init.d/ampulexd stop
+(umask 077 && tar -czf /tmp/ampulex-backup.tar.gz -C / etc/ampulex)
+/etc/init.d/ampulexd start
 ```
 
 To restore, install the package, copy the file back to `/tmp`, and:
 
 ```sh
-/etc/init.d/tipitid stop
-tar -xzpf /tmp/tipiti-backup.tar.gz -C /
-/etc/init.d/tipitid start
+/etc/init.d/ampulexd stop
+tar -xzpf /tmp/ampulex-backup.tar.gz -C /
+/etc/init.d/ampulexd start
 ```
 
-A firmware upgrade with `sysupgrade` that keeps settings needs none of this, as it keeps `/etc/tipiti`.
+A firmware upgrade with `sysupgrade` that keeps settings needs none of this, as it keeps `/etc/ampulex`.
 
 The commands above keep the owners of the files. Files that root copies into a data directory in another way belong to
-root. When Tipiti starts, it takes over those that are directly in such a directory, not those in folders below it.
+root. When Ampulex starts, it takes over those that are directly in such a directory, not those in folders below it.

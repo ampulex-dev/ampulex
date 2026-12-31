@@ -1,20 +1,20 @@
 #!/bin/bash
-# Compares Tipiti with other filtering proxies in Docker: HTTPS through a tunnel
+# Compares Ampulex with other filtering proxies in Docker: HTTPS through a tunnel
 # and with inspection, with the same list of domains and four CPUs. Needs root,
 # as compare-dns.sh, and oha (https://github.com/hatoo/oha).
 #
 #   sudo bench/compare-proxies.sh [rounds]
 #
-# The origin has a certificate of its own authority. Tipiti trusts only public
+# The origin has a certificate of its own authority. Ampulex trusts only public
 # ones, on purpose, so this builds a variant that also trusts this one.
 set -euo pipefail
 source=$(realpath "$(dirname "$0")/..") rounds=${1:-3}
 work=$(mktemp -d)
 chmod 755 "$work"
 cd "$work"
-net=tipiti-proxies server=172.31.8.2 origin=172.31.8.3
+net=ampulex-proxies server=172.31.8.2 origin=172.31.8.3
 docker network create --subnet 172.31.8.0/24 --gateway 172.31.8.1 $net >/dev/null
-trap 'docker rm -fv tipiti-compared tipiti-origin >/dev/null 2>&1; docker network rm $net >/dev/null' EXIT
+trap 'docker rm -fv ampulex-compared ampulex-origin >/dev/null 2>&1; docker network rm $net >/dev/null' EXIT
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj "/CN=bench root" -keyout root.key -out root.pem 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=origin.example.org" -keyout origin.key -out origin.csr 2>/dev/null
@@ -42,15 +42,15 @@ http {
         ssl_certificate /c/origin.pem; ssl_certificate_key /c/origin.key; ssl_protocols TLSv1.3; ssl_session_tickets off; }
 }
 NGINX
-docker run -d --name tipiti-origin --network $net --ip $origin --cpuset-cpus 4-7 -v "$work/nginx.conf:/etc/nginx/nginx.conf:ro" -v "$work:/c:ro" -v "$work/site:/site:ro" nginx:alpine >/dev/null
+docker run -d --name ampulex-origin --network $net --ip $origin --cpuset-cpus 4-7 -v "$work/nginx.conf:/etc/nginx/nginx.conf:ro" -v "$work:/c:ro" -v "$work/site:/site:ro" nginx:alpine >/dev/null
 
-docker build -q -t tipiti-bench-proxies - >/dev/null <<'DOCKER'
+docker build -q -t ampulex-bench-proxies - >/dev/null <<'DOCKER'
 FROM debian:13
 RUN apt-get update -q && apt-get install -y -q squid-openssl privoxy && mkdir -p /certs && chmod 777 /certs
 DOCKER
 seq -f 'ads%g.blocked.example' 20000 > domains.txt
 sed 's/.*/||&^/' domains.txt > list.txt
-cat > tipiti.toml <<TOML
+cat > ampulex.toml <<TOML
 [dns]
 bind = ["loopback"]
 allow = ["any"]
@@ -64,7 +64,7 @@ enabled = true
 bind = ["all"]
 default_level = "connection"
 TOML
-cp tipiti.toml inspect.toml
+cp ampulex.toml inspect.toml
 printf '[[device]]\nid = "bench"\nmatch = ["172.31.8.1"]\npolicy = "default"\nlevel = "inspect"\n' >> inspect.toml
 sed 's/^/./' domains.txt > squid-domains.txt
 cat > squid.conf <<SQUID
@@ -102,7 +102,7 @@ PY
 variant=$work/source
 mkdir "$variant"
 tar -C "$source" --exclude=target --exclude=node_modules --exclude=.git -cf - . | tar -C "$variant" -xf -
-python3 - "$variant/crates/tipiti-proxy/src/state.rs" <<'PY'
+python3 - "$variant/crates/ampulex-proxy/src/state.rs" <<'PY'
 import sys
 text = open(sys.argv[1]).read()
 old = "RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }"
@@ -114,22 +114,22 @@ open(sys.argv[1], "w").write(text.replace(old, """{
         roots
     }"""))
 PY
-docker build -q -f "$variant/packaging/Dockerfile" -t tipiti-bench-variant "$variant" >/dev/null
+docker build -q -f "$variant/packaging/Dockerfile" -t ampulex-bench-variant "$variant" >/dev/null
 
 start() { # <program> <tunnel|inspect>
-    common=(-d --name tipiti-compared --network "$net" --ip "$server" --cpuset-cpus 0-3 --ulimit nofile=65536:65536 --no-healthcheck
+    common=(-d --name ampulex-compared --network "$net" --ip "$server" --cpuset-cpus 0-3 --ulimit nofile=65536:65536 --no-healthcheck
         --add-host "origin.example.org:$origin" --add-host "x.ads7.blocked.example:$origin" -v "$work:/c:ro")
     case $1 in
-        tipiti) [ "$2" = inspect ] && file=inspect.toml || file=tipiti.toml
-            docker run "${common[@]}" -v "$work/$file:/etc/tipiti/tipiti.toml" tipiti-bench-variant ;;
+        ampulex) [ "$2" = inspect ] && file=inspect.toml || file=ampulex.toml
+            docker run "${common[@]}" -v "$work/$file:/etc/ampulex/ampulex.toml" ampulex-bench-variant ;;
         mitmproxy) [ "$2" = inspect ] && extra=() || extra=(--set 'ignore_hosts=.*')
             docker run "${common[@]}" mitmproxy/mitmproxy mitmdump -q -p 8080 -s /c/block.py --set ssl_verify_upstream_trusted_ca=/c/root.pem \
                 --set flow_detail=0 "${extra[@]}" ;;
-        squid) docker run "${common[@]}" tipiti-bench-proxies sh -c "/usr/lib/squid/security_file_certgen -c -s /tmp/ssl_db -M 16MB >/dev/null; chown -R proxy /tmp/ssl_db; exec squid -N -f /c/squid-$2.conf" ;;
-        privoxy) docker run "${common[@]}" tipiti-bench-proxies privoxy --no-daemon "/c/privoxy-$2.conf" ;;
+        squid) docker run "${common[@]}" ampulex-bench-proxies sh -c "/usr/lib/squid/security_file_certgen -c -s /tmp/ssl_db -M 16MB >/dev/null; chown -R proxy /tmp/ssl_db; exec squid -N -f /c/squid-$2.conf" ;;
+        privoxy) docker run "${common[@]}" ampulex-bench-proxies privoxy --no-daemon "/c/privoxy-$2.conf" ;;
     esac >/dev/null
 }
-group() { echo "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' tipiti-compared).scope"; }
+group() { echo "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' ampulex-compared).scope"; }
 # See compare-dns.sh.
 memory() { for pid in $(cat "$(group)/cgroup.procs"); do cat "/proc/$pid/smaps_rollup"; done | awk '/^Pss:/ {s += $2} END {printf "%.1f", s / 1024}'; }
 cpu() { awk '/^usage_usec/ {print $2}' "$(group)/cpu.stat"; }
@@ -158,17 +158,17 @@ check_mode() {
     issuer=$(curl -skv -x http://$server:8080 -m 5 https://origin.example.org/small.txt 2>&1 | grep -i 'issuer:' || true)
     case "$mode $issuer" in
         "tunnel "*"bench root"*) ;;
-        "inspect "*"bench root"* | *" ") echo "$program: expected mode: $mode | received certificate: ${issuer:-none}"; docker logs --tail 20 tipiti-compared; exit 1 ;;
+        "inspect "*"bench root"* | *" ") echo "$program: expected mode: $mode | received certificate: ${issuer:-none}"; docker logs --tail 20 ampulex-compared; exit 1 ;;
         inspect*) ;;
         *) echo "$program: expected mode: tunnel | received certificate: $issuer"; exit 1 ;;
     esac
 }
 url=https://origin.example.org
-for round in $(seq "$rounds"); do for mode in ${MODES:-tunnel inspect}; do for program in ${PROGRAMS:-tipiti mitmproxy squid privoxy}; do
+for round in $(seq "$rounds"); do for mode in ${MODES:-tunnel inspect}; do for program in ${PROGRAMS:-ampulex mitmproxy squid privoxy}; do
     echo "# round $round: $program, $mode"
     # A new container each time, so that no measurement affects the next.
     for test in small page large new; do
-        docker rm -fv tipiti-compared >/dev/null 2>&1 || true
+        docker rm -fv ampulex-compared >/dev/null 2>&1 || true
         sync; echo 3 > /proc/sys/vm/drop_caches
         cat site/* >/dev/null # The origin does not wait for the disk.
         start "$program" "$mode"
@@ -188,7 +188,7 @@ for round in $(seq "$rounds"); do for mode in ${MODES:-tunnel inspect}; do for p
         check_mode
         [ $test != new ] || record "memory after 3,000 connections, MiB" "$(memory)"
     done
-    docker rm -fv tipiti-compared >/dev/null
+    docker rm -fv ampulex-compared >/dev/null
 done; done; done
 
 echo

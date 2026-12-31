@@ -22,7 +22,7 @@ Inspection means that this server can read the HTTPS traffic of that device. Ban
 are left out by default; add your own under **Never inspect**.
 
 What will not work: apps with built-in certificates, and most Android apps other than browsers, reject the certificate.
-When a device rejects the certificate for a host twice, a few seconds or up to ten minutes apart, Tipiti stops inspecting
+When a device rejects the certificate for a host twice, a few seconds or up to ten minutes apart, Ampulex stops inspecting
 that host for it and lists it in the panel. A server that asks for a client certificate is never inspected, because only the
 device has one. Any site can avoid URL and page rules this way, so the query log records each such connection as passed,
 after the entry of the decision, and the panel lists the host. HTTP/3 is turned off for inspected devices, so browsers use
@@ -33,34 +33,34 @@ If one site breaks, open the entry in the query log and choose **Never inspect**
 ## Certificate authority
 
 Each installation creates its own root certificate (10 years), an intermediate (1 year, renewed 45 days before its end)
-and leaves for single hosts (14 days, in memory). The keys are in `/var/lib/tipiti-proxy`, which only the proxy's user can
+and leaves for single hosts (14 days, in memory). The keys are in `/var/lib/ampulex-proxy`, which only the proxy's user can
 enter.
 
 If a new intermediate cannot be made, for example because the root key cannot be read or the disk is full, the current
-one stays in use while it is valid, the panel says why, and Tipiti tries again every minute.
+one stays in use while it is valid, the panel says why, and Ampulex tries again every minute.
 
-A certificate made while the server's clock was ahead is not valid until that time comes. Tipiti replaces such an
+A certificate made while the server's clock was ahead is not valid until that time comes. Ampulex replaces such an
 intermediate itself. It never replaces the root, because devices trust it: the panel says that the root is not valid, and
 you decide whether to replace the CA.
 
 - **Keep the root key offline.** The root signs only the intermediate, so inspection works without it:
 
   ```sh
-  sudo tipitid export-ca-key > tipiti-root-key.pem    # store it somewhere safe
-  sudo tipitid remove-ca-key
+  sudo ampulexd export-ca-key > ampulex-root-key.pem    # store it somewhere safe
+  sudo ampulexd remove-ca-key
   ```
 
   When the panel shows that the intermediate is about to expire, put it back, readable by the proxy's user only:
 
   ```sh
-  sudo install -o tipiti-proxy -g tipiti-proxy -m 600 tipiti-root-key.pem /var/lib/tipiti-proxy/root-key.pem
+  sudo install -o ampulex-proxy -g ampulex-proxy -m 600 ampulex-root-key.pem /var/lib/ampulex-proxy/root-key.pem
   ```
 
   The running proxy renews the intermediate within a minute. Then you can delete the key again. In a container, use
-  `docker cp tipiti-root-key.pem tipiti:/var/lib/tipiti-proxy/root-key.pem`, then `docker restart tipiti`.
+  `docker cp ampulex-root-key.pem ampulex:/var/lib/ampulex-proxy/root-key.pem`, then `docker restart ampulex`.
 - **Replace the CA** in the panel. Every device has to install the new certificate; until then its inspected sites fail.
 - **Remove it completely:** turn off the proxy, delete the certificate from each device as the enrollment page describes,
-  and delete `/var/lib/tipiti-proxy`.
+  and delete `/var/lib/ampulex-proxy`.
 
 ## Rules
 
@@ -69,18 +69,18 @@ browser list such as EasyList for URLs and page elements. The engine loads only 
 If a list file cannot be read, the proxy uses the other lists, and the log names the one that is missing.
 
 The compiled rules are in `url-rules` below the proxy's directory, a few megabytes that the system can drop from memory and
-read again. The next start uses them if nothing changed. You can delete the directory while Tipiti is stopped. When it
+read again. The next start uses them if nothing changed. You can delete the directory while Ampulex is stopped. When it
 cannot be written, for example because the disk is full, the rules stay in memory and every start compiles them again.
 
 A policy with `blocking = false` turns off inspection for its devices. The `lists` of a policy choose URL rules as well as
 domains. Each choice with other URL rules needs an engine of its own, so choices that differ only in lists without URL rules
 cost nothing. Engines are built one after the other. Until a new choice has its engine, its devices use the first one.
 
-Tipiti includes a few scriptlets: `set-constant`, `abort-on-property-read`, `abort-on-property-write`,
+Ampulex includes a few scriptlets: `set-constant`, `abort-on-property-read`, `abort-on-property-write`,
 `abort-current-script`, `no-setTimeout-if`, `no-setInterval-if`, `no-fetch-if`, `no-window-open-if`,
 `addEventListener-defuser`, `remove-attr`, `remove-class` and `set-cookie`, with their usual short names. For uBlock
 Origin's set, which is GPL-3.0 code of its own authors, put a resource file in the JSON format of Brave's
-[adblock-rust](https://github.com/brave/adblock-rust) at `/var/lib/tipiti/resources.json`. Its entries win over the
+[adblock-rust](https://github.com/brave/adblock-rust) at `/var/lib/ampulex/resources.json`. Its entries win over the
 included ones. A file that cannot be read is left out, and the log says where it is wrong.
 
 ## Transparent mode
@@ -96,24 +96,24 @@ enabled = true
 interfaces = ["br-lan"]
 ```
 
-`tipitid` has to start as root. TCP ports 80 and 443 of devices above level `dns` go to the proxy, and QUIC is rejected for
-them. Devices without the certificate work at level `connection`: Tipiti reads only the server name. Other protocols than
+`ampulexd` has to start as root. TCP ports 80 and 443 of devices above level `dns` go to the proxy, and QUIC is rejected for
+them. Devices without the certificate work at level `connection`: Ampulex reads only the server name. Other protocols than
 HTTP and TLS on these ports are forwarded, also those in which the server speaks first. Traffic to private
 networks is never redirected, and QUIC to them is not rejected, so your firewall rules between networks keep working. An
 explicit proxy, too, connects to private addresses only in the client's own network.
 
-All rules are in the nftables table `inet tipiti` and depend on an entry that expires after five seconds unless Tipiti
+All rules are in the nftables table `inet ampulex` and depend on an entry that expires after five seconds unless Ampulex
 renews it. If the proxy or the daemon dies or freezes, traffic flows directly again in less than ten seconds. Stopping the
 daemon removes the table. After a crash an inactive table can remain until the next start or reboot; `nft delete table inet
-tipiti` removes it at once.
+ampulex` removes it at once.
 
 ## Processes on Linux
 
 | Process | User | Can |
 |---|---|---|
-| Supervisor | root | Start the other two, change the table `inet tipiti` |
-| Core: DNS, API, panel, lists | `tipiti` | Use ports below 1024 |
-| Proxy | `tipiti-proxy` | Read the CA key |
+| Supervisor | root | Start the other two, change the table `inet ampulex` |
+| Core: DNS, API, panel, lists | `ampulex` | Use ports below 1024 |
+| Proxy | `ampulex-proxy` | Read the CA key |
 
 The package creates both users. Without them, or without root, everything runs as one user, and the panel says that the key
 is not isolated.

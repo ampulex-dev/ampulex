@@ -1,0 +1,12 @@
+[package]
+name = "ampulex-policy"
+description = "Pure decisions: which action applies to a device and a host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+ampulex-filter.workspace = true
+ampulex-protocol.workspace = true

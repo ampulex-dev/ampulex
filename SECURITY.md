@@ -1,12 +1,12 @@
 # Security
 
-Report problems privately through [GitHub security advisories](https://github.com/tipiti-dev/tipiti/security/advisories/new),
-not in public issues. Tipiti has no stable release yet, so only the latest version gets fixes.
+Report problems privately through [GitHub security advisories](https://github.com/ampulex-dev/ampulex/security/advisories/new),
+not in public issues. Ampulex has no stable release yet, so only the latest version gets fixes.
 
-## What Tipiti protects against
+## What Ampulex protects against
 
 - **The internet.** DNS answers only clients from private networks unless you allow others, and limits queries per client.
-  Origin certificates are always verified; Tipiti never hides an invalid one behind its own.
+  Origin certificates are always verified; Ampulex never hides an invalid one behind its own.
 - **Other websites in your browser.** The panel checks host names, origins and a token for every change, so a website
   cannot use your session or reach the panel through DNS rebinding.
 - **A compromised DNS process.** On Linux, DNS runs without root and cannot read the key of the certificate authority.

@@ -1,0 +1,48 @@
+[package]
+name = "ampulexd"
+description = "Ampulex daemon: network-wide DNS filter with a control panel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[features]
+default = ["standard"]
+# Everything. OpenWrt minimal builds use `--no-default-features`.
+standard = ["panel", "quic", "proxy", "https"]
+panel = ["ampulex-api/panel"]
+quic = ["ampulex-dns/quic"]
+# DNS over HTTPS for clients; DNS over TLS is always there.
+https = ["ampulex-dns/https"]
+# HTTP proxy with optional inspection.
+proxy = ["dep:ampulex-proxy"]
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client"] }
+hyper-util.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+time.workspace = true
+ampulex-api.workspace = true
+ampulex-dns.workspace = true
+ampulex-filter.workspace = true
+ampulex-platform.workspace = true
+ampulex-policy.workspace = true
+ampulex-protocol.workspace = true
+ampulex-proxy = { workspace = true, optional = true }
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
