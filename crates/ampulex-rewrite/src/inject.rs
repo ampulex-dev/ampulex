@@ -144,9 +144,11 @@ type Sink = Box<dyn FnMut(&[u8]) + Send>;
 /// Rewrites one HTML response as it arrives.
 pub struct PageRewriter {
     decoder: Option<MultiGzDecoder<Vec<u8>>>,
-    /// Something was decoded, so undecodable data after it is padding, which
+    /// Some of the response arrived.
+    received: bool,
+    /// A header was read, so what is no header after a part is padding, which
     /// browsers ignore too.
-    decoded: bool,
+    has_header: bool,
     /// Only padding follows.
     ended: bool,
     rewriter: Option<HtmlRewriter<'static, Sink>>,
@@ -220,7 +222,8 @@ impl PageRewriter {
             }));
         Self {
             decoder: (encoding == Encoding::Gzip).then(|| MultiGzDecoder::new(Vec::new())),
-            decoded: false,
+            received: false,
+            has_header: false,
             ended: false,
             rewriter: Some(HtmlRewriter::new(settings, sink)),
             output,
@@ -246,13 +249,15 @@ impl PageRewriter {
             Some(decoder) => {
                 // The decoder keeps up to 32 KiB until more arrives, which would
                 // hold back the start of a page that the server sends early.
-                let result = decoder.write_all(chunk).and_then(|()| decoder.flush());
+                let result = decode(decoder, chunk, &mut self.has_header);
                 let plain = std::mem::take(decoder.get_mut());
-                self.decoded |= !plain.is_empty();
+                self.received |= !chunk.is_empty();
                 match result {
                     Ok(()) => {}
                     // Damaged content fails with other messages.
-                    Err(error) if self.decoded && error.to_string().contains("header") => self.ended = true,
+                    Err(error) if self.has_header && error.to_string().contains("header") => {
+                        self.ended = true
+                    }
                     Err(error) => return Err(format!("damaged gzip data: {error}")),
                 }
                 if self.rewriter.is_none() {
@@ -280,7 +285,11 @@ impl PageRewriter {
 
     /// Ends the page and returns the rest of it.
     pub fn finish(&mut self) -> Result<Vec<u8>, String> {
-        if let Some(decoder) = self.decoder.take().filter(|_| !self.ended) {
+        // Without a header, the decoder is at the start of a part: of the first
+        // one if nothing came, else of padding shorter than a header.
+        let is_between_parts =
+            |d: &MultiGzDecoder<_>| d.header().is_none() && (self.has_header || !self.received);
+        if let Some(decoder) = self.decoder.take().filter(|d| !self.ended && !is_between_parts(d)) {
             let rest = decoder.finish().map_err(|e| format!("damaged gzip data: {e}"))?;
             self.rewrite(&rest);
         }
@@ -289,6 +298,24 @@ impl PageRewriter {
         }
         Ok(take(&self.output))
     }
+}
+
+/// Like `write_all` and `flush`, and notes whether a header was read, which
+/// cannot be told afterwards: a decoder for the next part may have taken over.
+fn decode(
+    decoder: &mut MultiGzDecoder<Vec<u8>>,
+    mut chunk: &[u8],
+    has_header: &mut bool,
+) -> std::io::Result<()> {
+    while !chunk.is_empty() {
+        let used = decoder.write(chunk)?;
+        if used == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        *has_header |= decoder.header().is_some();
+        chunk = &chunk[used..];
+    }
+    decoder.flush()
 }
 
 #[cfg(test)]
@@ -435,6 +462,29 @@ mod tests {
         let out =
             text("<head><meta http-equiv=Content&#45;Security-Policy content=\"script-src a.example\">");
         assert!(out.contains("a.example 'nonce-N'"), "a name with a reference: {out}");
+    }
+
+    #[test]
+    fn padding_after_gzip_and_an_empty_response_are_no_damage() {
+        for page in ["<body>hello", ""] {
+            for padding in 1..=12 {
+                let sent = [gzip(page.as_bytes()), vec![b'\n'; padding]].concat();
+                // In one piece, and in the pieces of the other tests.
+                let mut whole =
+                    PageRewriter::new(injection(), Encoding::Gzip, charset("text/html").unwrap(), 1 << 20);
+                let in_one = whole.write(&sent).and_then(|mut out| {
+                    out.extend(whole.finish()?);
+                    Ok(out)
+                });
+                for out in [rewrite(&sent, Encoding::Gzip, 1 << 20), in_one] {
+                    let out = out.unwrap_or_else(|e| panic!("{page:?} with {padding} bytes after it: {e}"));
+                    let out = String::from_utf8(out).unwrap().replace(&injection().html(), "");
+                    assert_eq!(out, page, "{padding} bytes of padding");
+                }
+            }
+        }
+        assert_eq!(rewrite(b"", Encoding::Gzip, 1 << 20), Ok(Vec::new()), "an empty response");
+        assert!(rewrite(&gzip(b"x")[..9], Encoding::Gzip, 1 << 20).is_err(), "a cut header is damage");
     }
 
     const POLICY: &str = "<meta http-equiv=Content-Security-Policy content=\"connect-src 'none'\">";
