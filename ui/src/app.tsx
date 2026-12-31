@@ -10,6 +10,7 @@ import { ProxyPage } from './pages/proxy.tsx';
 import { Queries } from './pages/queries.tsx';
 import { Settings } from './pages/settings.tsx';
 import { store, useStore } from './store.ts';
+import { Action } from './ui.tsx';
 
 export interface PageProps {
   capabilities: Capabilities;
@@ -29,7 +30,8 @@ const currentPath = () => location.hash.slice(1).split(/[/?=]/)[0] || 'overview'
 
 export function App() {
   const [info, setInfo] = useState<Info | null>(null);
-  const [error, setError] = useState('');
+  // An object for each failure, so that the same one again starts a new timer.
+  const [error, setError] = useState<{ message: string } | null>(null);
   const [path, setPath] = useState(currentPath);
   const [down, setDown] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -42,9 +44,9 @@ export function App() {
         if (!store.dirty) await store.load();
       });
       setInfo(next);
-      setError('');
+      setError(null);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
+      setError({ message: failure instanceof Error ? failure.message : String(failure) });
     }
   };
   useEffect(() => {
@@ -82,7 +84,7 @@ export function App() {
   if (error)
     return (
       <main class="gate">
-        <p role="alert">{error} Trying again…</p>
+        <p role="alert">{error.message} Trying again…</p>
       </main>
     );
   if (!info) return <main class="gate" aria-busy="true" />;
@@ -104,16 +106,22 @@ export function App() {
             </li>
           ))}
         </ul>
-        <button
-          type="button"
-          class="link logout"
-          onClick={async () => {
-            await post('/logout').catch(() => {});
-            setInfo({ ...info, authenticated: false });
-          }}
-        >
-          Log out
-        </button>
+        <div class="logout">
+          <Action
+            kind="link"
+            run={async () => {
+              try {
+                await post('/logout');
+              } catch (failure) {
+                // Without a session there is nothing left to end.
+                if (!(failure instanceof ApiFailure && failure.status === 401)) throw failure;
+              }
+              setInfo({ ...info, authenticated: false });
+            }}
+          >
+            Log out
+          </Action>
+        </div>
         <p class="version">Ampulex {info.version}</p>
       </nav>
       <main>

@@ -82,6 +82,22 @@ export async function call<T>(
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<T> {
+  try {
+    return await send<T>(method, path, body, signal);
+  } catch (error) {
+    if (!(error instanceof ApiFailure && isStaleToken(error))) throw error;
+    // A login in another tab started a new session, with a token of its own.
+    // The daemon refused before it did anything, so asking again is safe.
+    csrf = (await get<Session>('/session')).csrf;
+    return send<T>(method, path, body, signal);
+  }
+}
+
+/** The daemon names the header that was missing or wrong. */
+const isStaleToken = (error: ApiFailure) =>
+  error.status === 403 && error.body.error.includes('X-Ampulex-CSRF');
+
+async function send<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (method !== 'GET') headers['x-ampulex-csrf'] = csrf;
@@ -103,7 +119,12 @@ export async function call<T>(
   const content = await response.json().catch(() => ({ error: `HTTP status ${response.status}` }));
   signal?.throwIfAborted();
   if (!response.ok) {
-    if (response.status === 401 && path !== '/login' && path !== '/setup') onUnauthorized();
+    if (response.status === 401 && path !== '/login' && path !== '/setup') {
+      // A wrong current password is a 401 too. Asking for the session tells
+      // the two apart: without one, that answer ends the session.
+      if (path === '/password') await get('/session').catch(() => {});
+      else onUnauthorized();
+    }
     throw new ApiFailure(response.status, content as ApiError);
   }
   return content as T;
