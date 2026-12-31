@@ -122,14 +122,15 @@ impl RuleLoader {
         sets: Vec<RuleSet>,
         resources: Option<String>,
     ) {
-        {
+        let first = {
             let mut latest = self.latest.lock();
             if generation < *latest {
                 return;
             }
             *latest = generation;
-        }
-        let first = expect(&self.collector, generation, sets.first().map_or(0, |set| set.lists));
+            // Still locked: an earlier build must not replace it afterwards.
+            expect(&self.collector, generation, sets.first().map_or(0, |set| set.lists))
+        };
         let load = Load {
             shared: shared.clone(),
             latest: self.latest.clone(),
@@ -202,10 +203,15 @@ impl Load {
                 has_rules = true;
                 continue;
             }
-            let expected = expected.unwrap_or_else(|| expect(&collector, self.generation, lists));
-            if !self.latest.is(self.generation) {
-                return;
-            }
+            let expected = {
+                // Under one lock: after newer rules have begun, the collector
+                // is theirs.
+                let latest = self.latest.lock();
+                if *latest != self.generation {
+                    return;
+                }
+                expected.unwrap_or_else(|| expect(&collector, self.generation, lists))
+            };
             let _ =
                 self.shared.link.send(ToCore::SendRules { generation: self.generation, set: index }).await;
             // Newer rules replace the collector, which ends this wait.

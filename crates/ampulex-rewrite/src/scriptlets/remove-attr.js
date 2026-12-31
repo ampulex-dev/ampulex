@@ -8,5 +8,5 @@ function ampulexRemoveAttribute(names, selector) {
     }
   };
   run();
-  new MutationObserver(run).observe(document, { subtree: true, childList: true });
+  new MutationObserver(run).observe(document, { subtree: true, childList: true, attributeFilter: list });
 }

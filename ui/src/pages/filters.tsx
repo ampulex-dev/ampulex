@@ -1,5 +1,5 @@
 import { useState } from 'preact/hooks';
-import type { ListConfig, ListStatus, PolicyConfig } from '../api.gen.ts';
+import type { DeviceConfig, ListConfig, ListStatus, PolicyConfig } from '../api.gen.ts';
 import { post } from '../api.ts';
 import { Lines, Num, Select, Text, Toggle } from '../fields.tsx';
 import { bytes, number } from '../format.ts';
@@ -54,7 +54,9 @@ export const slug = (text: string) =>
 export function uniqueId(name: string, taken: string[]): string {
   const base = slug(name) || 'item';
   let id = base;
-  for (let n = 2; taken.includes(id) || id === 'custom'; n++) id = `${base}-${n}`;
+  // Ids of lists have to differ in more than case.
+  const used = new Set(taken.map((t) => t.toLowerCase()));
+  for (let n = 2; used.has(id) || id === 'custom'; n++) id = `${base}-${n}`;
   return id;
 }
 
@@ -76,6 +78,47 @@ function changePolicyLists(id: string, next: string | null) {
       const lists = policy.lists.flatMap((l) => (l !== id ? [l] : next === null ? [] : [next]));
       return { ...policy, lists: [...new Set(lists)] };
     }),
+  );
+}
+
+/**
+ * The policy of devices without one of their own. The daemon has it also when
+ * the configuration does not, so a reference to it is never broken.
+ */
+const DEFAULT_POLICY = 'default';
+
+/** Whether a policy other than the one at `index` has this name. */
+const sharedName = (name: string, index: number) =>
+  currentPolicies().some((p, n) => n !== index && p.name === name);
+
+/** Gives the devices of the policy `name` the policy `next`. */
+function moveDevices(name: string, next: string) {
+  const devices = store.value<DeviceConfig[]>('device');
+  if (!devices.some((d) => d.policy === name)) return;
+  store.set(
+    'device',
+    devices.map((d) => (d.policy === name ? { ...d, policy: next } : d)),
+  );
+}
+
+/** Removes a policy and, if devices use it, asks first and gives them the default one. */
+function removePolicy(index: number) {
+  const name = currentPolicies()[index]?.name ?? '';
+  const users = sharedName(name, index)
+    ? []
+    : store.value<DeviceConfig[]>('device').filter((d) => d.policy === name);
+  if (users.length > 0) {
+    const effect =
+      name === DEFAULT_POLICY
+        ? 'Without it, the built-in “default” applies every list to them.'
+        : 'They move to the policy “default”.';
+    const names = users.map((d) => d.name || d.id).join(', ');
+    if (!window.confirm(`Used by: ${names}. ${effect} Remove it?`)) return;
+    moveDevices(name, DEFAULT_POLICY);
+  }
+  store.set(
+    'policy',
+    currentPolicies().filter((_, n) => n !== index),
   );
 }
 
@@ -326,6 +369,11 @@ function Policy({ index }: { index: number }) {
   if (!policy) return null;
   const lists = JSON.parse(names) as [id: string, name: string][];
   const path = `policy.${index}`;
+  // Devices on “default” have no policy of their own, so they stay there.
+  const rename = (before: string, after: string) => {
+    if (before !== DEFAULT_POLICY && !sharedName(before, index) && !sharedName(after, index))
+      moveDevices(before, after);
+  };
   const toggle = (id: string) =>
     store.set(
       `${path}.lists`,
@@ -345,7 +393,7 @@ function Policy({ index }: { index: number }) {
           </span>
         </summary>
         <div class="grid">
-          <Text path={`${path}.name`} label="Name" />
+          <Text path={`${path}.name`} label="Name" onCommit={rename} />
           <Toggle path={`${path}.blocking`} label="Block" help="Off lets everything through." />
           <fieldset class="field wide" data-path="policy.*.lists">
             <legend>Lists</legend>
@@ -376,16 +424,7 @@ function Policy({ index }: { index: number }) {
           <Lines path={`${path}.block`} label="Always block" placeholder="games.example.com" />
           <Lines path={`${path}.allow`} label="Always allow" placeholder="school.example.com" />
         </div>
-        <button
-          type="button"
-          class="danger"
-          onClick={() =>
-            store.set(
-              'policy',
-              store.value<PolicyConfig[]>('policy').filter((_, n) => n !== index),
-            )
-          }
-        >
+        <button type="button" class="danger" onClick={() => removePolicy(index)}>
           Remove policy
         </button>
       </details>

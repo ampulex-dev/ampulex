@@ -529,6 +529,19 @@ fn configuration_changes_are_atomic() {
     assert_eq!(daemon.config_text(), edited);
     assert_eq!(daemon.api("POST", "/config/reload", None).status, 200);
     assert_eq!(edit(&|c| c["filter"]["rules"] = json!([])).status, 200);
+
+    // A change of the file can move the panel, and the answer says where to.
+    let mut raw = daemon.api("GET", "/config/raw", None).json();
+    let port = free_port();
+    let text = raw["toml"].as_str().unwrap();
+    raw["toml"] = json!(text.replace(&format!("port = {}", daemon.panel), &format!("port = {port}")));
+    let applied = daemon.api("PUT", "/config/raw", Some(&raw));
+    assert_eq!(
+        (applied.status, &applied.json()["panel"]["port"]),
+        (200, &json!(port)),
+        "expected: the new panel port | received: {}",
+        applied.body
+    );
 }
 
 #[test]
@@ -1078,6 +1091,57 @@ mod proxy {
 
     fn proxy(daemon: &Daemon) -> Value {
         daemon.api("GET", "/proxy", None).json()
+    }
+
+    /// The list downloads can take up to an hour, and the proxy must not wait
+    /// for them.
+    #[test]
+    fn own_rules_reach_the_proxy_while_a_list_is_downloading() {
+        let upstream = FakeUpstream::start();
+        let port = free_port();
+        let daemon = Daemon::start(
+            &upstream,
+            &format!(
+                "[proxy]\nenabled = true\nbind = [\"127.0.0.1\"]\nport = {port}\n[enroll]\nenabled = false\n\
+                 [[device]]\nid = \"me\"\nmatch = [\"127.0.0.1\"]\npolicy = \"default\"\nlevel = \"inspect\"\n"
+            ),
+        );
+        let rules = |d: &Daemon| proxy(d)["rules"].as_u64().unwrap_or(0);
+        let started = Instant::now();
+        while rules(&daemon) == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the proxy has no rules: {}",
+                proxy(&daemon)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let before = rules(&daemon);
+        // Takes the request and never answers.
+        let stuck = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/list.txt", stuck.local_addr().unwrap());
+        let reply = save(&daemon, daemon.panel, |c| {
+            c["filter"]["list"].as_array_mut().unwrap().push(json!({ "id": "stuck", "url": url }));
+        });
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let _download = stuck.accept().unwrap();
+        // Twice, because the proxy also hears of changes every 15 seconds.
+        for (count, own) in
+            [(1, json!(["/first/*$script"])), (2, json!(["/first/*$script", "/second/*$script"]))]
+        {
+            let reply = save(&daemon, daemon.panel, |c| c["filter"]["rules"] = own);
+            assert_eq!(reply.status, 200, "{}", reply.body);
+            let saved = Instant::now();
+            while rules(&daemon) != before + count {
+                assert!(
+                    saved.elapsed() < Duration::from_secs(5),
+                    "rules of the proxy: {} | expected: {} with own rule {count}",
+                    rules(&daemon),
+                    before + count
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
 
     #[test]

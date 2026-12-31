@@ -185,7 +185,7 @@ upstreams = [
 | `strict` | In the listed order; the next one only after a failure |
 | `weighted` | Random, in proportion to the weights |
 | `parallel` | All at once; the first answer wins |
-| `sticky` | Each client keeps its upstream |
+| `sticky` | Each device keeps its upstream. Ampulex knows it by its MAC address if it can tell, otherwise by its address |
 
 Ampulex tries the addresses of an upstream in the listed order and does not wait for a slow one before it starts the
 next. The default `reserve` pool has an IPv4 and an IPv6 address for each server, so that it works on either network.
@@ -290,6 +290,9 @@ protocol `TLS` with `ServerName`, or `HTTPS` with `ServerURL`.
 The OpenWrt and other minimal builds have DNS over TLS only.
 
 ## OpenWrt
+
+The package is for ARMv6 and newer, x86, 64-bit MIPS, PowerPC and RISC-V, and LoongArch. Processors without 64-bit atomic
+operations, such as the 32-bit MIPS of many older routers, are not supported.
 
 As installed, Ampulex listens on port 5354 of the router itself, and dnsmasq can send its queries there. Ampulex then sees
 only the router as client:
@@ -422,6 +425,11 @@ matched by MAC address is recognized on a new address within about a second of i
 `filter.rules` and lists take the same rules. A bare name in `filter.rules` includes its subdomains. Lines of a hosts
 file block their names only with an address that leads nowhere, such as `0.0.0.0`, `::` or `127.0.0.1`. One with another
 address has no effect: give a name an address with `[[dns.record]]`.
+
+Lines for dnsmasq block a name and its subdomains: `address=/example.com/` with nothing, `#`, `0.0.0.0`, `::` or
+`127.0.0.1` behind it, and `local=/example.com/` or `server=/example.com/` with nothing behind it. `server=/example.com/#`
+and `local=/example.com/#`, which ask the usual servers, are exceptions. With another server or address, they have no
+effect.
 
 | Rule | Names |
 |---|---|

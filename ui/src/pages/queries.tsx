@@ -58,6 +58,16 @@ const setRule = (domain: string, allow: boolean) =>
     filter: { ...config.filter, rules: withRule(config.filter.rules, domain, allow) },
   }));
 
+/**
+ * With `log.anonymize`, an entry has no device and only the network of the
+ * client: a `/24`, or a `/48` of IPv6. Another device may have that address.
+ */
+export const isAnonymized = ({ client, device }: QueryEntry) =>
+  !device &&
+  (client.includes(':')
+    ? client.endsWith('::') && client.split(':').filter(Boolean).length <= 3
+    : client.endsWith('.0'));
+
 /** Whether the protection against DNS rebinding refused it, which custom rules do not change. */
 export const isRebinding = (entry: QueryEntry) =>
   entry.reason?.lists.includes('dns.rebind_protection') ?? false;
@@ -298,6 +308,7 @@ function Row({ entry, open, toggle }: RowProps) {
   const blocked = entry.outcome === 'blocked';
   // What "Always allow" or "Always block" saved, and what the daemon then says.
   const [saved, setSaved] = useState<{ allow: boolean; check: CheckResult | null } | null>(null);
+  const hidden = isAnonymized(entry);
   return (
     <>
       <tr class={blocked ? 'blocked' : ''}>
@@ -361,10 +372,12 @@ function Row({ entry, open, toggle }: RowProps) {
                   run={async () => {
                     if (!(await setRule(entry.domain, blocked))) return;
                     // A rule need not decide: a policy or a wider exception can come first.
-                    const check = await post<CheckResult>('/check', {
-                      domain: entry.domain,
-                      client: entry.client,
-                    }).catch(() => null);
+                    const check = hidden
+                      ? null
+                      : await post<CheckResult>('/check', {
+                          domain: entry.domain,
+                          client: entry.client,
+                        }).catch(() => null);
                     setSaved({ allow: blocked, check });
                   }}
                 >
@@ -376,7 +389,7 @@ function Row({ entry, open, toggle }: RowProps) {
               <Action run={() => stopInspecting(entry.domain)}>Never inspect {entry.domain}</Action>
             )}
             <p class="help" role="status">
-              {saved && <SavedNote domain={entry.domain} {...saved} />}
+              {saved && <SavedNote domain={entry.domain} hidden={hidden} {...saved} />}
             </p>
           </td>
         </tr>
@@ -389,8 +402,15 @@ function Row({ entry, open, toggle }: RowProps) {
  * What still decides when the rule did not change the outcome. Otherwise, that
  * a new rule does not reach devices that remember the old answer.
  */
-function SavedNote(props: { domain: string; allow: boolean; check: CheckResult | null }) {
-  const { domain, allow, check } = props;
+function SavedNote(props: { domain: string; allow: boolean; check: CheckResult | null; hidden: boolean }) {
+  const { domain, allow, check, hidden } = props;
+  if (hidden)
+    return (
+      <>
+        Saved. The log hides which device this was, so it cannot tell whether the rule changes anything there.
+        “Check a domain” can, with the address of the device.
+      </>
+    );
   if (check && check.blocked === allow)
     return (
       <>

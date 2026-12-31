@@ -17,17 +17,23 @@ function ampulexAbortOnRead(path) {
       });
       return;
     }
+    // Another rule may wait for this object too, so what it set up stays in use.
+    const before = Object.getOwnPropertyDescriptor(owner, key);
     let current = owner[key];
     if (isHolder(current)) {
       trap(current, rest);
       return;
     }
+    const read = () => (before?.get ? before.get.call(owner) : current);
     Object.defineProperty(owner, key, {
       configurable: true,
-      get: () => current,
+      get: read,
       set(next) {
-        current = next;
-        if (isHolder(next)) trap(next, rest);
+        const previous = read();
+        if (before?.set) before.set.call(owner, next);
+        else current = next;
+        // Pages assign `a = a || {}` again and again.
+        if (next !== previous && isHolder(next)) trap(next, rest);
       },
     });
   };

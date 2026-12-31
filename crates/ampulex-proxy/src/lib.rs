@@ -19,7 +19,7 @@ mod sessions;
 mod state;
 mod upkeep;
 
-use ampulex_platform::listen::{BindFailure, Listeners, ReadyListener};
+use ampulex_platform::listen::{BindFailure, Listeners, ReadyListener, release_claimed};
 use aws_lc_rs::hmac;
 use in_use::AuthorityInUse;
 use ipc::{Bootstrap, Report, Settings, ToCore, ToProxy};
@@ -71,6 +71,14 @@ fn accept<F: Future<Output = ()> + Send + 'static>(
 
 impl Services {
     async fn apply(&mut self, shared: &Arc<Shared>, settings: &Settings) -> Vec<String> {
+        // Two settings can exchange their ports.
+        release_claimed([
+            (&mut self.explicit, &settings.explicit),
+            (&mut self.transparent, &settings.transparent),
+            (&mut self.enroll, &settings.enroll),
+            (&mut self.enroll_test, &settings.enroll_test),
+        ])
+        .await;
         let explicit = self.explicit.apply(&settings.explicit, |address| {
             accept(shared, address, |shared, stream, peer| async move {
                 if let Some(slot) = shared.take_slot(peer.ip()) {

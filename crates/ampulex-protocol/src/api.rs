@@ -1,6 +1,6 @@
 //! Request and response bodies of the HTTP API.
 
-use crate::config::{Config, ConfigIssue, Level, ListKind, Profile};
+use crate::config::{Config, ConfigIssue, Level, ListKind, PanelConfig, Profile};
 use serde::{Deserialize, Serialize};
 
 macro_rules! api_types {
@@ -206,6 +206,9 @@ api_types! {
         pub revision: String,
         /// Settings that were saved but could not take full effect.
         pub warnings: Vec<String>,
+        /// The panel settings in effect now. A change of the whole file may
+        /// move the panel to where the old page cannot ask for them.
+        pub panel: PanelConfig,
     }
 
     pub struct UpstreamStatus {

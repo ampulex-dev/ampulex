@@ -120,6 +120,43 @@ fn parse_resources(json: &str) -> Result<Vec<Resource>, String> {
     })
 }
 
+/// The resources of `resources.json` and the included scriptlets. An entry of
+/// the file takes its names and aliases from an included one, which keeps the
+/// others. One with the name of an included one takes all of them.
+fn with_included(extra: Option<&str>, scriptlets: impl IntoIterator<Item = Scriptlet>) -> Vec<Resource> {
+    let parsed = extra.map(parse_resources).transpose();
+    let mut resources =
+        parsed.inspect_err(|message| eprintln!("ampulexd: {message}")).ok().flatten().unwrap_or_default();
+    // What the engine would refuse takes no name and does not count.
+    let mut accepted = InMemoryResourceStorage::default();
+    resources.retain(|resource: &Resource| accepted.add_resource(resource.clone()).is_ok());
+    let has = |r: &Resource, name: &str| r.name == name || r.aliases.iter().any(|alias| alias == name);
+    for scriptlet in scriptlets {
+        let is_free = |name: &&str| !resources.iter().any(|r| has(r, name));
+        let mut free: Vec<String> =
+            scriptlet.aliases.iter().copied().filter(is_free).map(str::to_owned).collect();
+        let name = if is_free(&scriptlet.name) {
+            scriptlet.name.to_owned()
+        } else if let Some(own) = resources.iter_mut().find(|r| r.name == scriptlet.name) {
+            own.aliases.append(&mut free);
+            continue;
+        } else if free.is_empty() {
+            continue;
+        } else {
+            free.remove(0)
+        };
+        resources.push(Resource {
+            name,
+            aliases: free,
+            kind: ResourceType::Mime(MimeType::ApplicationJavascript),
+            content: BASE64_STANDARD.encode(scriptlet.source),
+            dependencies: Vec::new(),
+            permission: PermissionMask::default(),
+        });
+    }
+    resources
+}
+
 /// Where the first `#` of a cosmetic rule is; `None` for every other line. The
 /// `adblock` crate decides in the same way, but does not offer it.
 fn cosmetic_separator(line: &str) -> Option<usize> {
@@ -343,22 +380,7 @@ impl UrlEngine {
         scriptlets: impl IntoIterator<Item = Scriptlet>,
         extra: Option<&str>,
     ) -> Self {
-        let parsed = extra.map(parse_resources).transpose();
-        let mut resources =
-            parsed.inspect_err(|message| eprintln!("ampulexd: {message}")).ok().flatten().unwrap_or_default();
-        for scriptlet in scriptlets {
-            if resources.iter().any(|r| r.name == scriptlet.name) {
-                continue;
-            }
-            resources.push(Resource {
-                name: scriptlet.name.into(),
-                aliases: scriptlet.aliases.iter().map(ToString::to_string).collect(),
-                kind: ResourceType::Mime(MimeType::ApplicationJavascript),
-                content: BASE64_STANDARD.encode(scriptlet.source),
-                dependencies: Vec::new(),
-                permission: PermissionMask::default(),
-            });
-        }
+        let resources = with_included(extra, scriptlets);
         let scriptlets = resources.len();
         let resources = Arc::new(InMemoryResourceStorage::from_resources(resources));
         for engine in [&mut network, &mut cosmetic] {
@@ -770,6 +792,41 @@ mod tests {
         );
         // The built-in scriptlet stays.
         assert_eq!(engine().scriptlets, 1);
+    }
+
+    /// Entries of `resources.json` win over the included ones, name by name.
+    #[test]
+    fn a_resource_takes_only_its_own_names_from_an_included_scriptlet() {
+        let lines = "a.example##+js(mark, x)\nb.example##+js(m, x)";
+        let entry = |name: &str, aliases: &[&str], content: &str| Resource {
+            name: name.into(),
+            aliases: aliases.iter().map(ToString::to_string).collect(),
+            kind: ResourceType::Mime(MimeType::ApplicationJavascript),
+            content: content.into(),
+            dependencies: Vec::new(),
+            permission: PermissionMask::default(),
+        };
+        let own = BASE64_STANDARD.encode("function own(a) { window.own = a; }");
+        for (resource, long, short, count) in [
+            (entry("other.js", &["m.js"], &own), "mark", "own", 2),
+            (entry("m.js", &[], &own), "mark", "own", 2),
+            (entry("mark.js", &[], &own), "own", "own", 1),
+            (entry("other.js", &["mark.js"], &own), "own", "mark", 2),
+            // An entry that cannot be used takes no name.
+            (entry("mark.js", &["m.js"], "not base64"), "mark", "mark", 1),
+        ] {
+            let json = serde_json::to_string(&[&resource]).unwrap();
+            let engine = UrlEngine::new([lines.to_owned()], [MARK], Some(&json)).unwrap();
+            let names = (&resource.name, &resource.aliases);
+            for (page, function) in [("https://a.example/", long), ("https://b.example/", short)] {
+                let script = engine.page(page).script;
+                assert!(
+                    script.contains(&format!("function {function}(")),
+                    "{names:?} on {page}: {script:?} | expected: {function}"
+                );
+            }
+            assert_eq!(engine.scriptlets, count, "resources with {names:?}");
+        }
     }
 
     #[test]
