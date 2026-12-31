@@ -642,6 +642,30 @@ describe('pools that are used', () => {
     await click(remove(2));
     expect(names()).toEqual(['main', 'lan']);
   });
+
+  test('the first one is removed only after a question that names the next', async () => {
+    await pools();
+    await act(() => store.set('dns.route', []));
+    const asked: string[] = [];
+    let agree = false;
+    Object.assign(page.window, {
+      confirm: (message: string) => {
+        asked.push(message);
+        return agree;
+      },
+    });
+    await click(remove(0));
+    expect(names()).toEqual(['main', 'lan', 'spare']);
+    expect(asked).toEqual([
+      'Names without a route go to the first pool. That would be “lan” instead of “main”. Remove it?',
+    ]);
+    agree = true;
+    await click(remove(0));
+    expect(names()).toEqual(['lan', 'spare']);
+    // The others answer only what names them.
+    await click(remove(1));
+    expect([names(), asked.length]).toEqual([['lan'], 2]);
+  });
 });
 
 describe('the answer of a server test', () => {
