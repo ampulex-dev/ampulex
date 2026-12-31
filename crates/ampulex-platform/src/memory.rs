@@ -5,7 +5,8 @@ pub fn resident(pid: Option<u32>) -> u64 {
     imp::resident(pid).unwrap_or(0)
 }
 
-/// Memory that can still be used without swapping.
+/// Memory that this process can still use without swapping. In a container or a
+/// service with a limit, that is what the limit leaves.
 pub fn available() -> u64 {
     imp::available().unwrap_or(0)
 }
@@ -45,7 +46,7 @@ pub fn trim() {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::fs;
+    use std::{fs, path::Path};
 
     pub fn resident(pid: Option<u32>) -> Option<u64> {
         let process = pid.map_or("self".into(), |pid| pid.to_string());
@@ -59,7 +60,31 @@ mod imp {
     pub fn available() -> Option<u64> {
         let text = fs::read_to_string("/proc/meminfo").ok()?;
         let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
-        Some(line.split_whitespace().next()?.parse::<u64>().ok()? * 1024)
+        let machine = line.split_whitespace().next()?.parse::<u64>().ok()? * 1024;
+        let groups = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let group = groups.lines().find_map(|l| l.strip_prefix("0::/")).unwrap_or_default();
+        Some(left_by_limits(Path::new("/sys/fs/cgroup"), group).map_or(machine, |left| left.min(machine)))
+    }
+
+    /// What the limits of a control group (version 2) and of those above it
+    /// leave; `None` without a limit. Never 0, which would mean "unknown".
+    pub(super) fn left_by_limits(root: &Path, group: &str) -> Option<u64> {
+        let number = |path: &Path| fs::read_to_string(path).ok()?.trim().parse::<u64>().ok();
+        let group = root.join(group);
+        let groups = group.ancestors().take_while(|directory| directory.starts_with(root));
+        let left = groups.filter_map(|directory| {
+            // Without a limit it says "max".
+            let limit = number(&directory.join("memory.max"))?;
+            let used = number(&directory.join("memory.current"))?;
+            // Pages of files count as used, but the kernel drops them first.
+            // Files on a RAM disk are not among them.
+            let stat = fs::read_to_string(directory.join("memory.stat")).unwrap_or_default();
+            let files = ["active_file ", "inactive_file "].iter().filter_map(|field| {
+                stat.lines().find_map(|line| line.strip_prefix(field))?.parse::<u64>().ok()
+            });
+            Some(limit.saturating_sub(used.saturating_sub(files.sum())))
+        });
+        left.min().map(|left| left.max(1))
     }
 }
 
@@ -143,5 +168,39 @@ mod tests {
         let kept = super::resident(None).saturating_sub(before);
         drop(small);
         assert!(kept < SIZE as u64 / 4, "memory kept after freeing {SIZE} bytes: {kept} | expected: little");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_tightest_limit_of_the_control_groups_decides() {
+        use super::imp::left_by_limits;
+        use std::fs;
+        const MIB: u64 = 1 << 20;
+        let root = std::env::temp_dir().join(format!("ampulex-groups-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let service = root.join("system.slice/ampulexd.service");
+        fs::create_dir_all(&service).unwrap();
+        let left = || left_by_limits(&root, "system.slice/ampulexd.service");
+        assert_eq!(left(), None, "no group says anything");
+
+        fs::write(service.join("memory.max"), "max\n").unwrap();
+        fs::write(service.join("memory.current"), format!("{}\n", 9 * MIB)).unwrap();
+        assert_eq!(left(), None, "a group without a limit");
+
+        fs::write(service.join("memory.max"), format!("{}\n", 16 * MIB)).unwrap();
+        assert_eq!(left(), Some(7 * MIB));
+        let stat = format!("file {}\nshmem {MIB}\ninactive_file {MIB}\nactive_file {}\n", 4 * MIB, 2 * MIB);
+        fs::write(service.join("memory.stat"), stat).unwrap();
+        assert_eq!(left(), Some(10 * MIB), "pages of files can go, those on a RAM disk cannot");
+
+        // A container sees its own group as the root.
+        fs::write(root.join("memory.max"), format!("{}\n", 8 * MIB)).unwrap();
+        fs::write(root.join("memory.current"), format!("{}\n", 5 * MIB)).unwrap();
+        assert_eq!(left_by_limits(&root, ""), Some(3 * MIB));
+        assert_eq!(left(), Some(3 * MIB), "a tighter limit above the group");
+
+        fs::write(root.join("memory.current"), format!("{}\n", 9 * MIB)).unwrap();
+        assert_eq!(left(), Some(1), "0 would mean that the system did not say");
+        fs::remove_dir_all(&root).unwrap();
     }
 }
