@@ -847,6 +847,17 @@ impl Resolver {
 
         let resolved = alias.as_ref().unwrap_or(query);
         let question = Question::new(resolved);
+        // What the deliveries from the cache have in common.
+        let is_alias = alias.is_some();
+        let from_cache = |code, has_cname, age, outcome| Delivery {
+            verdict,
+            alias: is_alias,
+            code,
+            has_cname,
+            age,
+            outcome,
+            upstream: None,
+        };
         let mut stale = None;
         let mut is_stale_first = false;
         let wanted = Refresh { popular: settings.prefetch, expired: settings.stale_first_for > 0 };
@@ -856,15 +867,8 @@ impl Resolver {
                     // Dropping it lets it run on its own.
                     drop(self.fly(settings, &question, || Arc::new(*resolved), asked.client, true));
                 }
-                let delivery = Delivery {
-                    verdict,
-                    alias: alias.is_some(),
-                    code: cached.code,
-                    has_cname: cached.has_cname,
-                    age: Age::Fresh(cached.age),
-                    outcome: Outcome::Cached,
-                    upstream: None,
-                };
+                let age = Age::Fresh(cached.age);
+                let delivery = from_cache(cached.code, cached.has_cname, age, Outcome::Cached);
                 self.deliver(settings, filter, &asked, &delivery, out);
                 return Step::Reply;
             };
@@ -900,15 +904,8 @@ impl Resolver {
         let Some(flight) = flight else {
             let local = settings.destination(resolved).is_none();
             if let Some(cached) = stale.filter(|_| !local) {
-                let delivery = Delivery {
-                    verdict,
-                    alias: alias.is_some(),
-                    code: cached.code,
-                    has_cname: cached.has_cname,
-                    age: Age::Stale(STALE_TTL),
-                    outcome: Outcome::Stale,
-                    upstream: None,
-                };
+                let age = Age::Stale(STALE_TTL);
+                let delivery = from_cache(cached.code, cached.has_cname, age, Outcome::Stale);
                 // `out` still has the expired message.
                 self.deliver(settings, filter, &asked, &delivery, out);
                 return Step::Reply;
