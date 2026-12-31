@@ -29,5 +29,5 @@ case $4 in
         command -v cygpath >/dev/null && archive=$(cygpath -w "$archive")
         (cd "$work" && 7z a -tzip -bso0 "$archive" "$name")
         ;;
-    *) tar -C "$work" --owner=0 --group=0 --numeric-owner -cf - "$name" | gzip -9n > "$4" ;;
+    *) tar -C "$work" --owner=0 --group=0 --numeric-owner -I 'gzip -9n' -cf "$4" "$name" ;;
 esac

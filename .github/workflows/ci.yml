@@ -16,6 +16,11 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# Named, bash also fails when a command before the last one of a pipe does.
+defaults:
+  run:
+    shell: bash
+
 # Only main saves its cache, because those of pull requests would push it out.
 jobs:
   checks:
@@ -42,7 +47,9 @@ jobs:
           cargo run -q -p ampulex-protocol --example openapi --features openapi > openapi.json
           diff openapi.json crates/ampulex-protocol/openapi.json
       - name: The permissive protocol crate uses no other Ampulex crate
-        run: '! cargo tree -p ampulex-protocol --all-features -e normal | grep -E "ampulex-(policy|filter|dns|ca|proxy|rewrite|platform|api)|ampulexd"'
+        run: |
+          tree=$(cargo tree -p ampulex-protocol --all-features -e normal)
+          ! grep -E "ampulex-(policy|filter|dns|ca|proxy|rewrite|platform|api)|ampulexd" <<< "$tree"
 
   test:
     strategy:
