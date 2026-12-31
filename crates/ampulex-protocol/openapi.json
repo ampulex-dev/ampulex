@@ -1882,7 +1882,7 @@
         "description": "Why a domain was blocked or allowed, or a connection not inspected.",
         "properties": {
           "lists": {
-            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address,\n`proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection\nthat failed because of our certificate, and `proxy.client_certificate` for one\npassed through because the site asks for one. No list id has a dot or a colon.",
+            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address,\n`proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection\nthat the device ended, perhaps because of our certificate, and\n`proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon.",
             "items": {
               "type": "string"
             },

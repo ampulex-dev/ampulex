@@ -462,7 +462,7 @@ export interface RawConfig {
 
 /** Why a domain was blocked or allowed, or a connection not inspected. */
 export interface Reason {
-  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection that failed because of our certificate, and `proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon. */
+  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection that the device ended, perhaps because of our certificate, and `proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon. */
   lists: string[];
   rule: string;
 }

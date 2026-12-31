@@ -522,7 +522,7 @@ is a configuration file already. The one of the OpenWrt package contains the min
 DNS queries nor for connections of the proxy, which can also have an address instead of a name. If another name is
 blocked because it is an alias of such a name, its entry has no rule. Counters and the chart still count them, but a
 restart restores the chart from the log, which lacks them, so it is then lower for the time before. Entries
-from before a change stay, and the proxy still shows hosts that it passes on because a device refused its certificate.
+from before a change stay, and the proxy page still shows hosts for which a device refused its certificate.
 
 `log.keep_days` is the longest time that entries stay; with `0`, only the limits below `limits` remove them. Older ones
 are hidden at once. They leave memory and disk in groups, up to an eighth of that time and an hour later, and those from

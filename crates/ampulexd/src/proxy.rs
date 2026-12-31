@@ -339,6 +339,15 @@ impl Passthrough {
         })
     }
 
+    /// Notes that the origin of a pair that stays inspected asks for a client
+    /// certificate. An earlier refusal says nothing about its connections now.
+    fn asked_inspected(&mut self, device: String, host: String, now: u64) {
+        if self.was_refused(&device, &host) {
+            self.forget(&device, &host);
+        }
+        self.asked(device, host, now);
+    }
+
     /// Notes that the origin of a pair asks for a client certificate.
     fn asked(&mut self, device: String, host: String, now: u64) {
         if !self.pairs.iter().any(|p| p.host == host && p.device == device) {
@@ -386,6 +395,8 @@ impl Passthrough {
         if self.refused.len() >= MAX_PAIRS {
             self.refused.remove(0);
         }
+        // The site may have asked for a client certificate before.
+        self.forget(&device, &host);
         let reason = PassthroughReason::CertificateRefused;
         self.refused.push(PassthroughPair { device, host, since: now, reason });
     }
@@ -884,7 +895,7 @@ impl ProxyModule {
                 // happened instead.
                 let reason = Some(Reason {
                     lists: vec!["proxy.refused_certificate".into()],
-                    rule: "the device did not accept the certificate".into(),
+                    rule: "the device ended the handshake, perhaps because of the certificate".into(),
                 });
                 self.log(client, host, ProxyKind::Tls, Outcome::Failed, 0, reason, None);
             }
@@ -902,7 +913,11 @@ impl ProxyModule {
             ToCore::CertificateAsked { client, host } => {
                 let device = self.device(client);
                 let host = ampulex_policy::normalize_host(&host);
-                lock(&self.pairs.current).asked(device, host.clone(), unix_seconds());
+                if self.stays_inspected(&device, &host) {
+                    lock(&self.pairs.current).asked_inspected(device, host.clone(), unix_seconds());
+                } else {
+                    lock(&self.pairs.current).asked(device, host.clone(), unix_seconds());
+                }
                 // The entry of the decision says `inspected`; this one says what
                 // happened instead.
                 let reason = Some(Reason {
@@ -2208,6 +2223,34 @@ mod tests {
         module.clear_passthrough();
         assert_eq!(listed(&module), (vec![], vec![]));
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn an_inspected_pair_is_listed_for_its_last_reason() {
+        let refuse = |pairs: &mut Passthrough| {
+            for now in [0, SAME_ATTEMPT] {
+                pairs.failed_inspected("tablet".into(), "a.example".into(), now);
+            }
+        };
+        let ask = |pairs: &mut Passthrough| pairs.asked_inspected("tablet".into(), "a.example".into(), 1);
+        let listed = |pairs: &Passthrough| {
+            let asking = pairs.pairs.iter().filter(|p| p.reason == PassthroughReason::ClientCertificate);
+            (pairs.pairs.len(), asking.count(), pairs.refused.len())
+        };
+        let mut pairs = Passthrough::default();
+        refuse(&mut pairs);
+        assert_eq!(listed(&pairs), (0, 0, 1), "refused");
+        ask(&mut pairs);
+        assert_eq!(listed(&pairs), (1, 1, 0), "the site asks after a refusal");
+        refuse(&mut pairs);
+        assert_eq!(listed(&pairs), (0, 0, 1), "refused after the site asked");
+        // One that was saved while the policy let it pass.
+        let mut pairs = Passthrough::default();
+        for now in [0, SAME_ATTEMPT] {
+            pairs.failed("tablet".into(), "a.example".into(), now);
+        }
+        ask(&mut pairs);
+        assert_eq!(listed(&pairs), (1, 1, 0), "the site asks after an earlier refusal");
     }
 
     #[test]
