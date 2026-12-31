@@ -185,7 +185,7 @@ upstreams = [
 | `strict` | In the listed order; the next one only after a failure |
 | `weighted` | Random, in proportion to the weights |
 | `parallel` | All at once; the first answer wins |
-| `sticky` | Each client keeps its upstream |
+| `sticky` | Each device keeps its upstream. Ampulex knows it by its MAC address if it can tell, otherwise by its address |
 
 Ampulex tries the addresses of an upstream in the listed order and does not wait for a slow one before it starts the
 next. The default `reserve` pool has an IPv4 and an IPv6 address for each server, so that it works on either network.
