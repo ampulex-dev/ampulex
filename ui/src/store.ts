@@ -88,10 +88,27 @@ class Store {
     this.changed();
   }
 
-  /** Loads what a change of the whole file left, and says what the daemon could not do. */
-  private async replaced({ warnings }: Applied) {
+  /**
+   * Loads what a change of the whole file left, and says what the daemon could
+   * not do. Tells whether the panel is out of reach, because it moved.
+   */
+  private async replaced({ warnings, panel }: Applied): Promise<boolean> {
     this.warnings = saidAfterSave(warnings);
-    await this.load();
+    const moved = panelAddress(this.saved?.panel, panel);
+    try {
+      await this.load();
+      return false;
+    } catch (error) {
+      // The panel left this address, so the link is all that helps.
+      if (!moved) throw error;
+      // The change gave up what was not saved.
+      this.saved = this.saved && { ...this.saved, panel };
+      this.draft = this.saved;
+      this.resets++;
+      this.moved = moved;
+      this.changed();
+      return true;
+    }
   }
 
   /** Reads the file again, which may have been edited by hand, and drops the draft. */
@@ -148,8 +165,10 @@ class Store {
 
   /** Has the daemon read the file, and shows it as it is there. */
   async reloadFile() {
-    await this.replaced(await post<Applied>('/config/reload'));
-    await this.openFile();
+    const isGone = await this.replaced(await post<Applied>('/config/reload'));
+    // Out of reach, the editor could only show the text that was given up.
+    if (isGone) this.closeFile();
+    else await this.openFile();
   }
 
   value<T>(path: string): T {

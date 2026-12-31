@@ -13,6 +13,8 @@ export interface ApiToken {
 }
 
 export interface Applied {
+  /** The panel settings in effect now. A change of the whole file may move the panel to where the old page cannot ask for them. */
+  panel: PanelConfig;
   revision: string;
   /** Settings that were saved but could not take full effect. */
   warnings: string[];

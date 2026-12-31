@@ -358,6 +358,31 @@ describe('the configuration file as text', () => {
     expect(asked).toHaveLength(3);
   });
 
+  for (const [name, route, press] of [
+    ['a saved file', 'PUT /config/raw', 'Save file'],
+    ['a reload', 'POST /config/reload', 'Reload from disk'],
+  ] as const) {
+    test(`links to the new address when ${name} moves the panel`, async () => {
+      await edit();
+      agree = true;
+      page.daemon.on(route, () => ({
+        revision: 'r2',
+        warnings: [],
+        panel: { ...config().panel, port: 9000 },
+      }));
+      // Nothing answers at the old address any more.
+      page.daemon.on('GET /config', () => {
+        throw new TypeError('connection refused');
+      });
+      await act(() => store.set('server.name', 'given up'));
+      await type(text(), '# new');
+      await click(button(page.root, press));
+      expect(find(page.root, '.savebar a').getAttribute('href')).toBe('https://192.168.1.2:9000/');
+      expect(page.root.querySelector('[role="alert"]')).toBeNull();
+      expect([store.dirty, store.fileEdited]).toEqual([false, false]);
+    });
+  }
+
   test('stays while another page is shown', async () => {
     await edit();
     await type(text(), '# new');
