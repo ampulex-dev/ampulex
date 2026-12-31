@@ -291,6 +291,9 @@ The OpenWrt and other minimal builds have DNS over TLS only.
 
 ## OpenWrt
 
+The package is for ARMv6 and newer, x86, 64-bit MIPS, PowerPC and RISC-V, and LoongArch. Processors without 64-bit atomic
+operations, such as the 32-bit MIPS of many older routers, are not supported.
+
 As installed, Ampulex listens on port 5354 of the router itself, and dnsmasq can send its queries there. Ampulex then sees
 only the router as client:
 
