@@ -6,10 +6,13 @@ function ampulexAbortOnWrite(path) {
   const trap = (owner, keys) => {
     const [key, ...rest] = keys;
     if (rest.length === 0) {
-      const old = Object.getOwnPropertyDescriptor(owner, key);
-      if (old && !old.configurable) return;
-      delete owner[key];
-      Object.defineProperty(owner, key, {
+      // Unlike Object's, this returns false instead of throwing for a key that cannot be redefined or an
+      // object that takes no new one, also when the page's own assignment brought us here.
+      // In one step: deleting first would lose the property of an object that takes no new one.
+      Reflect.defineProperty(owner, key, {
+        configurable: false,
+        enumerable: false,
+        get: undefined,
         set() {
           throw new ReferenceError(marker);
         },
@@ -28,7 +31,7 @@ function ampulexAbortOnWrite(path) {
       return;
     }
     const read = () => (before?.get ? before.get.call(owner) : current);
-    Object.defineProperty(owner, key, {
+    Reflect.defineProperty(owner, key, {
       configurable: true,
       get: read,
       set(next) {

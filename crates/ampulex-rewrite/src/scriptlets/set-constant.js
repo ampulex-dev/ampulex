@@ -21,9 +21,9 @@ function ampulexSetConstant(path, text) {
   const define = (owner, keys) => {
     const [key, ...rest] = keys;
     if (rest.length === 0) {
-      const old = Object.getOwnPropertyDescriptor(owner, key);
-      if (old && !old.configurable) return;
-      Object.defineProperty(owner, key, { configurable: true, enumerable: true, get: () => value, set() {} });
+      // Unlike Object's, this returns false instead of throwing for a key that cannot be redefined or an
+      // object that takes no new one, also when the page's own assignment brought us here.
+      Reflect.defineProperty(owner, key, { configurable: true, enumerable: true, get: () => value, set() {} });
       return;
     }
     // Another rule may wait for this object too, so what it set up stays in use. So does an accessor
@@ -39,7 +39,7 @@ function ampulexSetConstant(path, text) {
     }
     const read = () => (old?.get ? old.get.call(owner) : current);
     // The page has not created this object yet; wait for it.
-    Object.defineProperty(owner, key, {
+    Reflect.defineProperty(owner, key, {
       configurable: true,
       enumerable: true,
       get: read,

@@ -91,6 +91,54 @@ for (const name of ['set-constant', 'abort-on-property-read', 'abort-on-property
   });
 }
 
+describe('objects that take no accessor', () => {
+  // What the page assigns to `window.lib`, which the rules for `lib.ads.show` cannot change.
+  const objects = [
+    'Object.freeze({})',
+    'Object.freeze({ ads: null })',
+    'Object.freeze({ ads: Object.freeze({ show: 1 }) })',
+    'Object.seal({ ads: 1 })',
+    'Object.seal({ ads: Object.seal({ show: 1 }) })',
+    'Object.preventExtensions({})',
+    '({ ads: Object.preventExtensions({}) })',
+    'Object.defineProperty({}, "ads", { value: 0, writable: true })',
+    '({ ads: Object.defineProperty({}, "show", { value: 1, writable: true }) })',
+  ];
+  // Accessors have neither a value nor `writable`, so a replaced property shows.
+  const snapshot =
+    'JSON.stringify([window.lib, window.lib.ads].map((o) => o && Object.getOwnPropertyDescriptors(o)))';
+
+  for (const [name, ...args] of [
+    ['set-constant', 'lib.ads.show', 'false'],
+    ['abort-on-property-read', 'lib.ads.show'],
+    ['abort-on-property-write', 'lib.ads.show'],
+  ] as const) {
+    for (const object of objects) {
+      for (const isThere of [true, false]) {
+        test(`${name}, ${isThere ? 'existing' : 'assigned later'}: ${object}`, async () => {
+          const assign = `window.lib = ${object};`;
+          const without = await fakePage(name, ...args);
+          without.run(assign);
+          const page = await fakePage(name, ...args);
+          if (isThere) page.run(assign);
+          page.install();
+          if (!isThere) page.run(assign);
+          expect(page.run(snapshot)).toBe(without.run(snapshot));
+        });
+      }
+    }
+  }
+
+  // An object that takes no new property still lets one of its own be replaced.
+  test('abort-on-property-write keeps a property of an object that is not extensible', async () => {
+    const page = await fakePage('abort-on-property-write', 'lib.ads');
+    page.run('window.lib = Object.preventExtensions({ ads: 1 });');
+    page.install();
+    expect(page.run('"ads" in lib'), 'lib.ads is still there').toBe(true);
+    expect(() => page.run('lib.ads = 2')).toThrow('ampulex-');
+  });
+});
+
 test('abort-current-script keeps an accessor that the object inherits', async () => {
   const page = await fakePage('abort-current-script', 'document.cookie', 'advert');
   // Like `document.cookie`, which `Document.prototype` defines.
