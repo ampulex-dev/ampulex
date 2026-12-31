@@ -1,10 +1,11 @@
 //! The certificate authority as the running proxy uses it.
 
 use ampulex_ca::Authority;
+use ampulex_platform::lock;
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 
 /// The authority of one directory. Renewals and replacements come from
@@ -42,7 +43,7 @@ impl AuthorityInUse {
     /// Opens the files again, which creates a new intermediate certificate when
     /// one is due.
     pub fn renew(&self, name: &str) {
-        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let _changing = lock(&self.changing);
         let opened = Authority::open(&self.directory, name);
         self.renewal_error.store(opened.as_ref().err().map(|error| Arc::new(error.clone())));
         match opened {
@@ -60,7 +61,7 @@ impl AuthorityInUse {
 
     /// A new root and all that hangs from it.
     pub fn replace(&self, name: &str) -> Result<(), String> {
-        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let _changing = lock(&self.changing);
         self.current.store(Arc::new(Authority::rotate(&self.directory, name)?));
         self.renewal_error.store(None);
         Ok(())

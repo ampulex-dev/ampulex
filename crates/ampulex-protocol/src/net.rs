@@ -1,5 +1,6 @@
 //! Address selectors shared by listeners, access lists and device matching.
 
+use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -35,7 +36,7 @@ pub fn is_internal(ip: IpAddr) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Cidr {
     pub address: IpAddr,
     pub prefix: u8,
@@ -115,7 +116,7 @@ impl fmt::Display for Cidr {
 }
 
 /// Which clients a listener answers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Network {
     /// Loopback, private, link-local and unique-local ranges.
     Private,

@@ -157,7 +157,8 @@ async fn upgrade(context: Context, client: OnUpgrade, host: String, port: u16, d
         // This is the type that `explicit` serves.
         let Ok(parts) = upgraded.downcast::<TokioIo<Watched<TcpStream>>>() else { return };
         let stream = Rewind::with_head(parts.read_buf, parts.io.into_inner());
-        let _ = tunnel(&context, stream, &host, port, Some(decision), Vec::new()).await;
+        let Decision { action, addresses, lists } = decision;
+        let _ = tunnel(&context, stream, &host, port, addresses, Some((action, lists))).await;
     });
     context.held.clone().run(work).await;
 }
@@ -169,8 +170,10 @@ pub async fn transparent(shared: Arc<Shared>, stream: TcpStream, peer: SocketAdd
     // defence.
     let client = canonical(peer.ip());
     // The settings are only borrowed here, not for as long as the connection.
-    let is_refused =
-        is_for_the_router(client, target.ip(), shared.on_link(), &shared.settings.load().own_addresses);
+    let is_refused = {
+        let settings = shared.settings.load();
+        is_for_the_router(client, target.ip(), &settings.on_link, &settings.own_addresses)
+    };
     if is_refused {
         return;
     }
@@ -181,15 +184,10 @@ pub async fn transparent(shared: Arc<Shared>, stream: TcpStream, peer: SocketAdd
 /// would bypass what the router forbids between its networks, or reach the
 /// router itself. So internal addresses, this machine's own, multicast, and
 /// those of another attached network, also public ones.
-fn is_for_the_router(
-    client: IpAddr,
-    ip: IpAddr,
-    on_link: impl Iterator<Item = Cidr>,
-    own: &[IpAddr],
-) -> bool {
+fn is_for_the_router(client: IpAddr, ip: IpAddr, on_link: &[Cidr], own: &[IpAddr]) -> bool {
     let ip = canonical(ip);
     let (mut is_attached, mut is_neighbor) = (false, false);
-    for network in on_link.filter(|network| network.contains(ip)) {
+    for network in on_link.iter().filter(|network| network.contains(ip)) {
         is_attached = true;
         is_neighbor |= network.contains(client);
     }
@@ -209,7 +207,7 @@ async fn redirected(
     let work = pin!(async {
         let addresses = vec![target.ip()];
         if target.port() != 80 {
-            let _ = tunnel(&context, stream, &target.ip().to_string(), target.port(), None, addresses).await;
+            let _ = tunnel(&context, stream, &target.ip().to_string(), target.port(), addresses, None).await;
             return;
         }
         let Ok((stream, hello)) = hello::peek(stream).await else { return };
@@ -217,7 +215,7 @@ async fn redirected(
             // TLS names its host on this port as on any other. Boxed like the
             // requests below: rare here, and held twice otherwise.
             let host = target.ip().to_string();
-            let _ = Box::pin(tunnel(&context, stream, &host, 80, None, addresses)).await;
+            let _ = Box::pin(tunnel(&context, stream, &host, 80, addresses, None)).await;
         } else if context.unfiltered() {
             let _ = pass(&context, stream, &addresses, 80).await;
         } else {
@@ -261,21 +259,17 @@ async fn sends_a_request_first(client: &TcpStream, origin: &TcpStream) -> bool {
     }
 }
 
-/// Handles a tunnel to `host`. `decided` is the decision for that host, when
-/// it was already made. `fixed` are addresses that override name resolution.
+/// Handles a tunnel to `host` at `addresses`. `decided` is the decision for
+/// that host, when it was already made.
 async fn tunnel(
     context: &Context,
     stream: impl AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static,
     host: &str,
     port: u16,
-    decided: Option<Decision>,
-    fixed: Vec<IpAddr>,
+    addresses: Vec<IpAddr>,
+    decided: Option<(Action, Selection)>,
 ) -> io::Result<()> {
     let (mut stream, hello) = hello::peek(stream).await?;
-    let addresses = match &decided {
-        Some(decision) if fixed.is_empty() => decision.addresses.clone(),
-        _ => fixed,
-    };
     let Some(hello) = hello else {
         return pass(context, stream, &addresses, port).await;
     };
@@ -283,7 +277,7 @@ async fn tunnel(
     // the tunnel's host, so it is checked as well.
     let name = hello.server_name.clone().unwrap_or_else(|| host.to_owned());
     let (action, lists) = match decided {
-        Some(decision) if name == host => (decision.action, decision.lists),
+        Some(decided) if name == host => decided,
         _ => {
             // Without an answer, dropping the stream closes the connection.
             let Some(decision) = context.ask(&name, false, true).await else { return Ok(()) };
@@ -516,7 +510,7 @@ async fn serve_plain(context: Context, stream: Rewind<Watched<TcpStream>>, desti
 async fn plain_request(
     context: &Context,
     plain: &Mutex<Option<PlainHost>>,
-    mut request: Request<Incoming>,
+    request: Request<Incoming>,
     requested: &str,
     destination: Option<IpAddr>,
 ) -> Response<Body> {
@@ -560,11 +554,6 @@ async fn plain_request(
             origin: Origin::new(Target { addresses, port: connect_to, name: host, alpn: None }),
         });
     }
-    // Origins expect a path, not the absolute URL that proxies get.
-    let path = exchange::origin_form(request.uri());
-    if let Ok(uri) = path.parse() {
-        *request.uri_mut() = uri;
-    }
     let Some(host) = current.as_ref() else {
         return message(StatusCode::BAD_GATEWAY, "The connection is gone");
     };
@@ -579,12 +568,13 @@ async fn plain_request(
 mod tests {
     use super::*;
     use crate::{
+        hello::tests::client_hello,
         in_use::AuthorityInUse,
         ipc::{MAX_TO_CORE, Settings, read},
         link::Link,
         saved::SavedRules,
     };
-    use ampulex_protocol::config::OverLimit;
+    use ampulex_protocol::{config::OverLimit, net::Network};
 
     /// The size of the future that `start` returns, without calling it.
     fn future_size<A, F>(_: impl FnOnce(A) -> F) -> usize {
@@ -631,44 +621,19 @@ mod tests {
         let core = listener.accept().await.unwrap().0;
         let settings = Settings {
             name: "Home".into(),
-            explicit: Vec::new(),
-            transparent: Vec::new(),
-            enroll: Vec::new(),
-            enroll_test: Vec::new(),
-            proxy_port: 0,
-            enroll_test_port: 0,
-            allow: vec!["private".into()],
-            on_link: Vec::new(),
-            own_addresses: Vec::new(),
+            allow: vec![Network::Private],
             max_connections: 16,
             over_limit: OverLimit::Refuse,
             body_buffer: 1 << 20,
             cosmetics: true,
             scriptlets: true,
-            full_urls: false,
-            local_names: Vec::new(),
-            record_names: Vec::new(),
+            ..Settings::default()
         };
         let authority = AuthorityInUse::open(directory.to_owned(), "Home").unwrap();
         let saved_rules = SavedRules::new(directory.join("url-rules"));
         let roots = crate::state::public_roots();
         let shared = Shared::new(settings, link, authority, saved_rules, roots);
         (shared, core)
-    }
-
-    /// The first message of a TLS client that wants `name`.
-    fn client_hello(name: &str) -> Vec<u8> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(crate::state::public_roots())
-            .with_no_client_auth();
-        let name = name.to_owned().try_into().unwrap();
-        let mut client = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
-        let mut bytes = Vec::new();
-        client.write_tls(&mut bytes).unwrap();
-        bytes
     }
 
     /// Redirected connections have their address before anyone asks the core.
@@ -681,9 +646,10 @@ mod tests {
         let target = origin.local_addr().unwrap();
         let request = format!("GET / HTTP/1.1\r\nhost: blocked.example:{}\r\n\r\n", target.port());
         // Plain HTTP is answered with an error, a tunnel is closed.
-        for (port, sent, expected) in
-            [(80, request.into_bytes(), "HTTP/1.1 503"), (target.port(), client_hello("blocked.example"), "")]
-        {
+        for (port, sent, expected) in [
+            (80, request.into_bytes(), "HTTP/1.1 503"),
+            (target.port(), client_hello("blocked.example", &[]), ""),
+        ] {
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
             let (stream, peer) = listener.accept().await.unwrap();
             let slot = shared.take_slot(peer.ip()).unwrap();
@@ -715,7 +681,7 @@ mod tests {
         let slot = shared.take_slot(peer.ip()).unwrap();
         let target = "127.0.0.1:80".parse().unwrap();
         let served = tokio::spawn(redirected(shared.clone(), stream, peer, slot, target));
-        client.write_all(&client_hello("blocked.example")).await.unwrap();
+        client.write_all(&client_hello("blocked.example", &[])).await.unwrap();
         // The greeting comes first, then what the proxy asks.
         let question = async {
             loop {
@@ -769,7 +735,7 @@ mod tests {
             let own: [IpAddr; 2] = ["192.0.2.77", "2001:db8:7::7"].map(|a| a.parse().unwrap());
             let ip_address = ip.parse().unwrap();
             let client_address = client.parse().unwrap();
-            let found = is_for_the_router(client_address, ip_address, on_link.iter().copied(), &own);
+            let found = is_for_the_router(client_address, ip_address, &on_link, &own);
             assert_eq!(found, expected, "client {client} to {ip}: left to the router | expected: {expected}");
         }
     }
@@ -820,13 +786,15 @@ mod tests {
         assert!(later.is_err(), "the server sent {later:?} on an idle connection | expected: nothing");
     }
 
+    /// Both ends of a connection.
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        (near, listener.accept().await.unwrap().0)
+    }
+
     #[tokio::test]
     async fn the_side_that_speaks_first_decides_how_port_80_is_served() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let pair = async || {
-            let near = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-            (near, listener.accept().await.unwrap().0)
-        };
         for (from_client, from_server, expected) in [
             (&b"GET / HTTP/1.1\r\n"[..], &b""[..], true),
             (b"SSH-2.0-x\r\n", b"", false),
@@ -842,11 +810,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_that_is_waiting_wins_over_a_server_that_is_too() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let pair = async || {
-            let near = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-            (near, listener.accept().await.unwrap().0)
-        };
         let ((client, mut device), (origin, mut server)) = (pair().await, pair().await);
         device.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
         server.write_all(b"220 ready\r\n").await.unwrap();

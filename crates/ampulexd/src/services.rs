@@ -86,9 +86,10 @@ pub fn plan(config: &Config, addresses: &[InterfaceAddress]) -> Plan {
 pub fn follows_interfaces(config: &Config) -> bool {
     // The proxy must always know the addresses of this machine, which it
     // refuses to connect to.
-    let binds = config.dns.bind.iter().chain(&config.panel.bind);
     config.proxy.enabled
-        || binds.filter_map(|t| t.parse::<BindTarget>().ok()).any(|t| t.is_dynamic())
+        || [&config.dns.bind, &config.panel.bind]
+            .iter()
+            .any(|bind| targets(bind).iter().any(BindTarget::is_dynamic))
         || config.dns.allow.iter().chain(&config.panel.allow).any(|n| n == "onlink")
 }
 

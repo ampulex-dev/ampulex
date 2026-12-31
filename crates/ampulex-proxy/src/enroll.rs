@@ -8,7 +8,7 @@ use crate::{
     origin::Body,
     state::{Shared, random_token},
 };
-use ampulex_platform::activity::Watched;
+use ampulex_platform::{activity::Watched, lock};
 use ampulex_protocol::config::is_host_name;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use hyper::{
@@ -25,7 +25,7 @@ use std::{
     fmt::Write as _,
     io,
     net::IpAddr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -65,7 +65,7 @@ impl PageAddresses {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         let Ok(address) = bare.parse::<IpAddr>() else { return };
         let address = address.to_canonical();
-        let mut addresses = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut addresses = lock(&self.0);
         addresses.retain(|other| *other != address);
         addresses.push_front(address);
         addresses.truncate(PAGE_ADDRESSES);
@@ -73,7 +73,7 @@ impl PageAddresses {
 
     /// Those and `local`, each once and in a fixed order.
     fn with(&self, local: IpAddr) -> Vec<IpAddr> {
-        let mut all: Vec<_> = self.0.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect();
+        let mut all: Vec<_> = lock(&self.0).iter().copied().collect();
         all.push(local);
         all.sort_unstable();
         all.dedup();

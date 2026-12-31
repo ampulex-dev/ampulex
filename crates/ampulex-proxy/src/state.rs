@@ -9,20 +9,18 @@ use crate::{
     saved::SavedRules,
     sessions::OriginSessions,
 };
-use ampulex_platform::activity::Activity;
-use ampulex_protocol::{
-    api::CaStatus,
-    config::OverLimit,
-    net::{Cidr, Network, canonical},
+use ampulex_platform::{
+    activity::Activity,
+    shares::{Share, Shares},
 };
+use ampulex_protocol::{api::CaStatus, config::OverLimit, net::canonical};
 use arc_swap::ArcSwap;
 use aws_lc_rs::hmac;
 use rustls::{ClientConfig, RootCertStore, client::Resumption};
 use std::{
-    collections::HashMap,
     net::IpAddr,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
@@ -59,7 +57,7 @@ pub struct Shared {
     pub path_key: hmac::Key,
     pub totals: Totals,
     pub connections: AtomicU32,
-    pub per_client: Mutex<HashMap<IpAddr, u32>>,
+    per_client: Arc<Shares<IpAddr>>,
     pub failures: ArcSwap<Vec<String>>,
     pub page_addresses: crate::enroll::PageAddresses,
 }
@@ -94,7 +92,7 @@ pub fn random_token() -> String {
 /// A counted connection.
 pub struct Slot {
     shared: Arc<Shared>,
-    client: IpAddr,
+    _share: Share<IpAddr>,
     /// Over the limit: connect, but do not spend resources on filtering.
     pub unfiltered: bool,
 }
@@ -102,13 +100,6 @@ pub struct Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         self.shared.connections.fetch_sub(1, Ordering::Relaxed);
-        let mut clients = self.shared.per_client.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = clients.get_mut(&self.client) {
-            *count -= 1;
-            if *count == 0 {
-                clients.remove(&self.client);
-            }
-        }
     }
 }
 
@@ -155,24 +146,12 @@ impl Shared {
         })
     }
 
-    /// The networks attached to this machine.
-    pub fn on_link(&self) -> impl Iterator<Item = Cidr> {
-        let settings = self.settings.load();
-        let networks: Vec<Cidr> = settings.on_link.iter().filter_map(|n| n.parse().ok()).collect();
-        networks.into_iter()
-    }
-
     /// `None` means that the connection has to be refused.
     pub fn take_slot(self: &Arc<Self>, client: IpAddr) -> Option<Slot> {
         let settings = self.settings.load();
-        let client = canonical(client);
-        let of_client = {
-            let mut clients = self.per_client.lock().unwrap_or_else(PoisonError::into_inner);
-            let count = clients.entry(client).or_default();
-            *count += 1;
-            *count
-        };
-        let mut slot = Slot { shared: self.clone(), client, unfiltered: false };
+        let share = self.per_client.take(canonical(client));
+        let of_client = share.count;
+        let mut slot = Slot { shared: self.clone(), _share: share, unfiltered: false };
         let before = self.connections.fetch_add(1, Ordering::Relaxed);
         // One device must not use up what the others need.
         if of_client > (settings.max_connections / 2).max(MIN_PER_CLIENT) {
@@ -198,8 +177,7 @@ impl Shared {
     pub fn allows(&self, client: IpAddr) -> bool {
         let settings = self.settings.load();
         let client = canonical(client);
-        let mut allowed = settings.allow.iter().filter_map(|n| n.parse::<Network>().ok());
-        allowed.any(|network| network.contains(client, self.on_link()))
+        settings.allow.iter().any(|network| network.contains(client, settings.on_link.iter().copied()))
     }
 
     pub fn report(&self) -> Report {

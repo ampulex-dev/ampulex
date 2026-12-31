@@ -2,6 +2,7 @@
 //! daemon itself, so updates work even when this machine uses Ampulex for DNS.
 
 use crate::store::{Limits, Stored, store};
+use ampulex_api::percent_decoded;
 use ampulex_protocol::net::without_login;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
@@ -45,12 +46,6 @@ pub struct Validators {
     pub modified: Option<String>,
 }
 
-#[derive(Debug)]
-pub enum Fetched {
-    NotModified,
-    Saved(Validators, Stored),
-}
-
 /// Resolves a host name for a download.
 pub trait Lookup: Sync {
     fn addresses(&self, host: &str) -> impl Future<Output = Vec<IpAddr>> + Send;
@@ -88,7 +83,8 @@ fn header(response: &Response<Incoming>, name: &str) -> Option<String> {
     response.headers().get(name)?.to_str().ok().map(str::to_owned)
 }
 
-/// Downloads `url` and stores the list at `path`, following redirects.
+/// Downloads `url` and stores the list at `path`, following redirects. Gives
+/// `None` if the list is as the `validators` say.
 pub async fn fetch(
     lookup: &impl Lookup,
     tls: &TlsConnector,
@@ -96,7 +92,7 @@ pub async fn fetch(
     validators: &Validators,
     limits: Limits,
     path: &Path,
-) -> Result<Fetched, String> {
+) -> Result<Option<(Validators, Stored)>, String> {
     let mut uri: Uri = url.parse().map_err(|_| format!("invalid URL: {:?}", without_login(url)))?;
     let original = uri.clone();
     // Without them, there is nothing that could be unchanged.
@@ -107,8 +103,8 @@ pub async fn fetch(
             .await
             .map_err(|_| format!("{} did not answer in time", uri.host().unwrap_or_default()))??;
         match response.status() {
-            StatusCode::OK => return save(response, limits, path).await,
-            StatusCode::NOT_MODIFIED if is_conditional => return Ok(Fetched::NotModified),
+            StatusCode::OK => return save(response, limits, path).await.map(Some),
+            StatusCode::NOT_MODIFIED if is_conditional => return Ok(None),
             StatusCode::NOT_MODIFIED => return Err("HTTP status 304 to a request for the whole list".into()),
             status if status.is_redirection() => {
                 let location = header(&response, "location").ok_or("redirect without a location")?;
@@ -118,26 +114,6 @@ pub async fn fetch(
         }
     }
     Err("too many redirects".into())
-}
-
-/// `%40` and the like as the bytes that they stand for.
-fn percent_decoded(text: &str) -> Vec<u8> {
-    let mut decoded = Vec::with_capacity(text.len());
-    let mut rest = text.as_bytes();
-    while let Some((&byte, after)) = rest.split_first() {
-        let digit = |at: usize| after.get(at).and_then(|d| char::from(*d).to_digit(16));
-        match (byte, digit(0), digit(1)) {
-            (b'%', Some(high), Some(low)) => {
-                decoded.push((high * 16 + low) as u8);
-                rest = &after[2..];
-            }
-            _ => {
-                decoded.push(byte);
-                rest = after;
-            }
-        }
-    }
-    decoded
 }
 
 /// The `Authorization` header for a request `to` an address, from the user and
@@ -286,7 +262,11 @@ where
     }
 }
 
-async fn save(response: Response<Incoming>, limits: Limits, path: &Path) -> Result<Fetched, String> {
+async fn save(
+    response: Response<Incoming>,
+    limits: Limits,
+    path: &Path,
+) -> Result<(Validators, Stored), String> {
     let validators =
         Validators { etag: header(&response, "etag"), modified: header(&response, "last-modified") };
     if let Some(declared) = header(&response, "content-length").and_then(|l| l.parse::<u64>().ok()) {
@@ -309,7 +289,7 @@ async fn save(response: Response<Incoming>, limits: Limits, path: &Path) -> Resu
     }
     drop(parts);
     let stored = storing.await.map_err(|e| format!("the update failed: {e}"))??;
-    Ok(Fetched::Saved(validators, stored))
+    Ok((validators, stored))
 }
 
 pub fn tls_connector() -> TlsConnector {
@@ -371,7 +351,7 @@ mod tests {
         path: &str,
         validators: Validators,
         text: u64,
-    ) -> (Result<Fetched, String>, String) {
+    ) -> (Result<Option<(Validators, Stored)>, String>, String) {
         let file =
             std::env::temp_dir().join(format!("ampulex-fetch-{port}{}.gz", path.replace(['/', '?'], "-")));
         let url = format!("http://list.example:{port}{path}");
@@ -402,9 +382,9 @@ mod tests {
         ])
         .await;
         let (result, content) = get(port, "/old", Validators::default(), 100).await;
-        let Ok(Fetched::Saved(validators, _)) = result else { panic!("{result:?}") };
+        let Ok(Some((validators, _))) = result else { panic!("{result:?}") };
         assert_eq!((content.as_str(), validators.etag.as_deref()), ("||ads.x^\n", Some("\"v1\"")));
-        assert!(matches!(get(port, "/new", validators, 100).await.0, Ok(Fetched::NotModified)));
+        assert!(matches!(get(port, "/new", validators, 100).await.0, Ok(None)));
     }
 
     /// Linux doubles the size for its own data.
@@ -495,7 +475,7 @@ mod tests {
         let none = Validators::default();
         let result = fetch(&LoopbackLookup, &tls_connector(), &url, &none, limits, &file).await;
         let _ = std::fs::remove_file(file);
-        assert!(matches!(result, Ok(Fetched::Saved(..))), "{result:?}");
+        assert!(matches!(result, Ok(Some(_))), "{result:?}");
     }
 
     #[test]

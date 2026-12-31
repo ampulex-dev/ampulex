@@ -25,13 +25,15 @@ use ipc::{Bootstrap, Report, Settings, ToCore, ToProxy};
 use link::Link;
 use rules::RuleLoader;
 use saved::SavedRules;
-use state::Shared;
+use state::{Shared, Slot};
 use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
     task::JoinHandle,
     time::{Instant, sleep_until},
 };
+
+pub use state::random_token;
 
 /// Short, because redirected traffic depends on noticing silence quickly.
 pub const REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -51,7 +53,7 @@ struct Services {
 fn accept<F: Future<Output = ()> + Send + 'static>(
     shared: &Arc<Shared>,
     address: SocketAddr,
-    handle: impl Fn(Arc<Shared>, TcpStream, SocketAddr) -> F + Send + Sync + 'static,
+    handle: impl Fn(Arc<Shared>, TcpStream, SocketAddr, Slot) -> F + Send + Sync + 'static,
 ) -> io::Result<JoinHandle<()>> {
     let listener = ReadyListener::open(address)?;
     let shared = shared.clone();
@@ -59,7 +61,9 @@ fn accept<F: Future<Output = ()> + Send + 'static>(
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) if shared.allows(peer.ip()) => {
-                    tokio::spawn(handle(shared.clone(), stream, peer));
+                    if let Some(slot) = shared.take_slot(peer.ip()) {
+                        tokio::spawn(handle(shared.clone(), stream, peer, slot));
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -78,36 +82,25 @@ impl Services {
             (&mut self.enroll_test, &settings.enroll_test),
         ])
         .await;
-        let explicit = self.explicit.apply(&settings.explicit, |address| {
-            accept(shared, address, |shared, stream, peer| async move {
-                if let Some(slot) = shared.take_slot(peer.ip()) {
-                    connection::explicit(shared, stream, peer, slot).await;
-                }
-            })
-        });
+        let explicit =
+            self.explicit.apply(&settings.explicit, |address| accept(shared, address, connection::explicit));
         let explicit = explicit.await;
-        let transparent = self.transparent.apply(&settings.transparent, |address| {
-            accept(shared, address, |shared, stream, peer| async move {
-                if let Some(slot) = shared.take_slot(peer.ip()) {
-                    connection::transparent(shared, stream, peer, slot).await;
-                }
-            })
-        });
+        let transparent = self
+            .transparent
+            .apply(&settings.transparent, |address| accept(shared, address, connection::transparent));
         let transparent = transparent.await;
         let enroll = self.enroll.apply(&settings.enroll, |address| {
-            accept(shared, address, |shared, stream, peer| async move {
-                // The page is small, so visitors count as ordinary connections.
-                if let Some(_slot) = shared.take_slot(peer.ip()) {
-                    enroll::serve_http(shared, stream).await;
-                }
+            // The page is small, so visitors count as ordinary connections.
+            accept(shared, address, |shared, stream, _, slot| async move {
+                enroll::serve_http(shared, stream).await;
+                drop(slot);
             })
         });
         let enroll = enroll.await;
         let test = self.enroll_test.apply(&settings.enroll_test, |address| {
-            accept(shared, address, |shared, stream, peer| async move {
-                if let Some(_slot) = shared.take_slot(peer.ip()) {
-                    let _ = enroll::serve_test(shared, stream).await;
-                }
+            accept(shared, address, |shared, stream, _, slot| async move {
+                let _ = enroll::serve_test(shared, stream).await;
+                drop(slot);
             })
         });
         let test = test.await;

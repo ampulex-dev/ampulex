@@ -1,12 +1,13 @@
 //! Running as a service of Windows. The service manager starts the program,
 //! calls it on a thread of its own and tells it when to stop.
 
+use crate::lock;
 use std::{
     ffi::c_void,
     io,
     ptr::null_mut,
     sync::{
-        Mutex, PoisonError,
+        Mutex,
         atomic::{AtomicPtr, Ordering},
     },
 };
@@ -78,7 +79,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     let handle = unsafe { RegisterServiceCtrlHandlerExW([0].as_ptr(), Some(on_control), null_mut()) };
     REPORT_TO.store(handle, Ordering::Release);
     report(SERVICE_START_PENDING, false);
-    let work = WORK.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let work = lock(&WORK).take();
     let result = work.map_or(Ok(()), |work| work());
     if let Err(error) = &result {
         eprintln!("ampulexd: {error}");
@@ -90,7 +91,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
 /// Runs `work` as the service that this process was started for. Fails when the
 /// service manager did not start it.
 pub fn run(work: impl FnOnce() -> Result<(), String> + Send + 'static) -> io::Result<()> {
-    *WORK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(work));
+    *lock(&WORK) = Some(Box::new(work));
     let mut name = [0u16];
     let end = SERVICE_TABLE_ENTRYW { lpServiceName: null_mut(), lpServiceProc: None };
     let table =

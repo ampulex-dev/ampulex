@@ -10,10 +10,11 @@ use crate::{
     state::Shared,
 };
 use ampulex_filter::url::{CompiledRules, RuleTexts, RulesKey, UrlEngine};
+use ampulex_platform::lock;
 use std::{
     io,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
 };
 use tokio::{sync::oneshot, task::spawn_blocking};
 
@@ -68,7 +69,7 @@ struct Latest(Arc<Mutex<u64>>);
 
 impl Latest {
     fn lock(&self) -> MutexGuard<'_, u64> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0)
     }
 
     fn is(&self, generation: u64) -> bool {
@@ -98,10 +99,6 @@ struct Collector {
 pub struct RuleLoader {
     latest: Latest,
     collector: Arc<Mutex<Collector>>,
-}
-
-fn lock(collector: &Mutex<Collector>) -> MutexGuard<'_, Collector> {
-    collector.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Waits for `lists` lists, which replace whatever was expected before.

@@ -1,23 +1,24 @@
 //! Password, sessions, API tokens and the one-time setup token.
 
+use ampulex_platform::lock;
 use ampulex_protocol::api::{ApiToken, CreatedToken};
 use aws_lc_rs::{constant_time::verify_slices_are_equal, digest, pbkdf2, rand};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fmt::Write as _,
+    fmt::{self, Write as _},
     fs, io,
     net::{IpAddr, Ipv6Addr},
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// OWASP's recommendation for PBKDF2-HMAC-SHA256. It needs no extra memory,
 /// which matters on a router.
 const ITERATIONS: NonZeroU32 = NonZeroU32::new(if cfg!(test) { 1_000 } else { 600_000 }).unwrap();
-pub const MIN_PASSWORD: usize = 8;
+const MIN_PASSWORD: usize = 8;
 const MAX_PASSWORD: usize = 1024;
 const MAX_SESSIONS: usize = 64;
 const MAX_TOKENS: usize = 64;
@@ -92,6 +93,20 @@ pub enum AuthError {
     AlreadySetUp,
     Weak,
     Storage(String),
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wrong => f.write_str("wrong password or token"),
+            Self::Locked(seconds) => write!(f, "too many attempts; try again in {seconds} seconds"),
+            Self::AlreadySetUp => f.write_str("a password is already set"),
+            Self::Weak => {
+                write!(f, "invalid password | expected: {MIN_PASSWORD} to {MAX_PASSWORD} characters")
+            }
+            Self::Storage(error) => write!(f, "cannot save credentials: {error}"),
+        }
+    }
 }
 
 pub struct NewSession {
@@ -186,7 +201,7 @@ impl Auth {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
 
     pub fn local_token(&self) -> &str {
@@ -220,7 +235,7 @@ impl Auth {
         change: impl FnOnce(&mut Stored) -> Option<T>,
         commit: impl FnOnce(&mut State),
     ) -> Result<Option<T>, AuthError> {
-        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let _saving = lock(&self.saving);
         let mut stored = self.state().stored.clone();
         let Some(result) = change(&mut stored) else { return Ok(None) };
         let bytes = serde_json::to_vec_pretty(&stored).map_err(|e| AuthError::Storage(e.to_string()))?;

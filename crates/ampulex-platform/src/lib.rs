@@ -6,6 +6,7 @@ mod access;
 pub mod activity;
 pub mod files;
 pub mod firewall;
+mod forward;
 pub mod interfaces;
 pub mod listen;
 pub mod memory;
@@ -17,4 +18,13 @@ pub mod privileges;
 pub mod redirect;
 #[cfg(windows)]
 pub mod service;
+pub mod shares;
 pub mod udp;
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Locks a mutex, also after a panic of someone who held it: one failed task
+/// must not stop the others.
+pub fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

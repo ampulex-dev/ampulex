@@ -9,6 +9,7 @@ use crate::{
 };
 use ampulex_dns::Resolver;
 use ampulex_platform::firewall::{DeviceRule, EXPIRY_SECONDS, Plan};
+use ampulex_platform::lock;
 use ampulex_policy::Action as PolicyAction;
 use ampulex_protocol::{
     api::{Outcome, PassthroughPair, PassthroughReason, ProxyStatus, Reason},
@@ -24,7 +25,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -61,10 +62,6 @@ const PART: usize = 64 << 10;
 /// Parts that may wait for the proxy. They have a queue of their own, because
 /// the one for answers has room for many more messages.
 const PARTS_IN_FLIGHT: usize = 3;
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// The proxy's instructions, as the one line it reads from standard input.
 pub fn bootstrap_line(bootstrap: &Bootstrap) -> String {
@@ -465,8 +462,8 @@ fn wanted(config: &Config, addresses: &[InterfaceAddress], can_redirect: bool) -
         enroll_test: enroll(config.enroll.test_port),
         proxy_port: proxy.port,
         enroll_test_port: config.enroll.test_port,
-        allow: config.dns.allow.clone(),
-        on_link: on_link.iter().map(ToString::to_string).collect(),
+        allow: config.dns.allow.iter().filter_map(|network| network.parse().ok()).collect(),
+        on_link,
         own_addresses: own_addresses(addresses),
         max_connections: proxy.max_connections,
         over_limit: proxy.over_limit,
@@ -486,10 +483,6 @@ fn own_addresses(addresses: &[InterfaceAddress]) -> Vec<IpAddr> {
     own.sort_unstable();
     own.dedup();
     own
-}
-
-fn random_token() -> String {
-    (0..4).map(|_| format!("{:016x}", ampulex_dns::transport::random())).collect()
 }
 
 impl ProxyModule {
@@ -677,7 +670,7 @@ impl ProxyModule {
         let Some(mut current) = changes.borrow_and_update().clone() else { return Ok(()) };
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(failed)?;
         let port = listener.local_addr().map_err(failed)?.port();
-        let token = random_token();
+        let token = ampulex_proxy::random_token();
         self.launcher.start(port, token.clone(), current.settings.name.clone()).await?;
         let accepted = timeout(START_TIMEOUT, accept(&listener, &token)).await;
         let Ok((reader, writer)) = accepted else {
@@ -1917,7 +1910,7 @@ mod tests {
         module.configure(&config, &[address("fd00::1")]);
         module.configure_networks(&config, &[address("fd00::1"), address("2001:db8:2::1")]);
         let settings = module.wanted.borrow().clone().unwrap().settings;
-        assert_eq!(settings.on_link, ["2001:db8:2::/64", "fd00::/64"]);
+        assert_eq!(settings.on_link, ["2001:db8:2::/64", "fd00::/64"].map(|net| net.parse().unwrap()));
         assert_eq!(settings.own_addresses.len(), 2, "{:?}", settings.own_addresses);
         let listening: Vec<_> = settings.explicit.iter().map(ToString::to_string).collect();
         assert_eq!(listening, ["[fd00::1]:8080"], "expected: only what was bound before");

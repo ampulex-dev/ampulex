@@ -10,4 +10,4 @@ mod server;
 pub use assets::Assets;
 pub use auth::Auth;
 pub use backend::{ApiFailure, ApiResult, Backend, QueryFilter};
-pub use server::{Access, Panel, serve};
+pub use server::{Access, Panel, percent_decoded, serve};

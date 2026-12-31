@@ -4,15 +4,13 @@
 //! forgets hosts in the order in which they came, however often they are used.
 //! A page can need dozens of hosts.
 
+use ampulex_platform::lock;
 use rustls::{
     NamedGroup,
     client::{ClientSessionStore, Tls12ClientSessionValue, Tls13ClientSessionValue},
     pki_types::ServerName,
 };
-use std::{
-    fmt,
-    sync::{Mutex, PoisonError},
-};
+use std::{fmt, sync::Mutex};
 
 /// Browsers open up to six connections to a host without HTTP/2 at once, and a
 /// ticket works for one of them.
@@ -42,7 +40,7 @@ impl OriginSessions {
 
     /// Looks up a host, which counts as a use of it.
     fn find<T>(&self, name: &ServerName<'_>, get: impl FnOnce(&mut Host) -> Option<T>) -> Option<T> {
-        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut hosts = lock(&self.hosts);
         let index = hosts.iter().rposition(|host| host.name == *name)?;
         hosts[index..].rotate_left(1);
         hosts.last_mut().and_then(get)
@@ -50,14 +48,14 @@ impl OriginSessions {
 
     /// Drops all that is known about a host.
     pub fn forget(&self, name: &ServerName<'_>) {
-        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut hosts = lock(&self.hosts);
         hosts.retain(|host| host.name != *name);
     }
 
     /// Changes a host, which takes the place of the least recently used one if
     /// it is new.
     fn change(&self, name: ServerName<'static>, change: impl FnOnce(&mut Host)) {
-        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut hosts = lock(&self.hosts);
         let mut host = match hosts.iter().rposition(|host| host.name == name) {
             Some(index) => hosts.remove(index),
             None => {

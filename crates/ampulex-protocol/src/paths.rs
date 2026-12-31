@@ -7,14 +7,23 @@ use std::path::{Path, PathBuf};
 const IN_FLASH: &str = "etc/ampulex/data";
 const USUAL: &str = "var/lib/ampulex";
 
+/// In the data directory: address and token of the API for the command.
+pub const LOCAL_ACCESS: &str = "local.json";
+/// In the data directory: where the running daemon answers DNS.
+pub const DNS_ADDRESS: &str = "dns.addr";
+
+/// Where programs keep their files on Windows.
+pub fn program_data() -> PathBuf {
+    std::env::var_os("ProgramData").map_or_else(|| "C:\\ProgramData".into(), PathBuf::from).join("Ampulex")
+}
+
 /// The directory with the password, tokens and lists, unless an option names one.
 pub fn default_data() -> PathBuf {
     if let Some(data) = std::env::var_os("AMPULEX_DATA") {
         return data.into();
     }
     if cfg!(windows) {
-        let base = std::env::var_os("ProgramData").map_or_else(|| "C:\\ProgramData".into(), PathBuf::from);
-        return base.join("Ampulex").join("data");
+        return program_data().join("data");
     }
     data_below(Path::new("/"))
 }

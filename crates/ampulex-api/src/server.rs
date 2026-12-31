@@ -6,7 +6,7 @@ use crate::{
     backend::{ApiFailure, ApiResult, Backend, QueryFilter},
     pace,
 };
-use ampulex_platform::listen::ReadyListener;
+use ampulex_platform::{listen::ReadyListener, shares::Shares};
 use ampulex_protocol::{
     API_PREFIX,
     api::*,
@@ -23,11 +23,10 @@ use hyper::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::HashMap,
     convert::Infallible,
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use tokio::{
@@ -41,7 +40,7 @@ use tokio_rustls::TlsAcceptor;
 const MAX_CONNECTIONS: usize = 64;
 /// One client must not keep the others out. This machine may, because a
 /// reverse proxy brings everyone from there.
-const MAX_PER_CLIENT: usize = 32;
+const MAX_PER_CLIENT: u32 = 32;
 const MAX_BODY: usize = 1 << 20;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -77,7 +76,7 @@ pub struct Panel<B> {
     connections: Arc<Semaphore>,
     /// Password checks are expensive on purpose, so only one runs at a time.
     hashing: Arc<Semaphore>,
-    per_client: Mutex<HashMap<IpAddr, usize>>,
+    per_client: Arc<Shares<IpAddr>>,
 }
 
 /// What the rules say about a request.
@@ -108,7 +107,7 @@ impl<B: Backend> Panel<B> {
             access: RwLock::new(Arc::new(access)),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             hashing: Arc::new(Semaphore::new(1)),
-            per_client: Mutex::default(),
+            per_client: Arc::default(),
         })
     }
 
@@ -171,36 +170,6 @@ fn host_without_port(host: &str) -> &str {
     }
 }
 
-/// One connection of a client; dropping it makes room for another.
-struct ClientShare<B> {
-    panel: Arc<Panel<B>>,
-    client: IpAddr,
-}
-
-impl<B> ClientShare<B> {
-    fn take(panel: &Arc<Panel<B>>, client: IpAddr) -> Option<Self> {
-        let mut clients = panel.per_client.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = clients.entry(client).or_default();
-        if *count >= MAX_PER_CLIENT && !client.is_loopback() {
-            return None;
-        }
-        *count += 1;
-        Some(Self { panel: panel.clone(), client })
-    }
-}
-
-impl<B> Drop for ClientShare<B> {
-    fn drop(&mut self) {
-        let mut clients = self.panel.per_client.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = clients.get_mut(&self.client) {
-            *count -= 1;
-            if *count == 0 {
-                clients.remove(&self.client);
-            }
-        }
-    }
-}
-
 /// Serves the panel on one address until the task is aborted.
 pub fn serve<B: Backend>(panel: Arc<Panel<B>>, address: SocketAddr) -> io::Result<JoinHandle<()>> {
     let listener = ReadyListener::open(address)?;
@@ -215,7 +184,10 @@ pub fn serve<B: Backend>(panel: Arc<Panel<B>>, address: SocketAddr) -> io::Resul
             let local = stream.local_addr().ok().map(|local| local.ip());
             let Some(here) = access.admits(client, local) else { continue };
             let Ok(slot) = panel.connections.clone().try_acquire_owned() else { continue };
-            let Some(share) = ClientShare::take(&panel, client) else { continue };
+            let share = panel.per_client.take(client);
+            if share.count > MAX_PER_CLIENT && !client.is_loopback() {
+                continue;
+            }
             let panel = panel.clone();
             tokio::spawn(async move {
                 let _ = serve_connection(panel, access, stream, client, here).await;
@@ -438,19 +410,28 @@ fn is_cross_site(headers: &HeaderMap) -> bool {
 fn query_parameter(request: &Request<()>, name: &str) -> Option<String> {
     let query = request.uri().query()?;
     let value = query.split('&').filter_map(|pair| pair.split_once('=')).find(|(key, _)| *key == name)?.1;
-    let mut bytes = Vec::with_capacity(value.len());
-    let mut rest = value.as_bytes();
-    while let Some((&first, tail)) = rest.split_first() {
-        let decoded = match (first, tail) {
-            (b'%', [high, low, ..]) => {
-                std::str::from_utf8(&[*high, *low]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+    // Forms and `URLSearchParams` write a space as `+`.
+    String::from_utf8(percent_decoded(&value.replace('+', " "))).ok()
+}
+
+/// `%40` and the like as the bytes that they stand for.
+pub fn percent_decoded(text: &str) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let digit = |at: usize| after.get(at).and_then(|d| char::from(*d).to_digit(16));
+        match (byte, digit(0), digit(1)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                rest = &after[2..];
             }
-            _ => None,
-        };
-        bytes.push(decoded.unwrap_or(if first == b'+' { b' ' } else { first }));
-        rest = if decoded.is_some() { &tail[2..] } else { tail };
+            _ => {
+                decoded.push(byte);
+                rest = after;
+            }
+        }
     }
-    String::from_utf8(bytes).ok()
+    decoded
 }
 
 /// Reads what is left of a refused request. Closing a connection with unread
@@ -475,18 +456,14 @@ async fn read<T: DeserializeOwned>(request: &Request<()>, body: &mut Incoming) -
 }
 
 fn auth_failure(error: AuthError) -> ApiFailure {
-    match error {
-        AuthError::Wrong => ApiFailure::new(401, "wrong password or token"),
-        AuthError::Locked(seconds) => {
-            ApiFailure::new(429, format!("too many attempts; try again in {seconds} seconds"))
-        }
-        AuthError::AlreadySetUp => ApiFailure::new(409, "a password is already set"),
-        AuthError::Weak => ApiFailure::new(
-            422,
-            format!("invalid password | expected: {} to 1024 characters", crate::auth::MIN_PASSWORD),
-        ),
-        AuthError::Storage(error) => ApiFailure::new(500, format!("cannot save credentials: {error}")),
-    }
+    let status = match error {
+        AuthError::Wrong => 401,
+        AuthError::Locked(_) => 429,
+        AuthError::AlreadySetUp => 409,
+        AuthError::Weak => 422,
+        AuthError::Storage(_) => 500,
+    };
+    ApiFailure::new(status, error.to_string())
 }
 
 fn session_response(

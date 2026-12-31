@@ -1,7 +1,7 @@
 //! A minimal HTTP client for the daemon on this machine. Without TLS or an
 //! async runtime, the command stays small enough for a router.
 
-use ampulex_protocol::{API_PREFIX, api::ApiError};
+use ampulex_protocol::{API_PREFIX, api::ApiError, paths::LOCAL_ACCESS};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
@@ -18,7 +18,7 @@ pub struct Client {
 impl Client {
     /// Uses the address and token that the running daemon wrote to its data directory.
     pub fn open(data: &Path) -> Result<Self, String> {
-        let path = data.join("local.json");
+        let path = data.join(LOCAL_ACCESS);
         let text = std::fs::read(&path).map_err(|error| match error.kind() {
             std::io::ErrorKind::PermissionDenied => {
                 format!(

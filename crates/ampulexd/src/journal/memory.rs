@@ -25,10 +25,15 @@ pub(super) struct Minute {
 }
 
 impl Minute {
-    pub fn count(&mut self, outcome: Outcome) {
-        self.queries += 1;
-        self.blocked += u32::from(outcome == Outcome::Blocked);
-        self.cached += u32::from(matches!(outcome, Outcome::Cached | Outcome::Stale));
+    /// Counts an answer in the slot of its minute, of which there are [`BUCKETS`].
+    pub fn count(slots: &mut [Self], minute: u64, outcome: Outcome) {
+        let slot = &mut slots[(minute % BUCKETS as u64) as usize];
+        if slot.minute != minute {
+            *slot = Self { minute, ..Self::default() };
+        }
+        slot.queries += 1;
+        slot.blocked += u32::from(outcome == Outcome::Blocked);
+        slot.cached += u32::from(matches!(outcome, Outcome::Cached | Outcome::Stale));
     }
 }
 
