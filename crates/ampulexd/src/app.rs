@@ -1,6 +1,7 @@
 //! The running daemon: owns every module and applies configuration changes.
 
 use crate::{
+    authorities::Authorities,
     certificate::{self, Encrypted},
     config_file::{self, ConfigError, ConfigFile, Document},
     fetch::{self, Lookup},
@@ -35,7 +36,7 @@ use tokio::{
     sync::{Mutex, Notify, broadcast},
     task::JoinError,
 };
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const INTERFACE_INTERVAL: Duration = Duration::from_secs(15);
 const NEIGHBOR_INTERVAL: Duration = Duration::from_secs(30);
@@ -96,6 +97,7 @@ pub struct App {
     certificate: RwLock<Certificate>,
     /// The certificate of the listeners for encrypted DNS.
     encrypted: Encrypted,
+    trusted: RwLock<Trusted>,
     /// Held by the one search of the log that runs.
     searches: Arc<Mutex<()>>,
     /// Own rules that do nothing, found when they were applied.
@@ -116,6 +118,23 @@ pub struct App {
 struct Certificate {
     acceptor: Option<TlsAcceptor>,
     written: certificate::Written,
+}
+
+/// Whom upstreams and list downloads trust.
+#[derive(Clone)]
+struct Trusted {
+    authorities: Arc<Authorities>,
+    /// For list downloads.
+    tls: TlsConnector,
+    /// Why not all of the configured files are in use.
+    problem: Option<String>,
+}
+
+impl Trusted {
+    fn new(authorities: Authorities, problem: Option<String>) -> Self {
+        let tls = fetch::tls_connector(authorities.roots());
+        Self { authorities: Arc::new(authorities), tls, problem }
+    }
 }
 
 /// What the panel accepts, on a machine with these interface addresses.
@@ -145,9 +164,9 @@ fn write<T>(lock: &RwLock<T>, value: T) {
     *lock.write().unwrap_or_else(PoisonError::into_inner) = value;
 }
 
-fn resources(config: &Config) -> Resources {
+fn resources(config: &Config, authorities: &Authorities) -> Resources {
     let bootstrap = config.dns.bootstrap.iter().filter_map(|a| a.parse::<IpAddr>().ok());
-    Resources::new(bootstrap.map(|ip| SocketAddr::new(ip, 53)).collect(), Resources::public_roots())
+    Resources::new(bootstrap.map(|ip| SocketAddr::new(ip, 53)).collect(), authorities.roots())
 }
 
 fn filter(config: &Config, compiled: Arc<DomainSet>) -> Filter {
@@ -174,6 +193,14 @@ fn rule_warnings(config: &Config) -> Arc<[String]> {
         .collect()
 }
 
+/// Says which files of `server.extra_authorities` do not load, after what
+/// happens `instead`.
+fn authority_problem(issues: &[ConfigIssue], instead: &str) -> Option<String> {
+    let errors: Vec<_> = issues.iter().map(|issue| issue.message.as_str()).collect();
+    (!errors.is_empty())
+        .then(|| format!("{instead} some of your certificate authorities: {}", errors.join("; ")))
+}
+
 /// A configuration that is ready to be applied.
 struct Prepared {
     new: Arc<Document>,
@@ -182,6 +209,7 @@ struct Prepared {
     /// Why the panel's certificate is the one from before.
     panel_error: Option<String>,
     encrypted: certificate::Prepared,
+    trusted: Trusted,
     filter: Filter,
     ignored_rules: Arc<[String]>,
 }
@@ -211,9 +239,14 @@ impl App {
         let has_disk = !files::is_in_memory(paths.cache());
         let lists = Lists::open(paths.cache().join("lists"), has_disk)
             .map_err(|e| format!("cannot open the list directory: {e}"))?;
+        let (authorities, issues) = Authorities::load(&config.server.extra_authorities);
+        let trusted = Trusted::new(authorities, authority_problem(&issues, "Works without"));
+        if let Some(problem) = &trusted.problem {
+            eprintln!("ampulexd: {problem}");
+        }
         let resolver = Resolver::new(
             config,
-            &resources(config),
+            &resources(config, &trusted.authorities),
             filter(config, lists.open_compiled()),
             journal.clone(),
         )?;
@@ -230,6 +263,7 @@ impl App {
             panel_problem: RwLock::default(),
             certificate: RwLock::default(),
             encrypted: Encrypted::default(),
+            trusted: RwLock::new(trusted),
             searches: Arc::default(),
             ignored_rules,
             resolver,
@@ -337,6 +371,50 @@ impl App {
         true
     }
 
+    /// The authorities of `config`. While the setting stays the same, files that
+    /// do not load any more do not stop a change: those in use stay.
+    fn trusted_by(&self, old: &Config, config: &Config) -> Result<Trusted, Vec<ConfigIssue>> {
+        let paths = &config.server.extra_authorities;
+        let (authorities, issues) = Authorities::load(paths);
+        if issues.is_empty() {
+            return Ok(Trusted::new(authorities, None));
+        }
+        if *paths != old.server.extra_authorities {
+            return Err(issues);
+        }
+        let current = read(&self.trusted);
+        let problem = current.problem.or_else(|| authority_problem(&issues, "Keeps the previous version of"));
+        Ok(Trusted { problem, ..current })
+    }
+
+    /// Lets list downloads use these authorities. The resolver has them already.
+    fn trust(&self, trusted: Trusted) {
+        let old = read(&self.trusted);
+        if trusted.problem.is_some() && trusted.problem != old.problem {
+            eprintln!("ampulexd: {}", trusted.problem.as_deref().unwrap_or_default());
+        }
+        let is_new = trusted.authorities != old.authorities;
+        write(&self.trusted, trusted);
+        if is_new {
+            self.lists.retry_failed();
+        }
+    }
+
+    /// Takes authorities whose files changed on disk or were missing before.
+    /// Call it with the services locked, so that no change comes in between.
+    async fn reload_authorities(self: &Arc<Self>, config: &Arc<Config>) {
+        let (app, same) = (self.clone(), config.clone());
+        let loaded = tokio::task::spawn_blocking(move || app.trusted_by(&same, &same)).await;
+        let Ok(Ok(trusted)) = loaded else { return };
+        if trusted.authorities != read(&self.trusted).authorities {
+            let resources = resources(config, &trusted.authorities);
+            if let Err(error) = self.resolver.configure(config, &resources) {
+                return eprintln!("ampulexd: cannot use the new authorities: {error}");
+            }
+        }
+        self.trust(trusted);
+    }
+
     /// Binds listeners for `config` and returns the services left without any address.
     async fn bind(&self, services: &mut Services, config: &Config) -> Result<Vec<Unbound>, String> {
         let addresses =
@@ -416,12 +494,23 @@ impl App {
             tokio::task::spawn_blocking(move || app.prepare(&old.config, change(&old)?))
         };
         let prepared = prepared.await.map_err(|error| ApiFailure::new(500, error.to_string()))??;
-        let Prepared { new, access_rules, certificate, panel_error, encrypted, filter, ignored_rules } =
-            prepared;
+        let Prepared {
+            new,
+            access_rules,
+            certificate,
+            panel_error,
+            encrypted,
+            trusted,
+            filter,
+            ignored_rules,
+        } = prepared;
         let config = &*new.config;
-        let is_new_resolver = changes_resolver(&old.config, config);
+        let old_trusted = read(&self.trusted);
+        let has_new_authorities = trusted.authorities != old_trusted.authorities;
+        let is_new_resolver = has_new_authorities || changes_resolver(&old.config, config);
         if is_new_resolver {
-            self.resolver.configure(config, &resources(config)).map_err(|e| ApiFailure::new(422, e))?;
+            let resources = resources(config, &trusted.authorities);
+            self.resolver.configure(config, &resources).map_err(|e| ApiFailure::new(422, e))?;
         }
         let unbound_before = read(&self.unbound);
         let bound = self.bind(&mut services, config).await.map(|unbound| {
@@ -449,7 +538,8 @@ impl App {
         };
         if let Err(error) = result {
             let config = &*old.config;
-            if is_new_resolver && let Err(error) = self.resolver.configure(config, &resources(config)) {
+            let resources = || resources(config, &old_trusted.authorities);
+            if is_new_resolver && let Err(error) = self.resolver.configure(config, &resources()) {
                 eprintln!("ampulexd: cannot restore the previous upstreams: {error}");
             }
             if let Err(error) = self.bind(&mut services, config).await {
@@ -471,6 +561,7 @@ impl App {
             write(&self.panel_problem, problem);
         }
         self.encrypted.take(encrypted);
+        self.trust(trusted);
         // Policy and rules change together.
         self.resolver.set_filter(filter);
         self.slots.set_limit(config.limits.tcp_connections);
@@ -482,6 +573,7 @@ impl App {
         // Nothing else tells the one who saves that a certificate did not load.
         warnings.extend(read(&self.panel_problem));
         warnings.extend(self.encrypted.problem());
+        warnings.extend(read(&self.trusted).problem);
         write(&self.ignored_rules, ignored_rules);
         write(&self.document, new);
         self.configured.notify_waiters();
@@ -507,10 +599,20 @@ impl App {
         let encrypted = self.encrypted.prepare(old, config, &self.paths.data).map_err(|message| {
             ApiFailure::invalid_config(vec![ConfigIssue { path: "dns.encrypted.cert".into(), message }])
         })?;
+        let trusted = self.trusted_by(old, config).map_err(ApiFailure::invalid_config)?;
         let filter = filter(config, self.resolver.filter().rules.compiled().clone());
         let ignored_rules = rule_warnings(config);
         let new = Arc::new(document);
-        Ok(Prepared { new, access_rules, certificate, panel_error, encrypted, filter, ignored_rules })
+        Ok(Prepared {
+            new,
+            access_rules,
+            certificate,
+            panel_error,
+            encrypted,
+            trusted,
+            filter,
+            ignored_rules,
+        })
     }
 
     fn listener_warnings(&self) -> Vec<String> {
@@ -565,12 +667,13 @@ impl App {
                 let mut is_renewed = false;
                 if certificate_checked.elapsed() >= CERTIFICATE_INTERVAL {
                     certificate_checked = Instant::now();
-                    let (app, config) = (app.clone(), config.clone());
+                    let (this, settings) = (app.clone(), config.clone());
                     let check = tokio::task::spawn_blocking(move || {
-                        app.encrypted.renew(&config, &app.paths.data);
-                        app.reload_certificate(&config)
+                        this.encrypted.renew(&settings, &this.paths.data);
+                        this.reload_certificate(&settings)
                     });
                     is_renewed = check.await.unwrap_or(false);
+                    app.reload_authorities(&config).await;
                 }
                 // Binding tells DNS about new networks; the panel needs them too.
                 if (follows || is_renewed)
@@ -629,13 +732,12 @@ impl App {
 
         let app = self.clone();
         tokio::spawn(async move {
-            let tls = fetch::tls_connector();
             let lookup = ResolverLookup(app.resolver.clone());
             let compile = |config: Arc<Config>| {
                 let app = app.clone();
                 async move { app.compile_lists(&config).await }
             };
-            app.lists.keep_current(&lookup, &tls, || app.settings(), compile).await;
+            app.lists.keep_current(&lookup, || read(&app.trusted).tls, || app.settings(), compile).await;
         });
     }
 
@@ -691,6 +793,7 @@ impl App {
         let mut warnings = self.listener_warnings();
         warnings.extend(read(&self.panel_problem));
         warnings.extend(self.encrypted.problem());
+        warnings.extend(read(&self.trusted).problem);
         warnings.extend(self.lists.warnings(config));
         warnings.extend(self.proxy.warnings(config));
         warnings.extend(read(&self.ignored_rules).iter().cloned());
@@ -880,7 +983,7 @@ impl Backend for App {
 
     async fn test_upstream(&self, test: UpstreamTest) -> UpstreamTestResult {
         let detail = UpstreamDetail { url: test.url, addresses: test.addresses, weight: 1 };
-        match upstream::test(&detail, &resources(&self.settings())).await {
+        match upstream::test(&detail, &resources(&self.settings(), &read(&self.trusted).authorities)).await {
             Ok(latency) => {
                 UpstreamTestResult { ok: true, latency_us: latency.as_micros() as u32, error: None }
             }

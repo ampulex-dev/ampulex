@@ -57,6 +57,9 @@ minimal OpenWrt build, configurable limits, and an enrollment page served by Amp
   that listen only locally.
 - **Invalid origin certificates**: Ampulex connects to the origin first. If the certificate is not valid, it passes the
   connection through, and the browser shows the original error.
+- **Own certificate authorities** (`server.extra_authorities`) count for upstreams and list downloads, not for sites behind
+  the proxy. There, every inspected device would accept them through Ampulex's CA, also one that never installed them. They
+  only add to the public ones, and nothing turns the check of certificates off.
 - **TLS sessions with origins** are kept in memory for the 128 hosts used last, with 256 tickets for all of them together.
   All inspected devices share them, so a site can tell by a ticket that two connections come through the same proxy, even
   if they belong to two devices. The common public address shows the same in most homes, and a store for each device would

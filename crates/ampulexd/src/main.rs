@@ -1,6 +1,7 @@
 //! `ampulexd`: the Ampulex daemon.
 
 mod app;
+mod authorities;
 mod certificate;
 mod config_file;
 mod fetch;

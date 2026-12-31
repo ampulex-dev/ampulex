@@ -479,6 +479,7 @@
           "server": {
             "$ref": "#/components/schemas/ServerConfig",
             "default": {
+              "extra_authorities": [],
               "name": "Ampulex",
               "workers": 0
             }
@@ -1943,6 +1944,14 @@
       "ServerConfig": {
         "additionalProperties": false,
         "properties": {
+          "extra_authorities": {
+            "default": [],
+            "description": "PEM files with certificate authorities that encrypted upstreams and\nlist downloads accept in addition to the public ones.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "name": {
             "default": "Ampulex",
             "description": "Name shown in the panel and on the enrollment page.",

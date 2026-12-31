@@ -310,6 +310,13 @@ impl Lists {
         self.wake.notify_one();
     }
 
+    /// Tells the update task to try failed lists again without the usual pause,
+    /// because the reason may be gone.
+    pub fn retry_failed(&self) {
+        self.state().index.lists.values_mut().for_each(|meta| meta.retry_at = 0);
+        self.wake.notify_one();
+    }
+
     pub fn status(&self, config: &Config) -> Vec<ListStatus> {
         let state = self.state();
         let status = |list: &ListConfig| {
@@ -767,7 +774,7 @@ impl Lists {
     pub async fn keep_current<F: Future<Output = ()>>(
         &self,
         lookup: &impl Lookup,
-        tls: &TlsConnector,
+        tls: impl Fn() -> TlsConnector,
         settings: impl Fn() -> Arc<Config>,
         compile: impl Fn(Arc<Config>) -> F,
     ) {
@@ -781,7 +788,7 @@ impl Lists {
             let requested = self.take_requests();
             let config = settings();
             for lists in self.due_groups(&config, &requested) {
-                self.update(lists, &config, lookup, tls).await;
+                self.update(lists, &config, lookup, &tls()).await;
                 compile(config.clone()).await;
             }
             is_woken = self.wait(&config).await;
@@ -895,7 +902,7 @@ mod tests {
                 lists: Lists::open(directory.join("data"), true).unwrap(),
                 directory,
                 config,
-                tls: fetch::tls_connector(),
+                tls: fetch::tls_connector(ampulex_dns::Resources::public_roots()),
             }
         }
 
@@ -935,7 +942,8 @@ mod tests {
             compiled.set(compiled.get() + 1);
             std::future::ready(())
         };
-        let running = fixture.lists.keep_current(&NoLookup, &fixture.tls, || settings.clone(), compile);
+        let running =
+            fixture.lists.keep_current(&NoLookup, || fixture.tls.clone(), || settings.clone(), compile);
         let checks = async {
             // Paused time passes only while nothing works.
             let pass = |hours: u64| tokio::time::sleep(Duration::from_secs(hours * 3600 + 1));
@@ -1736,7 +1744,7 @@ mod tests {
             std::future::ready(())
         };
         let current = || settings.borrow().clone();
-        let running = fixture.lists.keep_current(&NoLookup, &fixture.tls, current, compile);
+        let running = fixture.lists.keep_current(&NoLookup, || fixture.tls.clone(), current, compile);
         tokio::select! {
             () = running => {}
             () = tokio::time::sleep(Duration::from_secs(10)) => {}

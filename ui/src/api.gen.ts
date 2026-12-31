@@ -485,6 +485,8 @@ export interface SeenDevice {
 }
 
 export interface ServerConfig {
+  /** PEM files with certificate authorities that encrypted upstreams and list downloads accept in addition to the public ones. */
+  extra_authorities: string[];
   /** Name shown in the panel and on the enrollment page. */
   name: string;
   /** Worker threads; 0 means one, which is enough for a home network. */

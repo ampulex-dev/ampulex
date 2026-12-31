@@ -17,6 +17,7 @@ You only need to write what differs from the defaults.
 [server]
 name = "Ampulex"
 workers = 0
+extra_authorities = []
 
 [dns]
 bind = ["loopback", "lan"]
@@ -194,6 +195,21 @@ next. The default `reserve` pool has an IPv4 and an IPv6 address for each server
 The `fallback` pool gets a query when no upstream of the first pool answers within half of `dns.timeout_ms`. After several
 failures, queries go to the fallback at once until the first pool works again. Ampulex tests an upstream with a question
 about the root of the DNS. Outside the first pool, any reply to it counts, because servers for single zones refuse it.
+
+**`server.extra_authorities`** names PEM files with certificate authorities of your own, for encrypted upstreams and lists
+on servers at home:
+
+```toml
+[server]
+extra_authorities = ["/etc/ampulex/home-ca.pem"]
+```
+
+They count in addition to the public authorities, and a certificate still needs the right name and must not have expired.
+The user `ampulex` must be able to read the files, up to 16 of at most 1 MiB each; under the systemd unit they cannot be below
+`/home`. A file that cannot be used is refused when you change the setting. If one stops loading later, those in use
+stay until a restart. A start leaves it out, so that DNS works, and the panel names it. Changed files are read
+again within an hour, or at once with `ampulex reload`. This is not for sites that inspected devices visit: one with a
+private certificate is passed through, and the browser checks it.
 
 **Routes** send domains to another pool. With `fallback = "none"`, these names never leave that pool, even when it is down:
 
