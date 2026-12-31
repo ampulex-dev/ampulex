@@ -153,18 +153,18 @@ fn is_served_according_to_files(port: u16, uid: u32) -> bool {
 }
 
 fn nft(script: &str) -> io::Result<()> {
-    let mut child = Command::new("nft")
-        .args(["-f", "-"])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(script.as_bytes())?;
-    }
+    run_with(Command::new("nft").args(["-f", "-"]), script)
+}
+
+/// Runs a program that reads `script`.
+fn run_with(program: &mut Command, script: &str) -> io::Result<()> {
+    let mut child = program.stdin(Stdio::piped()).stderr(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+    // A program that ends early breaks the pipe. It says why, and without
+    // waiting for it, it would stay behind as a zombie.
+    let written = child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(script.as_bytes()));
     let output = child.wait_with_output()?;
     if output.status.success() {
-        return Ok(());
+        return written;
     }
     let error = String::from_utf8_lossy(&output.stderr);
     Err(io::Error::other(error.lines().next().unwrap_or("nft failed").to_owned()))
@@ -332,6 +332,20 @@ mod tests {
             }
             assert_eq!(firewall.has_no_socket_diagnosis, has_no_socket_diagnosis);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_that_ends_early_tells_its_reason_and_is_gone() {
+        // More than a pipe holds, so writing it fails.
+        let script = "x".repeat(1 << 20);
+        let mut program = Command::new("sh");
+        program.args(["-c", "exec <&-; echo \"Error: $$\" >&2; exit 1"]);
+        let error = run_with(&mut program, &script).unwrap_err().to_string();
+        let pid = error.strip_prefix("Error: ");
+        let pid = pid.unwrap_or_else(|| panic!("{error} | expected: what the program wrote"));
+        let left = std::path::Path::new("/proc").join(pid);
+        assert!(!left.exists(), "{} | expected: nothing is left of the program", left.display());
     }
 
     /// The set of active interfaces, as `nft` shows it.
