@@ -210,6 +210,8 @@ pub struct Upstreams {
     timeout: Duration,
     /// A reload keeps the health and the connections of unchanged upstreams.
     known: HashMap<Identity, Arc<Upstream>>,
+    /// The authorities that they trust.
+    roots: Arc<rustls::RootCertStore>,
 }
 
 /// URL, pinned addresses, and the bootstrap servers if they find the address.
@@ -258,6 +260,9 @@ enum PoolResult {
 impl Upstreams {
     /// Builds the pools of a configuration, reusing upstreams of `previous`.
     pub fn new(config: &DnsConfig, resources: &Resources, previous: Option<&Self>) -> Result<Self, String> {
+        // Their TLS settings hold the authorities, and open connections were
+        // checked with those.
+        let previous = previous.filter(|previous| previous.roots.roots == resources.roots.roots);
         let mut known = HashMap::new();
         let mut build = |detail: &UpstreamDetail| -> Result<Arc<Upstream>, String> {
             let is_address = |url: UpstreamUrl| url.host.parse::<IpAddr>().is_ok();
@@ -289,7 +294,8 @@ impl Upstreams {
                 last_used: AtomicU64::new(0),
             });
         }
-        let upstreams = Self { pools, timeout: Duration::from_millis(config.timeout_ms.into()), known };
+        let timeout = Duration::from_millis(config.timeout_ms.into());
+        let upstreams = Self { pools, timeout, known, roots: resources.roots.clone() };
         upstreams.mark_main();
         Ok(upstreams)
     }
@@ -755,8 +761,12 @@ pub(crate) mod testing {
             fallback: *fallback,
             last_used: AtomicU64::new(0),
         });
-        let upstreams =
-            Upstreams { pools: pools.collect(), timeout: Duration::from_secs(5), known: HashMap::new() };
+        let upstreams = Upstreams {
+            pools: pools.collect(),
+            timeout: Duration::from_secs(5),
+            known: HashMap::new(),
+            roots: rustls::RootCertStore::empty().into(),
+        };
         upstreams.mark_main();
         upstreams
     }

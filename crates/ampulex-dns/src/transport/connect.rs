@@ -32,6 +32,8 @@ const REFRESH_AGAIN_AFTER: Duration = Duration::from_secs(300);
 pub struct Resources {
     pub bootstrap: Arc<[SocketAddr]>,
     pub tls: Arc<ClientConfig>,
+    /// The authorities that `tls` and `quic` trust.
+    pub roots: Arc<RootCertStore>,
     /// QUIC needs TLS 1.3 only, so it has its own configuration.
     #[cfg(feature = "quic")]
     pub quic: quinn::ClientConfig,
@@ -44,7 +46,8 @@ impl Resources {
             bootstrap: bootstrap.into(),
             #[cfg(feature = "quic")]
             quic: super::quic::client_config(roots.clone()),
-            tls: Arc::new(client_tls(roots, &[])),
+            tls: Arc::new(client_tls(roots.clone(), &[])),
+            roots,
         }
     }
 

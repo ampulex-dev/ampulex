@@ -32,6 +32,9 @@ pub const DEFAULT_POLICY: &str = "default";
 /// Attribution stores the lists of a domain as bits of a 64-bit mask.
 pub const MAX_LISTS: usize = 64;
 
+/// Files in `server.extra_authorities`.
+pub const MAX_AUTHORITY_FILES: usize = 16;
+
 pub const MIN_DNS_CACHE: ByteSize = ByteSize::kib(256);
 pub const MIN_LISTS: ByteSize = ByteSize::mib(1);
 pub const MIN_LIST_DOWNLOAD: ByteSize = ByteSize::kib(256);
@@ -65,6 +68,9 @@ config_types! {
         pub name: String,
         /// Worker threads; 0 means one, which is enough for a home network.
         pub workers: u8,
+        /// PEM files with certificate authorities that encrypted upstreams and
+        /// list downloads accept in addition to the public ones.
+        pub extra_authorities: Vec<String>,
     }
 
     #[serde(default)]
@@ -419,7 +425,7 @@ fn strings<const N: usize>(items: [&str; N]) -> Vec<String> {
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self { name: "Ampulex".into(), workers: 0 }
+        Self { name: "Ampulex".into(), workers: 0, extra_authorities: Vec::new() }
     }
 }
 
@@ -791,6 +797,20 @@ impl Config {
         self.validate_filter(i);
         self.validate_limits(i);
         self.validate_devices(i);
+
+        let authorities = &self.server.extra_authorities;
+        if authorities.len() > MAX_AUTHORITY_FILES {
+            i.add(
+                "server.extra_authorities",
+                format!("invalid count: {} | expected: at most {MAX_AUTHORITY_FILES}", authorities.len()),
+            );
+        }
+        i.check_each("server.extra_authorities", authorities, |path| {
+            let is_absolute = std::path::Path::new(path).is_absolute();
+            is_absolute
+                .then_some(())
+                .ok_or_else(|| format!("invalid location: {path:?} | expected: an absolute path"))
+        });
 
         for (path, section, enabled) in [
             ("dns", &self.dns.bind, true),
@@ -1314,6 +1334,23 @@ mod tests {
         config.dns.rate_limit_exempt =
             ["10.0.0.2", "fd00::/64", "any", "router.lan"].map(String::from).into();
         assert_eq!(issue_paths(&config), ["dns.rate_limit_exempt.2", "dns.rate_limit_exempt.3"]);
+    }
+
+    #[test]
+    fn authority_files_have_a_limit_and_absolute_paths() {
+        let file = if cfg!(windows) { r"C:\ca.pem" } else { "/ca.pem" }.to_owned();
+        for (paths, expected) in [
+            (vec![file.clone(); MAX_AUTHORITY_FILES], &[][..]),
+            (vec![file.clone(); MAX_AUTHORITY_FILES + 1], &["server.extra_authorities"]),
+            (
+                vec![file, "ca.pem".into(), String::new()],
+                &["server.extra_authorities.1", "server.extra_authorities.2"],
+            ),
+        ] {
+            let mut config = Config::default();
+            config.server.extra_authorities = paths;
+            assert_eq!(issue_paths(&config), expected, "{:?}", config.server.extra_authorities);
+        }
     }
 
     #[test]

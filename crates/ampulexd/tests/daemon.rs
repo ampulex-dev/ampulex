@@ -1261,3 +1261,139 @@ mod proxy {
         }
     }
 }
+
+/// A certificate authority at home and the servers with its certificates.
+struct HomeAuthority {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    pem: String,
+}
+
+impl HomeAuthority {
+    fn new() -> Self {
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
+        Self { issuer: rcgen::Issuer::new(params, key), pem }
+    }
+
+    /// Serves TLS as `name` on a new port, each connection on its own thread.
+    fn serve(&self, name: &str, handle: impl Fn(&mut dyn ReadWrite) + Send + Sync + 'static) -> u16 {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        let certificate = params.signed_by(&key, &self.issuer).unwrap().der().clone();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key.serialize_der().try_into().unwrap())
+            .unwrap();
+        let (config, handle) = (Arc::new(config), Arc::new(handle));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let (config, handle) = (config.clone(), handle.clone());
+                std::thread::spawn(move || {
+                    let server = rustls::ServerConnection::new(config).unwrap();
+                    handle(&mut rustls::StreamOwned::new(server, socket));
+                });
+            }
+        });
+        port
+    }
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+/// Answers each query over TLS with 192.0.2.2 until the client leaves.
+fn answer_queries(stream: &mut dyn ReadWrite) {
+    let mut length = [0; 2];
+    while stream.read_exact(&mut length).is_ok() {
+        let mut request = vec![0; usize::from(u16::from_be_bytes(length))];
+        stream.read_exact(&mut request).unwrap();
+        let query = Query::parse(&request).unwrap();
+        let mut reply = Vec::new();
+        let address = [IpAddr::from([192, 0, 2, 2])];
+        write_local(&mut reply, &request, &query, 0, LocalData::Addresses(&address), 300, 1232);
+        stream.write_all(&(reply.len() as u16).to_be_bytes()).unwrap();
+        stream.write_all(&reply).unwrap();
+        stream.flush().unwrap();
+    }
+}
+
+/// Answers a request with a list that blocks `home-ads.example`.
+fn send_list(stream: &mut dyn ReadWrite) {
+    let (mut head, mut byte) = (Vec::new(), [0]);
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read_exact(&mut byte).is_err() {
+            return;
+        }
+        head.push(byte[0]);
+    }
+    let list = "||home-ads.example^\n";
+    let reply =
+        format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{list}", list.len());
+    let _ = stream.write_all(reply.as_bytes()).and_then(|()| stream.flush());
+}
+
+#[test]
+fn own_authorities_are_trusted_without_a_restart() {
+    let plain = FakeUpstream::start();
+    let mut daemon = Daemon::start(&plain, "");
+    let home = HomeAuthority::new();
+    let (dns_port, list_port) =
+        (home.serve("dns.home.example", answer_queries), home.serve("lists.home.example", send_list));
+    let reply = save(&daemon, daemon.panel, |c| {
+        c["dns"]["pool"][0]["upstreams"] =
+            json!([{ "url": format!("tls://dns.home.example:{dns_port}"), "addresses": ["127.0.0.1"] }]);
+        c["dns"]["record"] = json!([{ "name": "lists.home.example", "value": "127.0.0.1" }]);
+        let list = json!({ "id": "home", "url": format!("https://lists.home.example:{list_port}/ads") });
+        c["filter"]["list"].as_array_mut().unwrap().push(list);
+    });
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let list_error = |d: &Daemon| d.api("GET", "/lists", None).json()[1]["error"].to_string();
+    daemon.wait("the first download to fail", |d| list_error(d).contains("UnknownIssuer"));
+    assert_eq!(daemon.resolve("example.com"), "code 2", "an upstream of an unknown authority");
+
+    let file = daemon.directory.join("home-ca.pem");
+    let trust = |daemon: &Daemon| {
+        save(daemon, daemon.panel, |c| c["server"]["extra_authorities"] = json!([file.display().to_string()]))
+    };
+    let refused = trust(&daemon);
+    let path = &refused.json()["issues"][0]["path"];
+    assert_eq!((refused.status, path), (422, &json!("server.extra_authorities.0")), "a missing file");
+    fs::write(&file, &home.pem).unwrap();
+    let reply = trust(&daemon);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(daemon.resolve("example.com"), "192.0.2.2");
+    daemon.wait("the list from home", |d| d.resolve("home-ads.example") == "0.0.0.0");
+
+    // The name still has to fit.
+    let other = json!({ "url": format!("tls://other.example:{dns_port}"), "addresses": ["127.0.0.1"] });
+    let test = daemon.api("POST", "/upstreams/test", Some(&other));
+    assert!(test.body.contains("not valid for name"), "{} | expected: an error about the name", test.body);
+
+    // The file is gone: what is in use stays, until a start cannot read it.
+    fs::remove_file(&file).unwrap();
+    let warnings = |reply: &Reply| reply.json()["warnings"].to_string();
+    let reply = save(&daemon, daemon.panel, |c| c["dns"]["block_ipv6"] = json!(true));
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(warnings(&reply).contains("home-ca.pem"), "{}", reply.body);
+    assert_eq!(daemon.resolve("two.example.com"), "192.0.2.2");
+    daemon.kill();
+    daemon.start_again();
+    assert_eq!(daemon.resolve("three.example.com"), "code 2");
+    assert_eq!(daemon.resolve("lists.home.example"), "127.0.0.1", "what needs no upstream");
+    let status = daemon.api("GET", "/status", None);
+    assert!(warnings(&status).contains("home-ca.pem"), "{}", status.body);
+
+    // A reload takes the file once it is back.
+    fs::write(&file, &home.pem).unwrap();
+    assert_eq!(daemon.api("POST", "/config/reload", None).status, 200);
+    assert_eq!(daemon.resolve("four.example.com"), "192.0.2.2");
+    let status = daemon.api("GET", "/status", None);
+    assert!(!warnings(&status).contains("home-ca.pem"), "{}", status.body);
+}

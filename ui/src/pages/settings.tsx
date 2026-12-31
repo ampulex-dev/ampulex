@@ -105,6 +105,18 @@ export function Settings() {
         />
       </Card>
 
+      <Card
+        title="Certificate authorities"
+        help="For encrypted upstreams and lists on servers whose certificate comes from your own authority."
+      >
+        <Lines
+          path="server.extra_authorities"
+          label="Files with your authorities"
+          placeholder="/etc/ampulex/home-ca.pem"
+          help="PEM files on this server, trusted in addition to the public authorities. The daemon has to be able to read them."
+        />
+      </Card>
+
       <Password />
       <Tokens />
       <Raw />

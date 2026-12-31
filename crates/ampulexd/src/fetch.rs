@@ -13,6 +13,7 @@ use hyper::{
     client::conn::http1,
 };
 use hyper_util::rt::TokioIo;
+use rustls::RootCertStore;
 use std::{
     fmt::Display,
     io::{self, Read},
@@ -292,9 +293,8 @@ async fn save(
     Ok((validators, stored))
 }
 
-pub fn tls_connector() -> TlsConnector {
-    let roots = Arc::new(ampulex_dns::Resources::public_roots());
-    TlsConnector::from(Arc::new(ampulex_dns::transport::client_tls(roots, &[b"http/1.1"])))
+pub fn tls_connector(roots: RootCertStore) -> TlsConnector {
+    TlsConnector::from(Arc::new(ampulex_dns::transport::client_tls(Arc::new(roots), &[b"http/1.1"])))
 }
 
 #[cfg(test)]
@@ -309,6 +309,10 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    fn public_tls() -> TlsConnector {
+        tls_connector(ampulex_dns::Resources::public_roots())
+    }
 
     struct LoopbackLookup;
     impl Lookup for LoopbackLookup {
@@ -356,7 +360,7 @@ mod tests {
             std::env::temp_dir().join(format!("ampulex-fetch-{port}{}.gz", path.replace(['/', '?'], "-")));
         let url = format!("http://list.example:{port}{path}");
         let limits = Limits { text, file: u64::MAX };
-        let result = fetch(&LoopbackLookup, &tls_connector(), &url, &validators, limits, &file).await;
+        let result = fetch(&LoopbackLookup, &public_tls(), &url, &validators, limits, &file).await;
         let mut content = String::new();
         let _ = crate::store::open(&file).and_then(|mut list| list.read_to_string(&mut content));
         let _ = std::fs::remove_file(file);
@@ -473,7 +477,7 @@ mod tests {
         let url = format!("http://ana:p%40ss@list.example:{port}/private/old");
         let limits = Limits { text: 100, file: u64::MAX };
         let none = Validators::default();
-        let result = fetch(&LoopbackLookup, &tls_connector(), &url, &none, limits, &file).await;
+        let result = fetch(&LoopbackLookup, &public_tls(), &url, &none, limits, &file).await;
         let _ = std::fs::remove_file(file);
         assert!(matches!(result, Ok(Some(_))), "{result:?}");
     }
