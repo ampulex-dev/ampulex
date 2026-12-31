@@ -8,6 +8,7 @@ mod exchange;
 mod hello;
 #[cfg(fuzzing)]
 pub mod hello;
+mod in_use;
 pub mod ipc;
 mod link;
 mod origin;
@@ -18,9 +19,9 @@ mod sessions;
 mod state;
 mod upkeep;
 
-use ampulex_ca::Authority;
 use ampulex_platform::listen::{BindFailure, Listeners, ReadyListener};
 use aws_lc_rs::hmac;
+use in_use::AuthorityInUse;
 use ipc::{Bootstrap, Report, Settings, ToCore, ToProxy};
 use link::Link;
 use rules::RuleLoader;
@@ -38,23 +39,6 @@ pub const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// How long after a failure to listen the next try comes, as for the core's own
 /// listeners. Another program may give up the port, or an address may appear.
 pub const LISTEN_RETRY: Duration = Duration::from_secs(15);
-
-impl Shared {
-    fn renew_intermediate(&self) {
-        let name = self.settings.load().name.clone();
-        match Authority::open(&self.ca_directory, &name) {
-            // One that could not be renewed comes here every minute.
-            Ok(authority) if authority.is_same_intermediate(&self.authority.load()) => {}
-            Ok(authority) => {
-                if let Some(problem) = authority.problem() {
-                    eprintln!("ampulexd: {problem}");
-                }
-                self.authority.store(Arc::new(authority));
-            }
-            Err(error) => eprintln!("ampulexd: cannot renew the intermediate certificate: {error}"),
-        }
-    }
-}
 
 /// Listeners of the proxy process.
 #[derive(Default)]
@@ -170,7 +154,9 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
     let (link, mut incoming) = Link::connect(bootstrap.port, bootstrap.token)
         .await
         .map_err(|e| format!("cannot reach the core: {e}"))?;
-    let authority = match Authority::open(&ca_directory, &bootstrap.name) {
+    // A directory of its own, so that cleaning up never touches the CA.
+    let saved_rules = SavedRules::new(ca_directory.join("url-rules"));
+    let authority = match AuthorityInUse::open(ca_directory, &bootstrap.name) {
         Ok(authority) => authority,
         Err(error) => {
             // The panel should show the reason, so the core has to get it first.
@@ -190,10 +176,8 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
         settings: arc_swap::ArcSwap::from_pointee(settings),
         link: link.clone(),
         engines: Default::default(),
-        authority: arc_swap::ArcSwap::from_pointee(authority),
-        // A directory of its own, so that cleaning up never touches the CA.
-        saved_rules: SavedRules::new(ca_directory.join("url-rules")),
-        ca_directory,
+        authority,
+        saved_rules,
         origin_tls: state::origin_tls(roots, origin_sessions.clone()),
         origin_sessions,
         path_key: hmac::Key::new(hmac::HMAC_SHA256, state::random_token().as_bytes()),
@@ -218,7 +202,7 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
             // may run for longer than that. A clock that was ahead can be set
             // right at any time.
             if count % 60 == 59 && reporter.authority.load().needs_renewal() {
-                reporter.renew_intermediate();
+                reporter.authority.renew(&reporter.settings.load().name);
             }
             upkeep.step(&reporter);
             tokio::time::sleep(REPORT_INTERVAL).await;
@@ -254,12 +238,9 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
             ToProxy::DropList { generation } => rules.finish_list(generation, None),
             ToProxy::RotateCa => {
                 let name = shared.settings.load().name.clone();
-                match Authority::rotate(&shared.ca_directory, &name) {
-                    Ok(authority) => shared.authority.store(Arc::new(authority)),
-                    // Whoever asked waits for the new certificate or for this.
-                    Err(error) => {
-                        let _ = link.send(ToCore::CaNotReplaced(error)).await;
-                    }
+                // Whoever asked waits for the new certificate or for this.
+                if let Err(error) = shared.authority.replace(&name) {
+                    let _ = link.send(ToCore::CaNotReplaced(error)).await;
                 }
             }
         }

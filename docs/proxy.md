@@ -36,8 +36,12 @@ Each installation creates its own root certificate (10 years), an intermediate (
 and leaves for single hosts (14 days, in memory). The keys are in `/var/lib/ampulex-proxy`, which only the proxy's user can
 enter.
 
-If a new intermediate cannot be made, for example because the root key cannot be read or the disk is full, the current
-one stays in use while it is valid, the panel says why, and Ampulex tries again every minute.
+If a new intermediate cannot be made, for example because the root key cannot be read, is the key of another CA or the
+disk is full, the current one stays in use while it is valid, the panel says why, and Ampulex tries again every minute.
+
+Intermediate files that do not fit each other or the root, for example after a partial restore, are replaced by a new
+intermediate. When the root key is offline, the proxy does not start, and the panel names the file to put back. The same
+holds for a lost root certificate: Ampulex does not create a new root in its place.
 
 A certificate made while the server's clock was ahead is not valid until that time comes. Ampulex replaces such an
 intermediate itself. It never replaces the root, because devices trust it: the panel says that the root is not valid, and
@@ -50,7 +54,11 @@ you decide whether to replace the CA.
   sudo ampulexd remove-ca-key
   ```
 
-  When the panel shows that the intermediate is about to expire, put it back, readable by the proxy's user only:
+  `export-ca-key` and `remove-ca-key` work on the CA of this installation. When both `/var/lib/ampulex-proxy` and
+  `/var/lib/ampulex/proxy` hold one, for example after the proxy's user was added later, they stop: name the directory
+  that the daemon uses with `--proxy-data`.
+
+  From 45 days before the intermediate ends, the panel says so. Then put the key back, readable by the proxy's user only:
 
   ```sh
   sudo install -o ampulex-proxy -g ampulex-proxy -m 600 ampulex-root-key.pem /var/lib/ampulex-proxy/root-key.pem

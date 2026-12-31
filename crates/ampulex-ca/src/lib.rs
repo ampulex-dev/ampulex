@@ -104,12 +104,38 @@ fn certifies(certificate: &[u8], key: &KeyPair) -> bool {
         .is_ok_and(|(_, parsed)| *parsed.public_key().subject_public_key.data == *key.public_key_raw())
 }
 
-fn read_intermediate(directory: &Path) -> Result<(CertificateDer<'static>, Validity, KeyPair), CaError> {
-    let (certificate, validity) = read_certificate(&directory.join(INTERMEDIATE_CERT))
-        .map_err(|e| format!("{e}. Put {ROOT_KEY} back to create a new intermediate certificate"))?;
+/// Whether the root signed the certificate, as devices check it.
+fn is_signed_by(certificate: &[u8], root: &[u8]) -> bool {
+    let parse = x509_parser::parse_x509_certificate;
+    parse(certificate).ok().zip(parse(root).ok()).is_some_and(|((_, certificate), (_, root))| {
+        certificate.verify_signature(Some(root.public_key())).is_ok()
+    })
+}
+
+/// The intermediate certificate and its key, if they belong to each other and
+/// to the root.
+fn read_intermediate(
+    directory: &Path,
+    root: &[u8],
+) -> Result<(CertificateDer<'static>, Validity, KeyPair), CaError> {
+    let restore = || {
+        format!(
+            "Put {ROOT_KEY} back to create a new intermediate certificate, or restore the \
+             {INTERMEDIATE_CERT} and {INTERMEDIATE_KEY} that belong to {ROOT_CERT}"
+        )
+    };
+    let (certificate, validity) =
+        read_certificate(&directory.join(INTERMEDIATE_CERT)).map_err(|e| format!("{e}. {}", restore()))?;
     let key = fs::read_to_string(directory.join(INTERMEDIATE_KEY))
-        .map_err(|e| format!("cannot read {INTERMEDIATE_KEY}: {e}"))?;
-    let key = KeyPair::from_pem(&key).map_err(failed("the issuer"))?;
+        .map_err(|e| format!("cannot read {INTERMEDIATE_KEY}: {e}. {}", restore()))?;
+    let key =
+        KeyPair::from_pem(&key).map_err(|e| format!("cannot read {INTERMEDIATE_KEY}: {e}. {}", restore()))?;
+    if !certifies(&certificate, &key) {
+        return Err(format!("{INTERMEDIATE_KEY} is not the key of {INTERMEDIATE_CERT}. {}", restore()));
+    }
+    if !is_signed_by(&certificate, root) {
+        return Err(format!("{INTERMEDIATE_CERT} belongs to another root certificate. {}", restore()));
+    }
     Ok((certificate, validity, key))
 }
 
@@ -143,28 +169,31 @@ impl Authority {
         create_private_directory(directory)
             .map_err(|e| format!("cannot create {}: {e}", directory.display()))?;
         Self::finish_replacement(directory)?;
-        if !directory.join(ROOT_CERT).is_file() {
+        // With an intermediate there, this is no first start, and a new root
+        // would take the place of the one that devices trust.
+        if !directory.join(ROOT_CERT).is_file() && !directory.join(INTERMEDIATE_CERT).is_file() {
             Self::create_root(directory, name)?;
         }
-        let (root, root_validity) = read_certificate(&directory.join(ROOT_CERT))?;
+        let (root, root_validity) = read_certificate(&directory.join(ROOT_CERT))
+            .map_err(|e| format!("{e}. Restore it, or delete {} for a new CA", directory.display()))?;
         let root_pem = fs::read_to_string(directory.join(ROOT_CERT))
             .map_err(|e| format!("cannot read {ROOT_CERT}: {e}"))?;
-        let intermediate = read_certificate(&directory.join(INTERMEDIATE_CERT)).ok();
-        let has_root_key = directory.join(ROOT_KEY).is_file();
-        let is_current =
-            |(_, validity): &(_, Validity)| !is_outdated(*validity, root_validity, OffsetDateTime::now_utc());
-        let renewal_error = if !intermediate.as_ref().is_some_and(is_current) && has_root_key {
-            Self::create_intermediate(directory, &root, name).err()
-        } else {
-            None
+        let is_current = |(_, validity, _): &(_, Validity, _)| {
+            !is_outdated(*validity, root_validity, OffsetDateTime::now_utc())
         };
-        let current = read_intermediate(directory);
+        let has_root_key = directory.join(ROOT_KEY).is_file();
+        let renewal_error =
+            if !read_intermediate(directory, &root).as_ref().is_ok_and(is_current) && has_root_key {
+                Self::create_intermediate(directory, &root, name).err()
+            } else {
+                None
+            };
+        let current = read_intermediate(directory, &root);
         // Without a new one, the old one serves as long as it can.
         if let Some(error) = &renewal_error {
             let now = OffsetDateTime::now_utc();
-            let is_usable = current.as_ref().is_ok_and(|(certificate, (starts, ends), key)| {
-                *starts <= now && now <= *ends && certifies(certificate, key)
-            });
+            let is_usable =
+                current.as_ref().is_ok_and(|(_, (starts, ends), _)| *starts <= now && now <= *ends);
             if !is_usable {
                 return Err(error.clone());
             }
@@ -205,6 +234,13 @@ impl Authority {
         let root_key = fs::read_to_string(directory.join(ROOT_KEY))
             .map_err(|e| format!("cannot read {ROOT_KEY}: {e}"))?;
         let root_key = KeyPair::from_pem(&root_key).map_err(failed("the issuer"))?;
+        // An export of an earlier CA would give an intermediate that no device
+        // accepts.
+        if !certifies(root, &root_key) {
+            return Err(format!(
+                "{ROOT_KEY} is not the key of {ROOT_CERT}. Put back the key that was exported from this CA"
+            ));
+        }
         let issuer = Issuer::from_ca_cert_der(root, root_key).map_err(failed("the issuer"))?;
         let key = KeyPair::generate().map_err(failed("a key"))?;
         let mut params = ca_params(format!("{name} intermediate CA"), 0, INTERMEDIATE_LIFETIME);
@@ -310,6 +346,13 @@ impl Authority {
             Some(format!(
                 "The intermediate certificate of the CA is valid only from {date}. Put {ROOT_KEY} \
                  back to create a new one"
+            ))
+        } else if self.intermediate_expires - now <= RENEW_BEFORE && self.root_is_offline() {
+            let date = self.intermediate_expires.date();
+            let ends = if self.intermediate_expires < now { "ended" } else { "ends" };
+            Some(format!(
+                "The intermediate certificate of the CA {ends} on {date}. Put {ROOT_KEY} back to create a \
+                 new one"
             ))
         } else {
             self.renewal_error.as_ref().map(|error| {
@@ -640,11 +683,11 @@ mod tests {
         });
         assert_eq!(error, Err("the disk is full".into()));
         assert!(!directory.0.join(DRAFT).exists(), "the draft is left behind");
-        let (certificate, _, key) = read_intermediate(&directory.0).unwrap();
+        let (certificate, _, key) = read_intermediate(&directory.0, &authority.root).unwrap();
         assert!(certifies(&certificate, &key), "the key was replaced without its certificate");
         // With room again, the renewal replaces both.
         let renewed = Authority::open(&directory.0, "Home").unwrap();
-        let (certificate, _, key) = read_intermediate(&directory.0).unwrap();
+        let (certificate, _, key) = read_intermediate(&directory.0, &authority.root).unwrap();
         assert!(certifies(&certificate, &key) && renewed.problem().is_none());
         verify(authority.root_der(), &renewed.leaf("example.com").unwrap(), "example.com").unwrap();
     }
@@ -654,10 +697,125 @@ mod tests {
         let directory = TestDirectory::new("belongs");
         let authority = Authority::open(&directory.0, "Home").unwrap();
         let key = write_intermediate(&directory.0, &authority, -1, 10);
-        let (certificate, _, read) = read_intermediate(&directory.0).unwrap();
+        let (certificate, _, read) = read_intermediate(&directory.0, &authority.root).unwrap();
         assert!(certifies(&certificate, &key) && certifies(&certificate, &read));
         assert!(!certifies(&certificate, &KeyPair::generate().unwrap()), "another key");
         assert!(!certifies(b"not a certificate", &key));
+    }
+
+    #[test]
+    fn a_lost_root_certificate_is_not_replaced_by_another_root() {
+        let directory = TestDirectory::new("lost-root");
+        Authority::open(&directory.0, "Home").unwrap();
+        let key = fs::read(directory.0.join(ROOT_KEY)).unwrap();
+        fs::remove_file(directory.0.join(ROOT_CERT)).unwrap();
+        let error = Authority::open(&directory.0, "Home").err();
+        assert!(
+            error.as_ref().is_some_and(|e| e.contains(ROOT_CERT)),
+            "{error:?} | expected: an error that names {ROOT_CERT}"
+        );
+        assert_eq!(fs::read(directory.0.join(ROOT_KEY)).unwrap(), key, "the root key was replaced");
+        // A first start that was interrupted has no intermediate yet.
+        fs::remove_file(directory.0.join(INTERMEDIATE_CERT)).unwrap();
+        Authority::open(&directory.0, "Home").unwrap();
+    }
+
+    #[test]
+    fn a_certificate_is_signed_by_one_root() {
+        let (one, two) = (TestDirectory::new("signer"), TestDirectory::new("stranger"));
+        let authority = Authority::open(&one.0, "Home").unwrap();
+        // Of the same name and date, so only the signature tells them apart.
+        let stranger = Authority::open(&two.0, "Home").unwrap();
+        assert!(is_signed_by(&authority.intermediate, &authority.root));
+        assert!(!is_signed_by(&authority.intermediate, &stranger.root), "another root");
+        assert!(!is_signed_by(&authority.intermediate, b"not a certificate"));
+        assert!(!is_signed_by(b"not a certificate", &authority.root));
+    }
+
+    /// The root key of an earlier CA, put back to renew the intermediate.
+    #[test]
+    fn the_key_of_another_root_signs_nothing() {
+        let directory = TestDirectory::new("old-export");
+        let authority = Authority::open(&directory.0, "Home").unwrap();
+        write_intermediate(&directory.0, &authority, -1, 10);
+        fs::write(directory.0.join(ROOT_KEY), KeyPair::generate().unwrap().serialize_pem()).unwrap();
+        let kept = Authority::open(&directory.0, "Home").unwrap();
+        verify(authority.root_der(), &kept.leaf("example.com").unwrap(), "example.com")
+            .unwrap_or_else(|e| panic!("{e} | expected: the intermediate that devices accept stays"));
+        let problem = kept.problem().unwrap_or_default();
+        assert!(
+            problem.contains("root-key.pem is not the key of root-cert.pem"),
+            "problem: {problem:?} | expected: that the key does not fit"
+        );
+    }
+
+    /// Makes the intermediate files of `directory` unfit, as a partial restore
+    /// would.
+    fn break_intermediate(directory: &Path, how: &str) {
+        let stranger = directory.join("stranger");
+        Authority::open(&stranger, "Home").unwrap();
+        let take = |file: &str| fs::copy(stranger.join(file), directory.join(file)).map(drop).unwrap();
+        match how {
+            "another root" => {
+                take(INTERMEDIATE_CERT);
+                take(INTERMEDIATE_KEY);
+            }
+            "another key" => take(INTERMEDIATE_KEY),
+            "no key" => fs::remove_file(directory.join(INTERMEDIATE_KEY)).unwrap(),
+            "broken key" => fs::write(directory.join(INTERMEDIATE_KEY), "not a key").unwrap(),
+            _ => panic!("unknown case: {how:?}"),
+        }
+    }
+
+    const UNFIT: [&str; 4] = ["another root", "another key", "no key", "broken key"];
+
+    #[test]
+    fn an_intermediate_that_does_not_fit_is_replaced_with_the_root_key() {
+        for how in UNFIT {
+            let directory = TestDirectory::new(&format!("refit-{}", how.replace(' ', "-")));
+            let authority = Authority::open(&directory.0, "Home").unwrap();
+            break_intermediate(&directory.0, how);
+            let reopened = Authority::open(&directory.0, "Home")
+                .unwrap_or_else(|e| panic!("{how}: {e} | expected: a new intermediate"));
+            verify(authority.root_der(), &reopened.leaf("example.com").unwrap(), "example.com")
+                .unwrap_or_else(|e| panic!("{how}: {e} | expected: a new intermediate"));
+        }
+    }
+
+    #[test]
+    fn an_intermediate_that_does_not_fit_names_what_to_put_back() {
+        for how in UNFIT {
+            let directory = TestDirectory::new(&format!("unfit-{}", how.replace(' ', "-")));
+            Authority::open(&directory.0, "Home").unwrap();
+            break_intermediate(&directory.0, how);
+            fs::remove_file(directory.0.join(ROOT_KEY)).unwrap();
+            let error = Authority::open(&directory.0, "Home").err();
+            assert!(
+                error.as_ref().is_some_and(|e| e.contains("Put root-key.pem back")),
+                "{how}: {error:?} | expected: an error that names the file to put back"
+            );
+        }
+    }
+
+    #[test]
+    fn an_intermediate_that_ends_while_the_root_key_is_offline_is_a_problem() {
+        let directory = TestDirectory::new("ending-offline");
+        let mut authority = Authority::open(&directory.0, "Home").unwrap();
+        fs::remove_file(directory.0.join(ROOT_KEY)).unwrap();
+        let now = OffsetDateTime::now_utc();
+        for (ends, expected) in [
+            (now + RENEW_BEFORE + DAY, None),
+            (now + RENEW_BEFORE - DAY, Some("ends on")),
+            (now - DAY, Some("ended on")),
+        ] {
+            authority.intermediate_expires = ends;
+            let problem = authority.problem();
+            let is_expected = match (&problem, expected) {
+                (Some(problem), Some(words)) => problem.contains(words) && problem.contains(ROOT_KEY),
+                (problem, expected) => problem.is_none() && expected.is_none(),
+            };
+            assert!(is_expected, "ends {ends}: {problem:?} | expected: {expected:?} and {ROOT_KEY}");
+        }
     }
 
     #[test]

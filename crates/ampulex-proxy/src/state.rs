@@ -1,6 +1,7 @@
 //! What all connections of the proxy share.
 
 use crate::{
+    in_use::AuthorityInUse,
     ipc::{Report, Settings},
     link::Link,
     origin::CertificateRequest,
@@ -8,7 +9,6 @@ use crate::{
     saved::SavedRules,
     sessions::OriginSessions,
 };
-use ampulex_ca::Authority;
 use ampulex_platform::activity::Activity;
 use ampulex_protocol::{
     api::CaStatus,
@@ -21,7 +21,6 @@ use rustls::{ClientConfig, RootCertStore, client::Resumption};
 use std::{
     collections::HashMap,
     net::IpAddr,
-    path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -51,8 +50,7 @@ pub struct Shared {
     pub link: Arc<Link>,
     pub engines: ArcSwap<Engines>,
     pub saved_rules: SavedRules,
-    pub authority: ArcSwap<Authority>,
-    pub ca_directory: PathBuf,
+    pub authority: AuthorityInUse,
     /// Trusts only public authorities, never our own.
     pub origin_tls: Arc<ClientConfig>,
     /// The sessions that `origin_tls` resumes.
