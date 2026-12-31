@@ -839,7 +839,7 @@ fn entries_come_back_as_they_were_reported() {
         (
             ProxyKind::Http,
             "HTTP",
-            Some(Reason { lists: vec!["url".into()], rule: "/banner".into() }),
+            Some(Reason { lists: vec!["proxy.url_rules".into()], rule: "/banner".into() }),
             Some("https://site.example/banner".to_owned()),
         ),
     ] {

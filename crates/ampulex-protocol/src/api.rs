@@ -182,8 +182,9 @@ api_types! {
     /// Why a domain was blocked or allowed, or a connection not inspected.
     pub struct Reason {
         /// List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,
-        /// `dns.rebind_protection` for that setting, whose `rule` is the address, and
-        /// `proxy.client_certificate` for a connection passed through because the site asks for one.
+        /// `dns.rebind_protection` for that setting, whose `rule` is the address,
+        /// `proxy.url_rules` for a rule about URLs, and `proxy.client_certificate` for a connection
+        /// passed through because the site asks for one. No list id has a dot or a colon.
         pub lists: Vec<String>,
         pub rule: String,
     }

@@ -4,11 +4,8 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Applied, Config, ConfigDocument, ConfigIssue, RawConfig } from './api.gen.ts';
 import { ApiFailure, call, get, post, whileVisible } from './api.ts';
 
-/** `dns.pool[0].name` and `dns.pool.0.name` are the same setting. */
-export const normalizePath = (path: string) => path.replace(/\[(\d+)\]/g, '.$1');
-
 /** Whether the path of an issue is that of a setting, or of a line or an entry inside it. */
-const isWithin = (issue: string, path: string) => `${normalizePath(issue)}.`.startsWith(`${path}.`);
+const isWithin = (issue: string, path: string) => `${issue}.`.startsWith(`${path}.`);
 
 export function getPath(value: unknown, path: string): unknown {
   let current = value;
@@ -223,7 +220,7 @@ class Store {
 
   /** The message for a setting itself. */
   issue(path: string): string | undefined {
-    return this.issues.find(({ path: p }) => normalizePath(p) === path)?.message;
+    return this.issues.find(({ path: p }) => p === path)?.message;
   }
 
   /** The first message for a setting or for a line or an entry inside it. */
