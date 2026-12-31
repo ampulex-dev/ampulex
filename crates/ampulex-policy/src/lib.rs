@@ -142,10 +142,10 @@ impl PolicyEngine {
         // The proxy does not use lists of exceptions.
         let has_urls = |list: &&ListConfig| list.enabled && list.kind == ListKind::Block;
         let all_url_lists: Vec<_> = config.filter.list.iter().filter(has_urls).map(|l| &l.id).collect();
-        let url_lists = |lists: &[String]| {
+        let url_lists = |lists: &Vec<String>| {
             let chosen: Vec<_> =
                 all_url_lists.iter().copied().filter(|id| lists.contains(id)).cloned().collect();
-            (!lists.is_empty() && chosen.len() < all_url_lists.len()).then_some(chosen)
+            (chosen.len() < all_url_lists.len()).then_some(chosen)
         };
         let mut policies: Vec<Policy> = config
             .policy
@@ -153,8 +153,8 @@ impl PolicyEngine {
             .map(|p| Policy {
                 name: p.name.clone(),
                 blocking: p.blocking,
-                lists: (!p.lists.is_empty()).then(|| p.lists.clone()),
-                url_lists: url_lists(&p.lists),
+                lists: p.lists.clone(),
+                url_lists: p.lists.as_ref().and_then(url_lists),
                 block: suffix_set(p.block.iter().map(String::as_str)),
                 allow: suffix_set(p.allow.iter().map(String::as_str)),
             })
@@ -396,7 +396,7 @@ mod tests {
         config.policy = vec![
             PolicyConfig {
                 name: "kids".into(),
-                lists: vec!["social".into()],
+                lists: Some(vec!["social".into()]),
                 block: vec!["games.com".into()],
                 ..Default::default()
             },
@@ -462,6 +462,18 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_with_an_empty_choice_uses_no_list() {
+        let mut config = config();
+        config.policy[0].lists = Some(Vec::new());
+        let engine = PolicyEngine::new(&config);
+        let rules = rules(&engine);
+        let tablet = engine.identify(ip("192.168.0.2"), parse_mac("aa:bb:cc:dd:ee:ff"));
+        for (name, expected) in [("ads.com", false), ("social.com", false), ("a.games.com", true)] {
+            assert_eq!(engine.decide(&rules, tablet, name.as_bytes()).is_blocked(), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn inspected_devices_choose_the_lists_of_their_url_rules() {
         let mut config = config();
         let list = |id: &str| ampulex_protocol::config::ListConfig {
@@ -493,7 +505,7 @@ mod tests {
             (["social", "off"], vec![None, choice(&["social"])]),
             (["off", "exceptions"], vec![None, choice(&[])]),
         ] {
-            config.policy[0].lists = lists.map(str::to_owned).to_vec();
+            config.policy[0].lists = Some(lists.map(str::to_owned).to_vec());
             assert_eq!(choices(&config), expected, "choices with {lists:?}");
         }
         config.policy[0].blocking = false;

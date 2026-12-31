@@ -406,7 +406,7 @@ rules = ["ads.example.com", "@@||shop.example.com^"]
 [[policy]]
 name = "kids"
 blocking = true
-lists = ["adguard-dns"]        # empty: all lists
+lists = ["adguard-dns"]        # without this line: all lists; []: none
 block = ["video.example"]
 allow = ["school.example"]
 

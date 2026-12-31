@@ -287,8 +287,9 @@ config_types! {
     pub struct PolicyConfig {
         pub name: String,
         pub blocking: bool,
-        /// List ids; empty means every enabled list.
-        pub lists: Vec<String>,
+        /// List ids. Without this setting, every enabled list; if it is empty, none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub lists: Option<Vec<String>>,
         /// Domains always blocked, with their subdomains.
         pub block: Vec<String>,
         /// Domains always allowed, with their subdomains.
@@ -606,7 +607,7 @@ impl Default for TransparentConfig {
 
 impl Default for PolicyConfig {
     fn default() -> Self {
-        Self { name: String::new(), blocking: true, lists: Vec::new(), block: Vec::new(), allow: Vec::new() }
+        Self { name: String::new(), blocking: true, lists: None, block: Vec::new(), allow: Vec::new() }
     }
 }
 
@@ -1052,7 +1053,7 @@ impl Config {
             }
         }
         for (n, policy) in self.policy.iter().enumerate() {
-            for list in &policy.lists {
+            for list in policy.lists.iter().flatten() {
                 if !ids.contains(list.as_str()) {
                     i.add(
                         format!("policy[{n}].lists"),

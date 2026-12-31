@@ -208,7 +208,7 @@ class Store {
 
   /** Puts an item into a list, or takes it out. */
   toggle(path: string, item: unknown) {
-    const list = this.value<unknown[]>(path);
+    const list = this.value<unknown[] | null | undefined>(path) ?? [];
     this.set(path, list.includes(item) ? list.filter((other) => other !== item) : [...list, item]);
   }
 

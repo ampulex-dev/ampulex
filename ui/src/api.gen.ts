@@ -367,8 +367,8 @@ export interface PolicyConfig {
   /** Domains always blocked, with their subdomains. */
   block: string[];
   blocking: boolean;
-  /** List ids; empty means every enabled list. */
-  lists: string[];
+  /** List ids. Without this setting, every enabled list; if it is empty, none. */
+  lists?: string[] | null;
   name: string;
 }
 

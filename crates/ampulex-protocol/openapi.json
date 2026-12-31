@@ -1506,12 +1506,15 @@
             "type": "boolean"
           },
           "lists": {
-            "default": [],
-            "description": "List ids; empty means every enabled list.",
+            "default": null,
+            "description": "List ids. Without this setting, every enabled list; if it is empty, none.",
             "items": {
               "type": "string"
             },
-            "type": "array"
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "name": {
             "default": "",
