@@ -40,7 +40,7 @@ impl Injection {
             // One bad selector would void a whole group, so each gets its own rule.
             for selector in &self.hide {
                 // `<` never occurs in a valid selector, but could close the element.
-                if !selector.contains(['<', '{', '}']) {
+                if !selector.contains(['<', '{', '}']) && is_balanced(selector) {
                     html += &format!("{selector}{{display:none!important}}\n");
                 }
             }
@@ -63,6 +63,31 @@ impl Injection {
         }
         html
     }
+}
+
+/// Whether a selector closes every string, bracket and comment that it opens,
+/// so that it cannot take the rules after it into its own.
+fn is_balanced(selector: &str) -> bool {
+    let (mut closers, mut quote) = (Vec::new(), None);
+    let mut chars = selector.chars();
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            // At the end, it would take the `{` of its own rule.
+            ('\\', _) if chars.next().is_none() => return false,
+            ('\\', _) => {}
+            (c, Some(open)) => quote = (c != open).then_some(open),
+            ('"' | '\'', None) => quote = Some(c),
+            ('(', None) => closers.push(')'),
+            ('[', None) => closers.push(']'),
+            (')' | ']', None) if closers.pop() != Some(c) => return false,
+            ('/', None) if chars.as_str().starts_with('*') => {
+                let Some((_, rest)) = chars.as_str()[1..].split_once("*/") else { return false };
+                chars = rest.chars();
+            }
+            _ => {}
+        }
+    }
+    quote.is_none() && closers.is_empty()
 }
 
 /// An attribute value as a browser reads it, or `None` if it has a reference
@@ -485,6 +510,15 @@ mod tests {
         }
         assert_eq!(rewrite(b"", Encoding::Gzip, 1 << 20), Ok(Vec::new()), "an empty response");
         assert!(rewrite(&gzip(b"x")[..9], Encoding::Gzip, 1 << 20).is_err(), "a cut header is damage");
+    }
+
+    #[test]
+    fn a_selector_that_stays_open_takes_no_other_rule_with_it() {
+        let open =
+            ["div:has-text(Don't miss)", "a[title=\"x]", "a:not(.b", "a[href", "a:has(])", "a /* b", "a\\"];
+        let hide = open.iter().chain([&".after"]).map(|s| s.to_string()).collect();
+        let html = Injection { hide, nonce: "N".into(), ..Injection::default() }.html();
+        assert_eq!(html, "<style nonce=\"N\">.after{display:none!important}\n</style>");
     }
 
     const POLICY: &str = "<meta http-equiv=Content-Security-Policy content=\"connect-src 'none'\">";
