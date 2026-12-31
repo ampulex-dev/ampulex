@@ -329,6 +329,7 @@ async fn forward(
         parts.headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(encoding));
     }
     let is_head = parts.method == Method::HEAD;
+    let wants_part = parts.headers.contains_key(header::RANGE);
     let mut response =
         origin.send(shared, Request::from_parts(parts, body.map_err(Into::into).boxed_unsync())).await?;
 
@@ -345,7 +346,7 @@ async fn forward(
         // HTTP/3 would go around the proxy.
         parts.headers.remove("alt-svc");
     }
-    if let Some(engine) = rewrite.filter(|_| !is_head && shows_body(parts.status, &parts.headers))
+    if let Some(engine) = rewrite.filter(|_| !is_head && shows_body(parts.status, &parts.headers, wants_part))
         && let Some(rewriter) = prepare_rewrite(shared, route, &engine, url, &mut parts.headers)
     {
         return Ok(Response::from_parts(
@@ -358,9 +359,11 @@ async fn forward(
 
 /// Whether a browser may show the body. `304` has none, and a redirect that it
 /// follows is never seen. It does show a `300`, or a redirect without a
-/// `location`, so an origin must not escape rewriting with one.
-fn shows_body(status: StatusCode, headers: &HeaderMap) -> bool {
+/// `location`, so an origin must not escape rewriting with one. A part that was
+/// asked for is joined with others, so it has to stay as it is.
+fn shows_body(status: StatusCode, headers: &HeaderMap, wants_part: bool) -> bool {
     match status.as_u16() {
+        206 => !wants_part,
         304 => false,
         301 | 302 | 303 | 307 | 308 => !headers.contains_key(header::LOCATION),
         _ => true,
@@ -547,8 +550,18 @@ mod tests {
             if has_location {
                 headers.insert("location", HeaderValue::from_static("/next"));
             }
-            let found = shows_body(StatusCode::from_u16(status).unwrap(), &headers);
+            let found = shows_body(StatusCode::from_u16(status).unwrap(), &headers, false);
             assert_eq!(found, expected, "status {status}, with location: {has_location}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_page_stays_as_it_is_if_the_client_asked_for_one() {
+        for (status, wants_part, expected) in
+            [(206, true, false), (206, false, true), (200, true, true), (200, false, true)]
+        {
+            let found = shows_body(StatusCode::from_u16(status).unwrap(), &HeaderMap::new(), wants_part);
+            assert_eq!(found, expected, "status {status}, asked for a part: {wants_part}");
         }
     }
 
