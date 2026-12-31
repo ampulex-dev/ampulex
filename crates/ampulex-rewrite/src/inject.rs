@@ -65,6 +65,50 @@ impl Injection {
     }
 }
 
+/// An attribute value as a browser reads it, or `None` if it has a reference
+/// that this does not know. Templates write the quotes of a policy as
+/// `&#x27;`, which lol_html passes on as it is.
+fn without_references(value: &str) -> Option<String> {
+    const NAMED: [(&str, char); 5] = [("amp", '&'), ("apos", '\''), ("quot", '"'), ("lt", '<'), ("gt", '>')];
+    let mut parts = value.split('&');
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (number, radix) = match part.strip_prefix("#x").or_else(|| part.strip_prefix("#X")) {
+            Some(digits) => (Some(digits), 16),
+            None => (part.strip_prefix('#'), 10),
+        };
+        if let Some(digits) = number {
+            let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
+            if end > 0 {
+                let code = u32::from_str_radix(&digits[..end], radix).ok();
+                text.push(code.and_then(char::from_u32).unwrap_or(char::REPLACEMENT_CHARACTER));
+                text += digits[end..].strip_prefix(';').unwrap_or(&digits[end..]);
+                continue;
+            }
+        }
+        let end = part.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(part.len());
+        let (name, rest) = part.split_at(end);
+        let named = NAMED.iter().find(|(known, _)| *known == name).map(|(_, c)| *c);
+        match (named, rest.strip_prefix(';')) {
+            (Some(c), Some(rest)) => {
+                text.push(c);
+                text += rest;
+            }
+            // Without the `;`, these few count unless a `=` follows.
+            (Some(c), None) if c != '\'' && !rest.starts_with('=') => {
+                text.push(c);
+                text += rest;
+            }
+            (None, Some(_)) if !name.is_empty() => return None,
+            _ => {
+                text.push('&');
+                text += part;
+            }
+        }
+    }
+    Some(text)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
     Identity,
@@ -163,12 +207,14 @@ impl PageRewriter {
                 Ok(())
             }))
             .append_element_content_handler(element!("meta[http-equiv][content]", move |element| {
-                let is_policy = element
-                    .get_attribute("http-equiv")
+                let value = |name| element.get_attribute(name).and_then(|value| without_references(&value));
+                let is_policy = value("http-equiv")
                     .is_some_and(|name| name.trim().eq_ignore_ascii_case("content-security-policy"));
-                if is_policy && let Some(policy) = element.get_attribute("content") {
+                if is_policy && let Some(policy) = value("content") {
                     let allow = Allowance { nonce: &injection.nonce, connect: &injection.generic_url };
-                    element.set_attribute("content", &csp::adjust(&policy, allow))?;
+                    // It escapes the quotes itself.
+                    let policy = csp::adjust(&policy, allow).replace('&', "&amp;");
+                    element.set_attribute("content", &policy)?;
                 }
                 Ok(())
             }));
@@ -358,6 +404,37 @@ mod tests {
             "<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'\"></head>",
         );
         assert!(out.contains("content=\"script-src 'self' 'nonce-N'\""), "{out}");
+    }
+
+    /// Templates write the quotes of a policy as references, whose `;` does not
+    /// end a directive.
+    #[test]
+    fn references_in_meta_policies_are_read_as_browsers_read_them() {
+        for (content, expected) in [
+            (
+                "script-src &#x27;self&#x27;; object-src &#x27;none&#x27;",
+                "script-src 'self' 'nonce-N'; object-src 'none'",
+            ),
+            (
+                "script-src &#39self&#39&#59 img-src &apos;none&apos;",
+                "script-src 'self' 'nonce-N'; img-src 'none'",
+            ),
+            (
+                "script-src a.example; report-uri /r?a=1&amp;b=2&c=3",
+                "script-src a.example 'nonce-N'; report-uri /r?a=1&amp;b=2&amp;c=3",
+            ),
+            ("script-src &quot;x&quot &lt &gt;", "script-src &quot;x&quot; < > 'nonce-N'"),
+            // What this cannot read stays as it is.
+            ("script-src &lpar;a&rpar;", "script-src &lpar;a&rpar;"),
+        ] {
+            let page = format!("<head><meta http-equiv=\"Content-Security-Policy\" content=\"{content}\">");
+            let out = text(&page);
+            let expected = format!("content=\"{expected}\">");
+            assert!(out.ends_with(&expected), "{content:?} | expected: {expected} | received: {out}");
+        }
+        let out =
+            text("<head><meta http-equiv=Content&#45;Security-Policy content=\"script-src a.example\">");
+        assert!(out.contains("a.example 'nonce-N'"), "a name with a reference: {out}");
     }
 
     const POLICY: &str = "<meta http-equiv=Content-Security-Policy content=\"connect-src 'none'\">";
