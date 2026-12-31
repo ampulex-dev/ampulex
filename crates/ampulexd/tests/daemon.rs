@@ -347,8 +347,11 @@ fn an_event_stream_carries_what_was_asked_for() {
         let mut received = Vec::new();
         let mut buffer = [0; 4096];
         let started = Instant::now();
-        // Longer than the interval of the status.
-        while started.elapsed() < Duration::from_millis(2500) {
+        let mut reads = 0;
+        // Longer than the interval of the status. A query that Windows loses
+        // can take all of that time, so there is a least number of reads too.
+        while started.elapsed() < Duration::from_millis(2500) || reads < 10 {
+            reads += 1;
             daemon.resolve("sub.ads.example");
             match stream.read(&mut buffer) {
                 Ok(length) => received.extend_from_slice(&buffer[..length]),
