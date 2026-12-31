@@ -444,7 +444,9 @@ They count for connections of the proxy, too. Addresses for the mode `address` a
 those in `[dns.block]`. Without blocking (`blocking = false`), the other settings still apply.
 
 A policy named `default` applies to every device without one. Networks are valid in `match`, but not for `inspect`. A device
-matched by MAC address is recognized on a new address within about a second of its first query there.
+matched by MAC address is recognized on a new address within about a second of its first query there. Until then
+it counts as an unknown device, also in the log: with `log_queries = "off"` in its policy, a few names can still get there.
+If none may, match its addresses or the network that such devices are in.
 
 ### Rules
 
