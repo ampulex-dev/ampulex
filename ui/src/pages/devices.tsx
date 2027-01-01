@@ -1,7 +1,7 @@
 import type { DeviceConfig, Level, PolicyConfig, SeenDevice } from '../api.gen.ts';
 import type { PageProps } from '../app.tsx';
 import { Lines, Select, Text } from '../fields.tsx';
-import { number, percent } from '../format.ts';
+import { percent, queries } from '../format.ts';
 import { useAdding } from '../lead.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Ago, Card, Details, Empty } from '../ui.tsx';
@@ -63,7 +63,8 @@ function DeviceSummary({ index, seen }: { index: number; seen: SeenDevice[] | nu
         <strong>{device.name || device.id}</strong>
         <span class="help">
           Policy {device.policy}
-          {device.level && `, ${LEVELS.find(([level]) => level === device.level)?.[1]}`}
+          {device.level &&
+            `, ${LEVELS.find(([level]) => level === device.level)?.[1].replace(' (needs the CA)', '')}`}
           {last && (
             <>
               , last seen <Ago at={last.last_seen} /> at {last.address}
@@ -75,18 +76,45 @@ function DeviceSummary({ index, seen }: { index: number; seen: SeenDevice[] | nu
   );
 }
 
+/** What the level of a device still needs. */
+function LevelHelp({ path }: { path: string }) {
+  const level = useStore((s) => s.value<Level | null>(path) ?? s.value<Level>('proxy.default_level'));
+  const isProxyOn = useStore((s) => s.value<boolean>('proxy.enabled'));
+  // Transparent mode brings the connections to the proxy.
+  const isRedirected = useStore((s) => s.value<boolean>('transparent.enabled'));
+  if (level === 'dns') return <>The proxy only refuses blocked names for this device.</>;
+  if (!isProxyOn)
+    return (
+      <>
+        The <a href="#proxy">proxy</a> is off, so only DNS is filtered.
+      </>
+    );
+  if (level === 'inspect')
+    return (
+      <>
+        The device has to {!isRedirected && 'use the proxy and '}trust its certificate. The{' '}
+        <a href="#proxy/enrollment">enrollment page</a> shows how.
+      </>
+    );
+  return isRedirected ? null : <>The device has to use the proxy.</>;
+}
+
 function Device({ index, seen, proxy }: { index: number; seen: SeenDevice[] | null; proxy: boolean }) {
   const names = useStoreCopy((s) => [
     ...new Set([DEFAULT_POLICY, ...s.value<PolicyConfig[]>('policy').map((p) => p.name)]),
   ]);
   const path = `device.${index}`;
+  // The log has the name that was saved.
+  const name = useStore((s) => {
+    const id = s.value<string>(`${path}.id`);
+    return s.saved?.device.find((d) => d.id === id)?.name || id;
+  });
   return (
     <li>
       <Details open={store.value<string[] | undefined>(`${path}.match`)?.length === 0}>
         <DeviceSummary index={index} seen={seen} />
         <div class="grid">
           <Text path={`${path}.name`} label="Name" />
-          <Text path={`${path}.id`} label="Id" />
           <Select path={`${path}.policy`} label="Policy" options={names.map((n) => [n, n])} />
           {proxy && (
             <Select
@@ -94,14 +122,22 @@ function Device({ index, seen, proxy }: { index: number; seen: SeenDevice[] | nu
               label="Filtering level"
               empty="Same as other devices"
               options={LEVELS}
-              help="Levels above DNS need the proxy."
+              help={<LevelHelp path={`${path}.level`} />}
             />
           )}
+          <Text path={`${path}.id`} label="Id" help="The name of the device for the file and the API." />
+        </div>
+        <div class="halves">
           <Lines path={`${path}.match`} label="Addresses" placeholder={'192.168.1.20\naa:bb:cc:dd:ee:ff'} />
         </div>
-        <button type="button" class="danger" onClick={() => store.removeAt('device', index)}>
-          Remove device
-        </button>
+        <div class="actions">
+          <a class="button" href={`#queries/client=${encodeURIComponent(name)}`}>
+            Show its queries
+          </a>
+          <button type="button" class="danger" onClick={() => store.removeAt('device', index)}>
+            Remove device
+          </button>
+        </div>
       </Details>
     </li>
   );
@@ -121,40 +157,22 @@ function OtherClients({
       {unknown.length === 0 ? (
         <Empty>None.</Empty>
       ) : (
-        <div class="scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Address</th>
-                <th>MAC address</th>
-                <th>Last seen</th>
-                <th class="num">Queries</th>
-                <th class="num">Blocked</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {unknown.map((client) => (
-                <tr key={client.address}>
-                  <td>
-                    <a href={`#queries/client=${encodeURIComponent(client.address)}`}>{client.address}</a>
-                  </td>
-                  <td>{client.mac ?? '–'}</td>
-                  <td>
-                    <Ago at={client.last_seen} />
-                  </td>
-                  <td class="num">{number(client.queries)}</td>
-                  <td class="num">{percent(client.blocked, client.queries)}</td>
-                  <td class="num">
-                    <button type="button" onClick={() => add([client.mac ?? client.address], client.address)}>
-                      Configure
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ul class="items">
+          {unknown.map((client) => (
+            <li key={client.address} class="row">
+              <div class="grow">
+                <a href={`#queries/client=${encodeURIComponent(client.address)}`}>{client.address}</a>
+                <span class="help block">
+                  Last seen <Ago at={client.last_seen} />, {queries(client.queries)},{' '}
+                  {percent(client.blocked, client.queries)} blocked{client.mac && `, ${client.mac}`}
+                </span>
+              </div>
+              <button type="button" onClick={() => add([client.mac ?? client.address], client.address)}>
+                Configure
+              </button>
+            </li>
+          ))}
+        </ul>
       )}
     </Card>
   );
