@@ -1259,6 +1259,33 @@ describe('what needs attention', () => {
     expect(focused().closest('details')?.open).toBe(true);
   });
 
+  test('a single error is said once, until its setting changes', async () => {
+    const issue = { path: 'dns.port', message: 'too large' };
+    page.daemon.on('PUT /config', () => new Refusal(422, 'dns.port: too large', [issue]));
+    await show(page, <SaveBar />);
+    const said = () => find(page.root, '.savebar .said').textContent;
+    await act(() => store.set('dns.port', 99999));
+    await click(button(page.root, 'Save'));
+    expect(said()).toBe('dns.port: too large');
+    await act(() => store.set('server.name', 'x'));
+    expect(said()).toBe('dns.port: too large');
+    await act(() => store.set('dns.port', 53));
+    expect(said()).toBe('You have unsaved changes.');
+  });
+
+  test('several errors have a line that counts them, until the last one is gone', async () => {
+    const issues = ['dns.port', 'panel.port'].map((path) => ({ path, message: 'in use' }));
+    page.daemon.on('PUT /config', () => new Refusal(422, '2 settings are invalid', issues));
+    await show(page, <SaveBar />);
+    const said = () => find(page.root, '.savebar .said').textContent;
+    await act(() => store.set('dns.port', 1));
+    await click(button(page.root, 'Save'));
+    expect(said()).toBe('2 settings are invaliddns.port: in usepanel.port: in use');
+    await act(() => store.set('dns.port', 2));
+    await act(() => store.set('panel.port', 3));
+    expect(said()).toBe('You have unsaved changes.');
+  });
+
   test('an error about a whole entry leads to its first field', async () => {
     store.draft = {
       ...config(),

@@ -188,7 +188,11 @@ class Store {
     // An error stays until its setting, or something around it, changes.
     const kept = this.issues.filter((issue) => !isWithin(issue.path, path));
     // The same array while nothing left it, or each character would look like a change.
-    if (kept.length !== this.issues.length) this.issues = kept;
+    if (kept.length !== this.issues.length) {
+      this.issues = kept;
+      // It was about them. Whether all is right now, the next save tells.
+      if (kept.length === 0) this.error = '';
+    }
     this.changed();
   }
 
