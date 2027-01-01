@@ -16,7 +16,7 @@ import { ProxyPage } from '../src/pages/proxy.tsx';
 import { Queries } from '../src/pages/queries.tsx';
 import { Settings } from '../src/pages/settings.tsx';
 import { panelAddress, setPath, store, usePolling } from '../src/store.ts';
-import { Action, Ago, Copy, Meter, sectionAt } from '../src/ui.tsx';
+import { Action, Ago, Copy, Meter, sectionAt, sectionAtEnd } from '../src/ui.tsx';
 import {
   browser,
   button,
@@ -481,6 +481,26 @@ describe('the configuration file as text', () => {
     await click(button(page.root, 'Edit as text'));
     await click(button(page.root, 'Close'));
     expect(questions.asked).toHaveLength(3);
+  });
+
+  test('is what Ctrl+S saves while it is edited, also with other changes', async () => {
+    await edit();
+    page.daemon.on('PUT /config/raw', () => ({ revision: 'r2', warnings: [] }));
+    const press = async () => {
+      const event = new page.window.Event('keydown', { bubbles: true, cancelable: true });
+      Object.assign(event, { key: 's', ctrlKey: true });
+      await act(() => void text().dispatchEvent(event as never));
+      await settle();
+      return event.defaultPrevented;
+    };
+    const puts = () => page.daemon.requests.filter((r) => r.startsWith('PUT'));
+    expect([await press(), puts()]).toEqual([true, []]);
+    await act(() => store.set('server.name', 'x'));
+    await type(text(), '# new');
+    questions.agree = true;
+    await press();
+    expect(questions.asked).toEqual([expect.stringContaining('settings above are lost')]);
+    expect(puts()).toEqual(['PUT /config/raw']);
   });
 
   test('asks before it drops unsaved settings', async () => {
@@ -1161,6 +1181,14 @@ describe('the sections of a long page', () => {
     expect(sectionAt([-500, 250, 900], 1000)).toBe(1);
     expect(sectionAt([400, 900], 1000)).toBe(0);
   });
+
+  test('at the end of a page, the section that a link led to is current while it can be seen', () => {
+    const tops = [-900, 300, 500, 800];
+    expect(sectionAtEnd(tops, 1000, 2)).toBe(2);
+    expect(sectionAtEnd(tops, 1000, 0)).toBe(3);
+    // No link led here.
+    expect(sectionAtEnd(tops, 1000, -1)).toBe(3);
+  });
 });
 
 describe('what needs attention', () => {
@@ -1210,6 +1238,8 @@ describe('what needs attention', () => {
     expect(focused().tagName).toBe('BODY');
     await choose(servers, 'other');
     expect(focused().value).toBe('https://');
+    // Without its beginning, what is typed would mean plain DNS.
+    expect([focused().selectionStart, focused().selectionEnd]).toEqual([8, 8]);
   });
 
   test('an error of another page is a link to its field', async () => {

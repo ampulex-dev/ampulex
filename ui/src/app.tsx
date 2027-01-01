@@ -11,7 +11,7 @@ import {
   startSession,
 } from './api.ts';
 import { Icon, type IconName } from './icons.tsx';
-import { leadTo, showField, showSetting, showWanted } from './lead.ts';
+import { isSaveShortcut, leadTo, showField, showSetting, showWanted } from './lead.ts';
 import { Devices } from './pages/devices.tsx';
 import { Dns } from './pages/dns.tsx';
 import { Filters } from './pages/filters.tsx';
@@ -183,7 +183,7 @@ export function SaveBar() {
   }, [isDone, dirty]);
   useEffect(() => {
     const press = (event: KeyboardEvent) => {
-      if (event.key.toLowerCase() !== 's' || !(event.ctrlKey || event.metaKey) || event.altKey) return;
+      if (!isSaveShortcut(event)) return;
       // A page of the panel is nothing to keep as a file.
       event.preventDefault();
       // As a press on "Save" does: some fields finish an edit when they are left.
@@ -306,7 +306,8 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
           <>
             <p class="help">
               Ampulex printed a setup token when it started. Find it with <code>journalctl -u ampulexd</code>,{' '}
-              <code>docker logs</code> or, on OpenWrt, <code>logread</code>.
+              <code>docker logs</code> or, on OpenWrt, <code>logread</code>. On Windows, it is in{' '}
+              <code>data\messages.log</code>.
             </p>
             <label>
               Setup token

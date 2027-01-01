@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ApiToken, CreatedToken, Status } from '../api.gen.ts';
 import { call, post, startSession } from '../api.ts';
 import { AccessHelp, Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, parseBytes } from '../format.ts';
+import { isSaveShortcut } from '../lead.ts';
 import { LOG_MODES } from '../options.ts';
 import { store, usePolling, useStore } from '../store.ts';
 import { Action, Card, Copy, Empty, Sections } from '../ui.tsx';
@@ -308,6 +309,8 @@ function Raw() {
   const dirty = useStore((s) => s.dirty);
   const file = useStore((s) => s.file);
   const edited = useStore((s) => s.fileEdited);
+  // Begins with the button that saves.
+  const save = useRef<HTMLDivElement>(null);
   useEffect(() => {
     store.followFile().catch(() => {});
   }, [saved]);
@@ -333,8 +336,15 @@ function Raw() {
             spellcheck={false}
             value={file.text}
             onInput={(e) => store.editFile(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (!isSaveShortcut(e)) return;
+              // Here it means this text, and not the settings above.
+              e.preventDefault();
+              e.stopPropagation();
+              save.current?.querySelector('button')?.click();
+            }}
           />
-          <div class="actions">
+          <div class="actions" ref={save}>
             <Action kind="primary" disabled={!edited} confirm={lost} run={() => store.saveFile()}>
               Save file
             </Action>
