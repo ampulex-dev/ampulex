@@ -6,6 +6,7 @@
   --line: #dddcd6;
   --text: #1b1c1a;
   --muted: #5f615b;
+  --off: #8a8c85;
   --accent: #1d6b52;
   --accent-text: #ffffff;
   --good: #0a7a2f;
@@ -24,6 +25,7 @@
     --line: #343431;
     --text: #ececea;
     --muted: #a3a49e;
+    --off: #6f706a;
     --accent: #58b892;
     --accent-text: #0c1d16;
     --good: #58c878;
@@ -35,6 +37,10 @@
 }
 * {
   box-sizing: border-box;
+}
+html {
+  /* What is scrolled to, or gets the focus, is not below the save bar. */
+  scroll-padding-block: 1rem 6rem;
 }
 body {
   margin: 0;
@@ -89,6 +95,7 @@ ol {
 nav {
   position: sticky;
   top: 0;
+  z-index: 1;
   height: 100vh;
   padding: 1.25rem 0.75rem;
   display: flex;
@@ -106,9 +113,14 @@ nav .brand {
   color: inherit;
   text-decoration: none;
 }
+nav li + li {
+  margin-top: 2px;
+}
 nav li a {
-  display: block;
-  padding: 0.45rem 0.75rem;
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.45rem 0.6rem;
   border-radius: 8px;
   color: var(--muted);
   text-decoration: none;
@@ -120,6 +132,17 @@ nav li a[aria-current] {
   background: var(--raised);
   color: var(--text);
   font-weight: 600;
+}
+nav li a[aria-current] .icon {
+  color: var(--accent);
+}
+.icon {
+  flex: none;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 nav .logout {
   margin-top: auto;
@@ -138,6 +161,7 @@ main {
   padding-bottom: 6rem;
   width: 100%;
   max-width: 1080px;
+  margin-inline: auto;
 }
 .columns {
   display: grid;
@@ -161,8 +185,26 @@ main {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
+  align-items: start;
   gap: 0.75rem;
-  margin-bottom: 0.75rem;
+  margin-bottom: 1rem;
+}
+/* The text shrinks, so that the buttons stay beside it. */
+.card > header > :first-child {
+  flex: 1 1 12rem;
+}
+.card > header .help {
+  max-width: 50rem;
+  margin-top: 0.15rem;
+}
+/* The padding of a card is the same on all sides. */
+.card > :last-child,
+.pool > :last-child,
+.card > .items:last-child > li:last-child {
+  margin-bottom: 0;
+}
+.card > .items:last-child > li:last-child {
+  padding-bottom: 0;
 }
 .actions {
   display: flex;
@@ -214,13 +256,17 @@ main {
   white-space: nowrap;
 }
 .badge {
-  font-size: 0.82rem;
+  display: inline-block;
+  padding: 0.05rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
   font-weight: 600;
   white-space: nowrap;
+  background: color-mix(in srgb, currentcolor 11%, transparent);
 }
 .badge > span {
-  font-size: 0.7em;
-  vertical-align: 0.1em;
+  font-size: 0.75em;
+  vertical-align: 0.08em;
 }
 .badge.good {
   color: var(--good);
@@ -232,7 +278,9 @@ main {
   color: var(--bad);
 }
 .badge.plain {
+  padding-inline: 0;
   color: var(--muted);
+  background: none;
 }
 
 /* Controls */
@@ -283,7 +331,21 @@ textarea {
   width: 100%;
   min-width: 0;
 }
+select {
+  appearance: none;
+  padding-right: 2rem;
+  /* The arrow, drawn because the panel allows no images in styles. */
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(-45deg, transparent 50%, var(--muted) 50%);
+  background-position:
+    right 1.05rem center,
+    right 0.75rem center;
+  background-size: 0.3rem 0.3rem;
+  background-repeat: no-repeat;
+}
 textarea {
+  display: block;
   resize: vertical;
   font:
     0.88rem / 1.6 ui-monospace,
@@ -293,20 +355,26 @@ textarea {
 .actions > select {
   width: auto;
 }
-.grid {
+/* Columns of one width on all cards, so that fields line up and stay short. */
+.grid,
+.halves {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
-  gap: 0.25rem 1.25rem;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr));
+  gap: 1rem 1.25rem;
+  margin-bottom: 1rem;
+}
+.halves {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr));
+}
+.grid > .wide {
+  grid-column: 1 / -1;
 }
 .field {
   border: 0;
-  margin: 0 0 0.9rem;
+  margin: 0 0 1rem;
   padding: 0;
   min-width: 0;
   display: block;
-}
-.field.wide {
-  grid-column: 1 / -1;
 }
 .field-label {
   display: flex;
@@ -316,6 +384,11 @@ textarea {
 }
 .field-label .link {
   font-size: 0.82rem;
+}
+.grid > .field,
+.halves > .field,
+.grid > .halves {
+  margin-bottom: 0;
 }
 label,
 legend {
@@ -365,7 +438,7 @@ input[aria-invalid="true"] {
   padding: 0;
   border: 0;
   border-radius: 11px;
-  background: var(--muted);
+  background: var(--off);
   position: relative;
   cursor: pointer;
 }
@@ -441,14 +514,24 @@ input.chip-input {
 }
 
 /* Lists and tables */
+.card > details {
+  margin-bottom: 1rem;
+}
+.card > details > .items {
+  margin-top: 0.75rem;
+}
+.pool .items details {
+  margin-top: 0.4rem;
+}
 .items > li {
   border-top: 1px solid var(--line);
   padding: 0.7rem 0;
 }
 .items details > :not(summary) {
-  margin-top: 0.75rem;
+  margin: 1rem 0 0 1.1rem;
 }
-.items details > summary .help {
+.items summary .help,
+.items summary .issue {
   display: block;
 }
 .row {
@@ -465,16 +548,40 @@ input.chip-input {
   min-width: 0;
 }
 summary {
+  display: flex;
+  gap: 0.65rem;
   cursor: pointer;
+  list-style: none;
 }
-summary.row {
-  display: list-item;
+summary::-webkit-details-marker {
+  display: none;
+}
+summary::before {
+  content: "";
+  flex: none;
+  width: 0.45rem;
+  height: 0.45rem;
+  margin-top: 0.45em;
+  border: solid var(--muted);
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+  transition: transform 0.12s;
+}
+details[open] > summary::before {
+  transform: rotate(45deg);
 }
 .record {
-  align-items: end;
+  display: grid;
+  grid-template-columns: 2fr 2fr minmax(8rem, 1fr) auto;
+  align-items: start;
+  gap: 0.5rem 1rem;
 }
+.record .field {
+  margin: 0;
+}
+/* Level with the input below the label. */
 .record > button {
-  margin-bottom: 0.9rem;
+  margin-top: 1.7rem;
   justify-self: start;
 }
 .pool {
@@ -507,8 +614,12 @@ th.num {
 }
 th,
 td {
-  padding: 0.35rem 0.6rem 0.35rem 0;
+  padding: 0.4rem 1rem 0.4rem 0;
   border-bottom: 1px solid var(--line);
+}
+th:last-child,
+td:last-child {
+  padding-right: 0;
 }
 td.domain {
   overflow-wrap: anywhere;
@@ -695,10 +806,11 @@ i.blocked {
 /* Bars and gates */
 .savebar {
   position: fixed;
-  right: 1rem;
+  right: 0;
   bottom: 1rem;
-  left: 216px;
-  max-width: 1040px;
+  left: 200px;
+  width: min(100% - 200px - 3rem, 1032px);
+  margin-inline: auto;
   display: flex;
   align-items: center;
   gap: 0.6rem;
@@ -746,20 +858,41 @@ main:has(~ .savebar) {
 }
 
 @media (max-width: 760px) {
+  html {
+    scroll-padding-top: 4.5rem;
+  }
   .shell {
     display: block;
   }
+  /* The name scrolls away, and the pages stay. */
   nav {
-    position: static;
+    top: -3.25rem;
     height: auto;
-    padding: 0.75rem;
+    padding: 0.75rem 0.5rem 0.25rem;
     border-right: 0;
     border-bottom: 1px solid var(--line);
     gap: 0.5rem;
   }
+  nav .brand {
+    height: 2rem;
+  }
   nav ul {
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+  }
+  nav li + li {
+    margin-top: 0;
+  }
+  nav li a {
+    flex-direction: column;
+    gap: 0.1rem;
+    padding: 0.35rem 0;
+    font-size: 0.68rem;
+  }
+  nav li a[aria-current] {
+    background: none;
+    color: var(--accent);
   }
   nav .version {
     display: none;
@@ -777,8 +910,39 @@ main:has(~ .savebar) {
     padding: 1rem;
     padding-bottom: 7rem;
   }
+  /* The buttons of a card stay beside its title, and the text gets the whole width. */
+  .card > header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.35rem 0.75rem;
+  }
+  .card > header > :first-child {
+    display: contents;
+  }
+  .card > header .help {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+  /* Phones zoom into fields with smaller text. */
+  input:not([type="checkbox"]),
+  select,
+  textarea {
+    font-size: 16px;
+  }
   .savebar {
-    left: 1rem;
+    left: 0;
+    width: calc(100% - 1.5rem);
+    bottom: 0.75rem;
+  }
+  .items details > :not(summary) {
+    margin-left: 0;
+  }
+  .record {
+    grid-template-columns: 1fr;
+  }
+  .record > button {
+    margin-top: 0;
   }
   /* The column with the result is out of sight here. */
   tr.blocked td.domain .link {
@@ -789,7 +953,8 @@ main:has(~ .savebar) {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .toggle input::after {
+  .toggle input::after,
+  summary::before {
     transition: none;
   }
 }

@@ -239,7 +239,14 @@ function Lists() {
           </ul>
         </details>
       )}
-      <Num path="filter.update_hours" label="Update every" unit="hours" help="0 updates only when you ask." />
+      <div class="grid">
+        <Num
+          path="filter.update_hours"
+          label="Update every"
+          unit="hours"
+          help="0 updates only when you ask."
+        />
+      </div>
     </Card>
   );
 }
@@ -264,7 +271,7 @@ function ListItem({ index, statuses }: { index: number; statuses: ListStatus[] |
   return (
     <li>
       <details>
-        <summary class="row">
+        <summary>
           <span class="grow">
             <strong>{list.name || list.id}</strong> {state()}
             <span class="help">
@@ -379,13 +386,15 @@ function Policy({ index }: { index: number }) {
     <li>
       <details>
         <summary>
-          <strong>{policy.name}</strong>{' '}
-          <span class="help">
-            {policy.blocking
-              ? policy.lists
-                ? `${chosen.length} of ${lists.length} lists`
-                : 'All lists'
-              : 'Blocks nothing'}
+          <span class="grow">
+            <strong>{policy.name}</strong>
+            <span class="help">
+              {policy.blocking
+                ? policy.lists
+                  ? `${chosen.length} of ${lists.length} lists`
+                  : 'All lists'
+                : 'Blocks nothing'}
+            </span>
           </span>
         </summary>
         <div class="grid">
@@ -417,8 +426,10 @@ function Policy({ index }: { index: number }) {
                 ))}
             </div>
           </fieldset>
-          <Lines path={`${path}.block`} label="Always block" placeholder="games.example.com" />
-          <Lines path={`${path}.allow`} label="Always allow" placeholder="school.example.com" />
+          <div class="halves wide">
+            <Lines path={`${path}.block`} label="Always block" placeholder="games.example.com" />
+            <Lines path={`${path}.allow`} label="Always allow" placeholder="school.example.com" />
+          </div>
           <Select
             path={`${path}.refused_certificate`}
             label="Apps that refuse the inspection certificate"

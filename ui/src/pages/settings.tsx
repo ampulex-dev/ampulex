@@ -22,6 +22,7 @@ export function Settings() {
         />
         <Bind path="panel.bind" label="Open the panel on" />
         <div class="grid">
+          <Text path="server.name" label="Name of this server" />
           <Num path="panel.port" label="Port" min={1} max={65535} />
           <Select
             path="panel.tls"
@@ -32,34 +33,35 @@ export function Settings() {
               ['off', 'None: behind a reverse proxy with HTTPS'],
             ]}
           />
+          <Num path="panel.session_hours" label="Stay logged in for" unit="hours" min={1} />
+        </div>
+        <div class="halves">
           <Text path="panel.cert" label="Certificate file" placeholder="Self-signed" />
           <Text path="panel.key" label="Key file" placeholder="Self-signed" />
-          <Num path="panel.session_hours" label="Stay logged in for" unit="hours" min={1} />
-          <Text path="server.name" label="Name of this server" />
+          <Lines
+            path="panel.allow"
+            label="Clients that may open the panel"
+            help="private, onlink, any, an address or a network."
+          />
+          <Lines
+            path="panel.hosts"
+            label="Host names of the panel"
+            placeholder="dns.home.example"
+            help="IP addresses and localhost always work. Other names must be listed, which stops attacks through DNS."
+          />
         </div>
-        <Lines
-          path="panel.allow"
-          label="Clients that may open the panel"
-          help="private, onlink, any, an address or a network."
-        />
-        <Lines
-          path="panel.hosts"
-          label="Host names of the panel"
-          placeholder="dns.home.example"
-          help="IP addresses and localhost always work. Other names must be listed, which stops attacks through DNS."
-        />
       </Card>
 
       <Limits />
 
       <Card title="Privacy">
-        <Select
-          path="log.queries"
-          label="Queries in the log"
-          options={LOG_MODES}
-          help="Counters and charts work in every case. A policy can have its own choice."
-        />
         <div class="grid">
+          <Select
+            path="log.queries"
+            label="Queries in the log"
+            options={LOG_MODES}
+            help="Counters and charts work in every case. A policy can have its own choice."
+          />
           <Num
             path="log.keep_days"
             label="Delete entries after"
@@ -67,12 +69,14 @@ export function Settings() {
             help="0 keeps them until the log is full."
           />
         </div>
-        <Lines
-          path="log.exclude"
-          label="Names that are never in the log"
-          placeholder="bank.example"
-          help="With their subdomains. Counters and the chart still count them. Entries from before stay."
-        />
+        <div class="halves">
+          <Lines
+            path="log.exclude"
+            label="Names that are never in the log"
+            placeholder="bank.example"
+            help="With their subdomains. Counters and the chart still count them. Entries from before stay."
+          />
+        </div>
         <Toggle
           path="log.anonymize"
           label="Hide clients"
@@ -94,24 +98,28 @@ export function Settings() {
           label="Refuse public names that lead to private addresses"
           help="Some services need such names, for example Plex. Names with a record or route still work."
         />
-        <Lines
-          path="dns.rebind_exceptions"
-          label="Domains that may lead to private addresses"
-          placeholder="plex.direct"
-          help="With their subdomains."
-        />
+        <div class="halves">
+          <Lines
+            path="dns.rebind_exceptions"
+            label="Domains that may lead to private addresses"
+            placeholder="plex.direct"
+            help="With their subdomains."
+          />
+        </div>
       </Card>
 
       <Card
         title="Certificate authorities"
         help="For encrypted upstreams and lists on servers whose certificate comes from your own authority."
       >
-        <Lines
-          path="server.extra_authorities"
-          label="Files with your authorities"
-          placeholder="/etc/ampulex/home-ca.pem"
-          help="PEM files on this server, trusted in addition to the public authorities. The daemon has to be able to read them."
-        />
+        <div class="halves">
+          <Lines
+            path="server.extra_authorities"
+            label="Files with your authorities"
+            placeholder="/etc/ampulex/home-ca.pem"
+            help="PEM files on this server, trusted in addition to the public authorities. The daemon has to be able to read them."
+          />
+        </div>
       </Card>
 
       <Password />
