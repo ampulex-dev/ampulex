@@ -15,6 +15,7 @@ import { post } from '../api.ts';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, NumberInput, noteBelow, Select, Text, Toggle } from '../fields.tsx';
 import { milliseconds, number, queries } from '../format.ts';
+import { useAdding } from '../lead.ts';
 import { BLOCK_MODES } from '../options.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Action, Badge, Card, Empty, Sections } from '../ui.tsx';
@@ -199,6 +200,7 @@ function usePoolNames(): [string, string][] {
 function Upstreams() {
   const pools = useStore((s) => s.value<PoolConfig[]>('dns.pool'));
   const { data } = usePolling<UpstreamStatus[]>('/upstreams', 3);
+  const [list, adding] = useAdding<HTMLDivElement>(pools.length);
   return (
     <Card
       title="Upstream servers"
@@ -208,40 +210,44 @@ function Upstreams() {
         <button
           type="button"
           onClick={() =>
-            store.append('dns.pool', {
-              name: uniqueId(
-                'pool',
-                pools.map((p) => p.name),
-              ),
-              strategy: 'strict',
-              upstreams: ['udp://192.168.1.1'],
-              fallback: null,
-            })
+            adding(() =>
+              store.append('dns.pool', {
+                name: uniqueId(
+                  'pool',
+                  pools.map((p) => p.name),
+                ),
+                strategy: 'strict',
+                upstreams: ['udp://192.168.1.1'],
+                fallback: null,
+              }),
+            )
           }
         >
           Add pool
         </button>
       }
     >
-      {pools.map((pool, index) => (
-        <Pool
-          key={index}
-          index={index}
-          pool={pool}
-          others={pools.map((p) => p.name).filter((name) => name !== pool.name)}
-          status={data?.filter((s) => s.pool === pool.name) ?? []}
-          remove={
-            pools.length > 1
-              ? () => {
-                  // If the first one is in this network, its names would go to the next one.
-                  const question = `Names without a route go to the first pool. That would be “${pools[1]?.name}” instead of “${pool.name}”. Remove it?`;
-                  if (index === 0 && !window.confirm(question)) return;
-                  store.removeAt('dns.pool', index);
-                }
-              : undefined
-          }
-        />
-      ))}
+      <div ref={list}>
+        {pools.map((pool, index) => (
+          <Pool
+            key={index}
+            index={index}
+            pool={pool}
+            others={pools.map((p) => p.name).filter((name) => name !== pool.name)}
+            status={data?.filter((s) => s.pool === pool.name) ?? []}
+            remove={
+              pools.length > 1
+                ? () => {
+                    // If the first one is in this network, its names would go to the next one.
+                    const question = `Names without a route go to the first pool. That would be “${pools[1]?.name}” instead of “${pool.name}”. Remove it?`;
+                    if (index === 0 && !window.confirm(question)) return;
+                    store.removeAt('dns.pool', index);
+                  }
+                : undefined
+            }
+          />
+        ))}
+      </div>
       <div class="grid">
         <Num path="dns.timeout_ms" label="Give up after" unit="ms" min={250} max={60000} />
       </div>
@@ -286,8 +292,9 @@ function Pool(props: {
   const users = useStore((s) => (s.draft ? poolUsers(s.draft, props.index).join('; ') : ''));
   // The pool whose removal was refused. Another one may take its place here.
   const [refused, setRefused] = useState('');
+  const [list, adding] = useAdding<HTMLUListElement>(upstreams.length);
   return (
-    <div class={`pool${issue ? ' invalid' : ''}`} data-path="dns.pool.*.upstreams">
+    <div class={`pool${issue ? ' invalid' : ''}`}>
       <div class="grid">
         <Text
           path={`${path}.name`}
@@ -312,10 +319,11 @@ function Pool(props: {
           options={props.others.map((name) => [name, `Use pool ${name}`])}
         />
       </div>
-      <ul class="items">
+      <ul class="items" ref={list} data-path={`${path}.upstreams`}>
         {upstreams.map((upstream, index) => (
           <Upstream
             key={index}
+            path={`${path}.upstreams.${index}`}
             detail={toDetail(upstream)}
             weighted={strategy === 'weighted'}
             status={props.status.find((s) => s.url === toDetail(upstream).url)}
@@ -338,7 +346,10 @@ function Pool(props: {
           onChange={(e) => {
             const url = e.currentTarget.value;
             e.currentTarget.value = '';
-            store.append(`${path}.upstreams`, url === 'other' ? 'https://' : url);
+            const add = () => store.append(`${path}.upstreams`, url === 'other' ? 'https://' : url);
+            // Only the address of another one is still to be typed.
+            if (url === 'other') adding(add);
+            else add();
           }}
         >
           <option value="" disabled>
@@ -372,6 +383,7 @@ function Pool(props: {
 }
 
 function Upstream(props: {
+  path: string;
   detail: UpstreamDetail;
   weighted: boolean;
   status: UpstreamStatus | undefined;
@@ -395,7 +407,7 @@ function Upstream(props: {
     setResult({ server, text });
   };
   return (
-    <li>
+    <li data-path={props.path}>
       <div class="row">
         <input
           class="grow"
@@ -466,6 +478,7 @@ function Upstream(props: {
 function Routes() {
   const pools = usePoolNames();
   const count = useStore((s) => s.value<RouteConfig[]>('dns.route').length);
+  const [list, adding] = useAdding<HTMLDivElement>(count);
   return (
     <Card
       title="Routes"
@@ -475,11 +488,13 @@ function Routes() {
         <button
           type="button"
           onClick={() =>
-            store.append('dns.route', {
-              domains: ['lan'],
-              pool: pools[0]?.[0] ?? 'main',
-              fallback: NO_FALLBACK,
-            })
+            adding(() =>
+              store.append('dns.route', {
+                domains: ['lan'],
+                pool: pools[0]?.[0] ?? 'main',
+                fallback: NO_FALLBACK,
+              }),
+            )
           }
         >
           Add route
@@ -487,47 +502,53 @@ function Routes() {
       }
     >
       {count === 0 && <Empty>All domains use the first pool.</Empty>}
-      {Array.from({ length: count }, (_, index) => (
-        <div class="pool" key={index}>
-          <div class="halves">
-            <Lines path={`dns.route.${index}.domains`} label="Domains, with their subdomains" />
+      <div ref={list}>
+        {Array.from({ length: count }, (_, index) => (
+          <div class="pool" key={index}>
+            <div class="halves">
+              <Lines path={`dns.route.${index}.domains`} label="Domains, with their subdomains" />
+            </div>
+            <div class="grid">
+              <Select path={`dns.route.${index}.pool`} label="Pool" options={pools} />
+              <Select
+                path={`dns.route.${index}.fallback`}
+                label="When the pool fails"
+                empty="Follow the pool’s fallback"
+                options={[
+                  [NO_FALLBACK, 'Fail; never ask anyone else'],
+                  ...pools.map(([n]): [string, string] => [n, `Use pool ${n}`]),
+                ]}
+              />
+            </div>
+            <button type="button" class="danger" onClick={() => store.removeAt('dns.route', index)}>
+              Remove route
+            </button>
           </div>
-          <div class="grid">
-            <Select path={`dns.route.${index}.pool`} label="Pool" options={pools} />
-            <Select
-              path={`dns.route.${index}.fallback`}
-              label="When the pool fails"
-              empty="Follow the pool’s fallback"
-              options={[
-                [NO_FALLBACK, 'Fail; never ask anyone else'],
-                ...pools.map(([n]): [string, string] => [n, `Use pool ${n}`]),
-              ]}
-            />
-          </div>
-          <button type="button" class="danger" onClick={() => store.removeAt('dns.route', index)}>
-            Remove route
-          </button>
-        </div>
-      ))}
+        ))}
+      </div>
     </Card>
   );
 }
 
 function Records() {
   const count = useStore((s) => s.value<RecordConfig[]>('dns.record').length);
+  const [list, adding] = useAdding<HTMLUListElement>(count);
   return (
     <Card
       title="Local records"
       id="dns/records"
       help="Names of your own machines. *.apps.lan covers all subdomains. The value is an address or another name."
       actions={
-        <button type="button" onClick={() => store.append('dns.record', { name: '', value: '', ttl: 300 })}>
+        <button
+          type="button"
+          onClick={() => adding(() => store.append('dns.record', { name: '', value: '', ttl: 300 }))}
+        >
           Add record
         </button>
       }
     >
       {count === 0 && <Empty>No records.</Empty>}
-      <ul class="items">
+      <ul class="items" ref={list}>
         {Array.from({ length: count }, (_, index) => (
           <li key={index} class="record">
             <Text path={`dns.record.${index}.name`} label="Name" placeholder="nas.lan" />

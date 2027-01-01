@@ -7,6 +7,7 @@ import { App, SaveBar } from '../src/app.tsx';
 import { Bind } from '../src/bind.tsx';
 import { Lines, Num, Size } from '../src/fields.tsx';
 import { moment } from '../src/format.ts';
+import { showSetting } from '../src/lead.ts';
 import { Devices } from '../src/pages/devices.tsx';
 import { Dns } from '../src/pages/dns.tsx';
 import { Filters } from '../src/pages/filters.tsx';
@@ -500,7 +501,7 @@ describe('lists that policies use', () => {
 
   test('all of them is another choice than none', async () => {
     await filters(undefined);
-    const chip = (name: string) => button(find(page.root, '[data-path="policy.*.lists"]'), name);
+    const chip = (name: string) => button(find(page.root, '[data-path="policy.0.lists"]'), name);
     await click(chip('Ads'));
     expect(policies()).toEqual([['ads']]);
     await click(chip('Ads'));
@@ -993,6 +994,168 @@ describe('the sections of a long page', () => {
     expect(sectionAt([80, 600, 1200], 1000)).toBe(0);
     expect(sectionAt([-500, 250, 900], 1000)).toBe(1);
     expect(sectionAt([400, 900], 1000)).toBe(0);
+  });
+});
+
+describe('what needs attention', () => {
+  const focused = () => page.window.document.activeElement as unknown as HTMLInputElement;
+  /** Presses Ctrl+S, and tells whether the browser was kept from saving the page. */
+  const pressSave = () => {
+    const event = new Event('keydown', { bubbles: true, cancelable: true });
+    Object.assign(event, { key: 's', ctrlKey: true });
+    dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  const go = async (hash: string) => {
+    location.hash = hash;
+    await act(() => void dispatchEvent(new Event('hashchange')));
+    await settle();
+  };
+  beforeEach(() => page.daemon.empty('/interfaces', '/upstreams', '/devices', '/lists'));
+
+  for (const [name, content, path] of [
+    ['Add device', <Devices key="device" capabilities={{} as Capabilities} />, 'device.0.name'],
+    ['Add policy', <Filters key="policy" />, 'policy.0.name'],
+    ['Add pool', <Dns key="pool" />, 'dns.pool.1.name'],
+    ['Add route', <Dns key="route" />, 'dns.route.0.domains'],
+    ['Add record', <Dns key="record" />, 'dns.record.0.name'],
+  ] as const) {
+    test(`“${name}” goes on in the first field of the new entry`, async () => {
+      await show(page, content);
+      await click(button(page.root, name));
+      const field = focused().closest<HTMLElement>('[data-path]');
+      expect(field?.dataset.path).toBe(path);
+      expect(field?.closest('details')?.open ?? true).toBe(true);
+    });
+  }
+
+  test('a client becomes a device with its details open, ready for a name', async () => {
+    page.daemon.on('GET /devices', () => [{ address: '10.0.0.7', last_seen: 1, queries: 1, blocked: 0 }]);
+    await show(page, <Devices capabilities={{} as Capabilities} />);
+    await click(button(page.root, 'Configure'));
+    expect(focused().value).toBe('10.0.0.7');
+    expect(focused().closest('details')?.open).toBe(true);
+  });
+
+  test('a known server is added without leaving the list of servers, and another address is asked for', async () => {
+    await show(page, <Dns />);
+    const servers = find<HTMLSelectElement>(page.root, '[aria-label="Add a server"]');
+    await choose(servers, 'https://dns.google/dns-query');
+    expect(focused().tagName).toBe('BODY');
+    await choose(servers, 'other');
+    expect(focused().value).toBe('https://');
+  });
+
+  test('an error of another page is a link to its field', async () => {
+    loggedIn();
+    store.draft = {
+      ...config(),
+      device: [{ id: 'tv', name: 'TV', match: ['x'], policy: 'default' }],
+    } as Config;
+    store.issues = [{ path: 'device.0.match.0', message: 'not an address' }];
+    store.error = '1 setting is invalid';
+    location.hash = '#filters';
+    await show(page, <App />);
+    await click(button(page.root, 'device.0.match.0'));
+    await go(location.hash);
+    expect(location.hash).toBe('#devices');
+    expect(focused().closest<HTMLElement>('[data-path]')?.dataset.path).toBe('device.0.match');
+    expect(focused().closest('details')?.open).toBe(true);
+  });
+
+  test('an error about a whole entry leads to its first field', async () => {
+    store.draft = {
+      ...config(),
+      device: [{ id: 'tv', name: 'TV', match: ['x'], policy: 'default' }],
+    } as Config;
+    const content = (
+      <main>
+        <Devices capabilities={{} as Capabilities} />
+      </main>
+    );
+    await show(page, content);
+    expect(showSetting('device.0')).toBe(true);
+    expect(focused().value).toBe('TV');
+    expect(showSetting('dns.port')).toBe(false);
+  });
+
+  test('a save that is refused goes to the first error, and one that is not says so for a moment', async () => {
+    const issues = [{ path: 'dns.port', message: 'too large' }];
+    page.daemon.on('PUT /config', () => new Refusal(422, '1 setting is invalid', issues));
+    const content = (
+      <>
+        <main>
+          <Num path="dns.port" label="Port" />
+        </main>
+        <SaveBar />
+      </>
+    );
+    await show(page, content);
+    await type(input(), '99999');
+    await click(button(page.root, 'Save'));
+    expect(page.root.textContent).toContain('1 setting is invalid');
+    expect(focused()).toBe(input());
+    acceptsSaves();
+    await click(button(page.root, 'Save'));
+    expect(page.root.textContent).toContain('Saved.');
+    await settle(3000);
+    expect(page.root.textContent).not.toContain('Saved.');
+    // A change that is given up is not what was saved.
+    await type(input(), '54');
+    await click(button(page.root, 'Save'));
+    await type(input(), '55');
+    await settle();
+    await click(button(page.root, 'Discard'));
+    expect(page.root.textContent).not.toContain('Saved.');
+  });
+
+  test('Ctrl+S finishes the edit of a name first, so that what uses it follows', async () => {
+    const policies = [{ name: 'kids', blocking: true, block: [], allow: [], refused_certificate: 'pass' }];
+    const device = [{ id: 'tv', name: 'TV', match: ['10.0.0.9'], policy: 'kids' }];
+    store.draft = store.saved = { ...config(), policy: policies, device } as unknown as Config;
+    let sent: { config?: Config } = {};
+    page.daemon.on('GET /config', () => document_(sent.config as Config, 'r2'));
+    page.daemon.on('PUT /config', (body) => {
+      sent = body as typeof sent;
+      return { revision: 'r2', warnings: [] };
+    });
+    const content = (
+      <>
+        <main>
+          <Filters />
+        </main>
+        <SaveBar />
+      </>
+    );
+    await show(page, content);
+    const name = find<HTMLInputElement>(page.root, '[data-path="policy.0.name"] input');
+    await act(() => name.focus());
+    await type(name, 'children');
+    // A browser reports the change when the field is left.
+    name.addEventListener('blur', () => name.dispatchEvent(new Event('change', { bubbles: true })), {
+      once: true,
+    });
+    await act(() => void pressSave());
+    await settle();
+    expect(sent.config?.device[0]?.policy).toBe('children');
+    expect(focused()).toBe(name);
+  });
+
+  test('a new server does not open its further settings', async () => {
+    await show(page, <Dns />);
+    await choose(find(page.root, '[aria-label="Add a server"]'), 'other');
+    expect([...page.root.querySelectorAll('details')].map((details) => details.open)).toEqual([false, false]);
+  });
+
+  test('Ctrl+S saves what was changed', async () => {
+    acceptsSaves();
+    await show(page, <SaveBar />);
+    expect(pressSave()).toBe(true);
+    expect(page.daemon.requests).toEqual([]);
+    await act(() => store.set('server.name', 'x'));
+    pressSave();
+    await settle();
+    expect(page.daemon.requests).toContain('PUT /config');
   });
 });
 
