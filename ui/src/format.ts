@@ -54,6 +54,17 @@ export function duration(seconds: number): string {
   return `${Math.floor(seconds / first[0])} ${first[1]}${rest && second ? ` ${rest} ${second[1]}` : ''}`;
 }
 
+/** A duration in larger units, when that says the same in fewer digits. */
+export function inLargerUnits(value: number, unit: string): string | null {
+  const unitSeconds = { ms: 0.001, s: 1, hours: 3600 }[unit];
+  const largest = { ms: 1, s: 60, hours: 86_400 }[unit];
+  if (!unitSeconds || !largest) return null;
+  const seconds = value * unitSeconds;
+  // `duration` has two units, so what is below them has to be nothing.
+  const precision = seconds < 3600 ? 1 : seconds < 86_400 ? 60 : 3600;
+  return seconds >= largest && seconds % precision === 0 ? duration(seconds) : null;
+}
+
 export function ago(unixSeconds: number, now = Date.now() / 1000): string {
   if (unixSeconds === 0) return 'never';
   const seconds = Math.max(0, Math.floor(now - unixSeconds));
@@ -62,6 +73,10 @@ export function ago(unixSeconds: number, now = Date.now() / 1000): string {
 
 /** A date without a time. */
 export const calendarDate = (unixSeconds: number) => new Date(unixSeconds * 1000).toLocaleDateString();
+
+/** Whether only this machine has the address. */
+export const isLoopback = (address: string) =>
+  address === 'localhost' || address === '::1' || address.startsWith('127.');
 
 /** Hours and minutes. */
 export const clock = (unixSeconds: number) => CLOCK.format(unixSeconds * 1000);

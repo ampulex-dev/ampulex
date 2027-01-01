@@ -11,6 +11,7 @@ import {
   calendarDate,
   clock,
   duration,
+  inLargerUnits,
   milliseconds,
   parseBytes,
   percent,
@@ -118,6 +119,24 @@ test('sizes and times', () => {
   const afternoon = new Date(2027, 0, 15, 13, 5).getTime() / 1000;
   expect(clock(afternoon)).toBe('13:05');
   expect(calendarDate(afternoon)).toContain('2027');
+});
+
+test('numbers have a larger unit beside them when it is exact', () => {
+  const cases: [number, string, string | null][] = [
+    [300, 's', '5 min'],
+    [86_400, 's', '1 d'],
+    [5400, 's', '1 h 30 min'],
+    [86_401, 's', null],
+    [30, 's', null],
+    [0, 's', null],
+    [168, 'hours', '7 d'],
+    [12, 'hours', null],
+    [5000, 'ms', '5 s'],
+    [250, 'ms', null],
+    [7, 'days', null],
+  ];
+  for (const [value, unit, text] of cases)
+    expect([value, unit, inLargerUnits(value, unit)]).toEqual([value, unit, text]);
 });
 
 test('what was thrown is said by its message', () => {

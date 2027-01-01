@@ -12,7 +12,7 @@ import type {
   UpstreamTestResult,
 } from '../api.gen.ts';
 import { post } from '../api.ts';
-import { Bind } from '../bind.tsx';
+import { AccessHelp, Bind } from '../bind.tsx';
 import { Lines, Num, NumberInput, noteBelow, Select, Text, Toggle } from '../fields.tsx';
 import { milliseconds, number, queries } from '../format.ts';
 import { useAdding } from '../lead.ts';
@@ -110,7 +110,11 @@ export function Dns() {
           <Lines
             path="dns.allow"
             label="Clients that get answers"
-            help="private, onlink, any, an address or a network such as 192.168.1.0/24. Never allow “any” on a server that the internet can reach."
+            help={
+              <>
+                <AccessHelp /> Never allow <code>any</code> on a server that the internet can reach.
+              </>
+            }
           />
           <Lines
             path="dns.rate_limit_exempt"

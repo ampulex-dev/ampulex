@@ -3,10 +3,20 @@ import { call, post } from '../api.ts';
 import type { PageProps } from '../app.tsx';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Toggle } from '../fields.tsx';
-import { bytes, calendarDate, number } from '../format.ts';
+import { bytes, calendarDate, isLoopback, number } from '../format.ts';
 import { usePolling, useStore } from '../store.ts';
 import { Action, Ago, Badge, Card, Empty, Sections } from '../ui.tsx';
 import { LEVELS } from './devices.tsx';
+
+/** As other devices reach it, when this browser has such an address too. */
+function EnrollmentAddress() {
+  const port = useStore((s) => s.value<number>('enroll.port'));
+  const host = location.hostname;
+  if (isLoopback(host.replace(/^\[|\]$/g, '')))
+    return <code>{`http://<address of this server>:${port}`}</code>;
+  const address = `http://${host}:${port}`;
+  return <a href={address}>{address}</a>;
+}
 
 function Pairs({ pairs }: { pairs: PassthroughPair[] }) {
   return (
@@ -30,7 +40,6 @@ const SECTIONS: [id: string, label: string][] = [
 
 export function ProxyPage({ capabilities }: PageProps) {
   const saved = useStore((s) => s.saved?.proxy.enabled ?? false);
-  const enrollPort = useStore((s) => s.value<number>('enroll.port'));
   const redirects = useStore((s) => s.value<boolean>('transparent.enabled'));
   const { data, reload } = usePolling<ProxyStatus>('/proxy', 3);
   const then = (request: Promise<unknown>) => request.then(reload);
@@ -192,7 +201,11 @@ export function ProxyPage({ capabilities }: PageProps) {
       <Card
         title="Enrollment page"
         id="proxy/enrollment"
-        help={`Devices open http://<server>:${enrollPort} to install the CA and find the proxy settings.`}
+        help={
+          <>
+            Devices open <EnrollmentAddress /> to install the CA and find the proxy settings.
+          </>
+        }
       >
         <Toggle path="enroll.enabled" label="Serve the enrollment page while the proxy runs" />
         <Bind path="enroll.bind" label="Serve it on" />

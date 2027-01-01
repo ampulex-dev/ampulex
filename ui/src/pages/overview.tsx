@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { Count, ListenerStatus, Stats, Status } from '../api.gen.ts';
 import { get, listen, post, whileVisible } from '../api.ts';
 import { QueryChart } from '../chart.tsx';
-import { bytes, compact, duration, milliseconds, number, percent, queries } from '../format.ts';
+import { bytes, compact, duration, isLoopback, milliseconds, number, percent, queries } from '../format.ts';
 import { sourceTitle } from '../sources.tsx';
 import { usePolling } from '../store.ts';
 import { Action, Badge, Card, Empty, Meter } from '../ui.tsx';
@@ -208,8 +208,6 @@ const LIMIT_NAMES: Record<string, string> = {
   'proxy.max_connections': 'Proxy connections',
 };
 const COUNTED = new Set(['limits.tcp_connections', 'limits.inflight', 'proxy.max_connections']);
-
-const isLoopback = (address: string) => address === '::1' || address.startsWith('127.');
 
 /**
  * The addresses of this server that devices can use for DNS, and the port.

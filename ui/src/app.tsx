@@ -264,6 +264,10 @@ export function SaveBar() {
 function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
   const setup = info.setup_required;
   const [token, setToken] = useState(() => /^#setup=([0-9a-f]+)$/.exec(location.hash)?.[1] ?? '');
+  // The link that the daemon prints has it, so there is nothing to ask unless it is refused.
+  const [asksToken, setAsksToken] = useState(!token);
+  const form = useRef<HTMLFormElement>(null);
+  useEffect(() => form.current?.querySelector('input')?.focus(), []);
   const [password, setPassword] = useState('');
   const [repeated, setRepeated] = useState('');
   const [profile, setProfile] = useState<Profile | ''>('');
@@ -287,20 +291,22 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
       await onDone();
     } catch (failure) {
       setError(messageOf(failure));
+      setAsksToken(true);
     } finally {
       setBusy(false);
     }
   };
   return (
     <main class="gate">
-      <form onSubmit={submit}>
+      <form ref={form} onSubmit={submit}>
         <img src="/icon.svg" alt="" width="48" height="48" />
         <h1>{setup ? 'Welcome to Ampulex' : info.name}</h1>
-        {setup && (
+        {setup && <p class="help">Choose a password for this control panel.</p>}
+        {setup && asksToken && (
           <>
             <p class="help">
-              The daemon printed a setup token when it started. On Linux, find it with{' '}
-              <code>journalctl -u ampulexd</code> or <code>docker logs</code>.
+              Ampulex printed a setup token when it started. Find it with <code>journalctl -u ampulexd</code>,{' '}
+              <code>docker logs</code> or, on OpenWrt, <code>logread</code>.
             </p>
             <label>
               Setup token
@@ -321,6 +327,7 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
             required
             // At a login, only the daemon knows what it accepted.
             minLength={setup ? 8 : undefined}
+            placeholder={setup ? 'At least 8 characters' : undefined}
             autocomplete={setup ? 'new-password' : 'current-password'}
             onInput={(e) => setPassword(e.currentTarget.value)}
           />
