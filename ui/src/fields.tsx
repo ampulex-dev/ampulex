@@ -228,6 +228,23 @@ export function Size(props: Common & { used?: number; minimum: string }) {
   );
 }
 
+/** A switch without a text beside it, for a row that says what it is about. */
+export function Switch({ path, label }: Common) {
+  const value = useStore((s) => s.value<boolean>(path));
+  return (
+    <input
+      class="switch"
+      type="checkbox"
+      role="switch"
+      aria-label={label}
+      aria-checked={value}
+      checked={value}
+      data-path={path}
+      onChange={(e) => store.set(path, e.currentTarget.checked)}
+    />
+  );
+}
+
 export function Toggle(props: Common & { disabled?: boolean }) {
   const value = useStore((s) => s.value<boolean>(props.path));
   const { id, issue, below } = useControl(props);
@@ -235,6 +252,7 @@ export function Toggle(props: Common & { disabled?: boolean }) {
     <div class="field toggle" data-path={props.path}>
       <input
         id={id}
+        class="switch"
         type="checkbox"
         role="switch"
         aria-checked={value}

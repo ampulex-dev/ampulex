@@ -1,12 +1,12 @@
 import { useState } from 'preact/hooks';
 import type { DeviceConfig, ListConfig, ListStatus, PolicyConfig } from '../api.gen.ts';
 import { post } from '../api.ts';
-import { Lines, Num, Select, Text, Toggle } from '../fields.tsx';
+import { Lines, Num, Select, Switch, Text, Toggle } from '../fields.tsx';
 import { bytes, number } from '../format.ts';
 import { useAdding } from '../lead.ts';
 import { BLOCK_MODES, LOG_MODES } from '../options.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
-import { Action, Ago, Badge, Card, Chip, Empty } from '../ui.tsx';
+import { Action, Ago, Badge, Card, Chip, Details, Empty, Sections } from '../ui.tsx';
 
 const ADGUARD = 'https://adguardteam.github.io/HostlistsRegistry/assets';
 const HAGEZI = 'https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock';
@@ -127,13 +127,21 @@ function removeList(index: number) {
   store.removeAt('filter.list', index);
 }
 
+const SECTIONS: [id: string, label: string][] = [
+  ['filters/lists', 'Lists'],
+  ['filters/rules', 'Your rules'],
+  ['filters/policies', 'Policies'],
+];
+
 export function Filters() {
   return (
     <>
+      <Sections items={SECTIONS} />
       <Lists />
 
       <Card
         title="Your rules"
+        id="filters/rules"
         help={
           <>
             One per line. <code>example.com</code> or <code>||example.com^</code> blocks a domain and its
@@ -188,6 +196,7 @@ function Lists() {
   return (
     <Card
       title="Lists"
+      id="filters/lists"
       help="Lists update in the background. A failed or damaged download never replaces a working version."
       actions={
         <Action
@@ -223,7 +232,7 @@ function Lists() {
         <button type="submit">Add list</button>
       </form>
       {missing.length > 0 && (
-        <details>
+        <Details open={urls.length === 0}>
           <summary>Well-known lists</summary>
           <ul class="items">
             {missing.map(([id, name, location, about]) => (
@@ -238,7 +247,7 @@ function Lists() {
               </li>
             ))}
           </ul>
-        </details>
+        </Details>
       )}
       <div class="grid">
         <Num
@@ -254,6 +263,10 @@ function Lists() {
 
 function ListItem({ index, statuses }: { index: number; statuses: ListStatus[] | null }) {
   const list = useStore((s) => s.value<ListConfig | undefined>(`filter.list.${index}`));
+  // The daemon only knows what is saved.
+  const isSaved = useStore((s) =>
+    s.saved?.filter.list.some((l) => l.id === list?.id && l.url === list.url && l.enabled === list.enabled),
+  );
   // Gone for a moment when the last list is removed.
   if (!list) return null;
   const status = statuses?.find((s) => s.id === list.id && s.url === list.url);
@@ -265,12 +278,13 @@ function ListItem({ index, statuses }: { index: number; statuses: ListStatus[] |
   };
   const state = () => {
     if (!list.enabled) return <Badge kind="plain">Off</Badge>;
+    if (!isSaved) return <Badge kind="plain">Not saved yet</Badge>;
     if (status?.error) return <Badge kind="bad">Not updated</Badge>;
     if (!status?.updated) return <Badge kind="warning">Waiting for download</Badge>;
     return <Badge kind="good">Active</Badge>;
   };
   return (
-    <li>
+    <li class={`switched${list.enabled ? '' : ' off'}`}>
       <details>
         <summary>
           <span class="grow">
@@ -278,20 +292,24 @@ function ListItem({ index, statuses }: { index: number; statuses: ListStatus[] |
             <span class="help">
               {status && status.updated > 0 ? (
                 <>
-                  {`${number(status.domains)} domains, ${number(status.skipped)} rules only for inspected devices or unsupported, ${bytes(status.bytes)}, changed `}
-                  <Ago at={status.updated} />
+                  {number(status.domains)} domains
+                  {/* They are about URLs or pages, which only the proxy sees, or unsupported. */}
+                  {status.skipped > 0 && ` and ${number(status.skipped)} rules that DNS cannot use`},{' '}
+                  {bytes(status.bytes)}, changed <Ago at={status.updated} />
                 </>
-              ) : (
+              ) : !list.enabled ? (
+                'Not downloaded'
+              ) : isSaved ? (
                 'Not downloaded yet'
+              ) : (
+                'Downloaded once you save'
               )}
             </span>
             {status?.error && <span class="issue">{status.error}</span>}
           </span>
         </summary>
         <div class="grid">
-          <Toggle path={`${path}.enabled`} label="Use this list" />
           <Text path={`${path}.name`} label="Name" />
-          <Text path={`${path}.url`} label="Address" />
           <Select
             path={`${path}.kind`}
             label="Purpose"
@@ -300,7 +318,13 @@ function ListItem({ index, statuses }: { index: number; statuses: ListStatus[] |
               ['allow', 'Allow its domains'],
             ]}
           />
-          <Text path={`${path}.id`} label="Id" help="Shown as the reason for a block." onCommit={rename} />
+          <Text
+            path={`${path}.id`}
+            label="Id"
+            help="The name of the list for the file and the API."
+            onCommit={rename}
+          />
+          <Text path={`${path}.url`} label="Address" wide />
         </div>
         <div class="actions">
           {/* The key drops an error of the list that was here before. */}
@@ -312,6 +336,7 @@ function ListItem({ index, statuses }: { index: number; statuses: ListStatus[] |
           </button>
         </div>
       </details>
+      <Switch path={`${path}.enabled`} label={`Use ${list.name || list.id}`} />
     </li>
   );
 }
@@ -335,6 +360,7 @@ function Policies() {
   return (
     <Card
       title="Policies"
+      id="filters/policies"
       help="A policy decides what a device may reach. Devices without one use “default”, which applies every list until you change it here."
       actions={
         <button type="button" onClick={() => adding(add)}>
@@ -361,8 +387,9 @@ function Own(props: {
   help?: string;
 }) {
   const network = useStore((s) => s.value<string | boolean>(props.network));
-  const label = props.options.find(([value]) => value === network)?.[1] ?? network;
-  return <Select {...props} empty={`As the network: ${label}`} />;
+  const label = String(props.options.find(([value]) => value === network)?.[1] ?? network);
+  // What is recommended for the network is no advice for a policy.
+  return <Select {...props} empty={`As the network: ${label.replace(' (recommended)', '')}`} />;
 }
 
 const YES_NO: [boolean, string][] = [
@@ -375,8 +402,16 @@ function Policy({ index }: { index: number }) {
   const lists = useStoreCopy((s) =>
     s.value<ListConfig[]>('filter.list').map(({ id, name }): [string, string] => [id, name || id]),
   );
+  const devices = useStore(
+    (s) => s.value<DeviceConfig[]>('device').filter((d) => d.policy === policy?.name).length,
+  );
   if (!policy) return null;
   const path = `policy.${index}`;
+  const hasMore =
+    policy.refused_certificate === 'block' ||
+    [policy.block_mode, policy.log_queries, policy.block_ipv6, policy.block_private_relay].some(
+      (value) => value !== undefined && value !== null,
+    );
   // Devices on “default” have no policy of their own, so they stay there.
   const rename = (before: string, after: string) => {
     if (before !== DEFAULT_POLICY && !sharedName(before, index) && !sharedName(after, index))
@@ -396,6 +431,7 @@ function Policy({ index }: { index: number }) {
                   ? `${chosen.length} of ${lists.length} lists`
                   : 'All lists'
                 : 'Blocks nothing'}
+              {devices > 0 && `, ${devices} ${devices === 1 ? 'device' : 'devices'}`}
             </span>
           </span>
         </summary>
@@ -432,45 +468,50 @@ function Policy({ index }: { index: number }) {
             <Lines path={`${path}.block`} label="Always block" placeholder="games.example.com" />
             <Lines path={`${path}.allow`} label="Always allow" placeholder="school.example.com" />
           </div>
-          <Select
-            path={`${path}.refused_certificate`}
-            label="Apps that refuse the inspection certificate"
-            options={[
-              ['pass', 'Connect without inspection'],
-              ['block', 'Get no connection'],
-            ]}
-            help={
-              policy.refused_certificate === 'block'
-                ? 'A device without the certificate loses all inspected HTTPS sites. Install it first.'
-                : 'Only for devices with the level “Inspect HTTPS”.'
-            }
-          />
-          <Own
-            path={`${path}.block_mode`}
-            network="dns.block.mode"
-            label="Answer blocked names with"
-            options={BLOCK_MODES}
-          />
-          <Own
-            path={`${path}.log_queries`}
-            network="log.queries"
-            label="Queries in the log"
-            options={LOG_MODES}
-            help="Also connections of the proxy. With less than all, the chart starts anew after a restart."
-          />
-          <Own
-            path={`${path}.block_ipv6`}
-            network="dns.block_ipv6"
-            label="Hide IPv6 addresses"
-            options={YES_NO}
-          />
-          <Own
-            path={`${path}.block_private_relay`}
-            network="dns.block_private_relay"
-            label="Turn off iCloud Private Relay"
-            options={YES_NO}
-          />
         </div>
+        <Details open={hasMore}>
+          <summary>More settings</summary>
+          <div class="grid">
+            <Select
+              path={`${path}.refused_certificate`}
+              label="Apps that refuse the inspection certificate"
+              options={[
+                ['pass', 'Connect without inspection'],
+                ['block', 'Get no connection'],
+              ]}
+              help={
+                policy.refused_certificate === 'block'
+                  ? 'A device without the certificate loses all inspected HTTPS sites. Install it first.'
+                  : 'Only for devices with the level “Inspect HTTPS”.'
+              }
+            />
+            <Own
+              path={`${path}.block_mode`}
+              network="dns.block.mode"
+              label="Answer blocked names with"
+              options={BLOCK_MODES}
+            />
+            <Own
+              path={`${path}.log_queries`}
+              network="log.queries"
+              label="Queries in the log"
+              options={LOG_MODES}
+              help="Also connections of the proxy. With less than all, the chart starts anew after a restart."
+            />
+            <Own
+              path={`${path}.block_ipv6`}
+              network="dns.block_ipv6"
+              label="Hide IPv6 addresses"
+              options={YES_NO}
+            />
+            <Own
+              path={`${path}.block_private_relay`}
+              network="dns.block_private_relay"
+              label="Turn off iCloud Private Relay"
+              options={YES_NO}
+            />
+          </div>
+        </Details>
         <button type="button" class="danger" onClick={() => removePolicy(index)}>
           Remove policy
         </button>

@@ -602,7 +602,7 @@ describe('lists that policies use', () => {
       return [...select.options].find((option) => option.value === select.value)?.textContent;
     };
     const own = () => store.value<{ block_ipv6: unknown; block_mode: unknown }[]>('policy')[0];
-    expect(shown('Answer blocked names with')).toBe('As the network: 0.0.0.0 and :: (recommended)');
+    expect(shown('Answer blocked names with')).toBe('As the network: 0.0.0.0 and ::');
     await act(() => store.set('dns.block_ipv6', true));
     expect(shown('Hide IPv6 addresses')).toBe('As the network: Yes');
     await choose(control('Hide IPv6 addresses'), 'false');
@@ -629,6 +629,81 @@ describe('lists that policies use', () => {
     expect(policies()).toEqual([['ads']]);
     expect(page.root.textContent).not.toContain('no such list');
   });
+});
+
+describe('a list', () => {
+  const row = () => find(page.root, '.switched');
+
+  test('is turned off in its row, without being opened', async () => {
+    page.daemon.empty('/lists');
+    await show(page, <Filters />);
+    await click(find(row(), '[aria-label="Use Ads"]'));
+    expect(store.value('filter.list.0.enabled')).toBe(false);
+    expect(row().textContent).toContain('Off');
+    expect(find<HTMLDetailsElement>(row(), 'details').open).toBe(false);
+  });
+
+  test('says that it waits for the save before it is downloaded', async () => {
+    page.daemon.empty('/lists');
+    await show(page, <Filters />);
+    expect(row().textContent).toContain('Not downloaded yet');
+    await act(() => store.set('filter.list.0.url', 'https://ads.example/other'));
+    expect(row().textContent).toContain('Not saved yet');
+    expect(row().textContent).toContain('Downloaded once you save');
+  });
+
+  test('that was off when it was saved is not waiting for a download before the save', async () => {
+    page.daemon.empty('/lists');
+    const saved = config();
+    for (const list of saved.filter.list) list.enabled = false;
+    store.draft = store.saved = saved;
+    await show(page, <Filters />);
+    expect(row().textContent).toContain('OffNot downloaded');
+    await click(find(row(), '[aria-label="Use Ads"]'));
+    expect(row().textContent).toContain('Not saved yetDownloaded once you save');
+  });
+
+  test('names rules that DNS cannot use only when it has some', async () => {
+    let skipped = 0;
+    page.daemon.on('GET /lists', () => [
+      { id: 'ads', url: 'https://ads.example/list', domains: 1200, skipped, bytes: 2048, updated: 1 },
+    ]);
+    await show(page, <Filters />);
+    expect(row().textContent).toContain('1,200 domains, 2 KiB');
+    skipped = 7;
+    await settle(5000);
+    expect(row().textContent).toContain('1,200 domains and 7 rules that DNS cannot use');
+  });
+});
+
+test('the further settings of a policy are open when one is set', async () => {
+  page.daemon.empty('/lists');
+  store.draft = {
+    ...config(),
+    policy: [policy('default'), { ...policy('kids'), block_ipv6: true }],
+  } as Config;
+  await show(page, <Filters />);
+  const further = [...page.root.querySelectorAll('details details')] as HTMLDetailsElement[];
+  expect(further.map((details) => details.open)).toEqual([false, true]);
+});
+
+test('a device says what its level still needs', async () => {
+  page.daemon.empty('/devices');
+  const device = [{ id: 'tv', name: 'TV', match: ['10.0.0.9'], policy: 'default', level: 'inspect' }];
+  store.draft = store.saved = { ...withProxy(), device } as unknown as Config;
+  await show(page, <Devices capabilities={{ proxy: true } as Capabilities} />);
+  const help = () => page.root.querySelector('[data-path="device.0.level"] .help')?.textContent;
+  const expectHelp = async (path: string, value: unknown, text: string) => {
+    await act(() => store.set(path, value));
+    expect(help()).toContain(text);
+  };
+  await expectHelp('proxy.enabled', false, 'The proxy is off, so only DNS is filtered.');
+  await expectHelp('proxy.enabled', true, 'has to use the proxy and trust its certificate');
+  await expectHelp('transparent.enabled', true, 'The device has to trust its certificate');
+  await expectHelp('device.0.level', 'dns', 'only refuses blocked names');
+  // The log still has the name from before.
+  await act(() => store.set('device.0.name', 'Television'));
+  expect(page.root.querySelector('a.button')?.getAttribute('href')).toBe('#queries/client=TV');
 });
 
 describe('policies that devices use', () => {
@@ -1037,9 +1112,10 @@ describe('the sections of a long page', () => {
     ['dns', <Dns key="dns" />],
     ['proxy', <ProxyPage key="proxy" capabilities={{} as Capabilities} />],
     ['settings', <Settings key="settings" />],
+    ['filters', <Filters key="filters" />],
   ] as const) {
     test(`each link of ${name} leads to a card, and no card is left out`, async () => {
-      page.daemon.empty('/interfaces', '/upstreams', '/tokens');
+      page.daemon.empty('/interfaces', '/upstreams', '/tokens', '/lists');
       page.daemon.on('GET /proxy', never);
       page.daemon.on('GET /status', never);
       store.draft = store.saved = withProxy();

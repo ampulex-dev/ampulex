@@ -313,6 +313,10 @@ html:has(.sections) {
   background: none;
 }
 
+.help.block {
+  display: block;
+}
+
 /* Controls */
 button,
 .button,
@@ -459,7 +463,7 @@ input[aria-invalid="true"] {
   align-items: flex-start;
   gap: 0.75rem;
 }
-.toggle input {
+.switch {
   appearance: none;
   flex: none;
   width: 38px;
@@ -472,7 +476,7 @@ input[aria-invalid="true"] {
   position: relative;
   cursor: pointer;
 }
-.toggle input::after {
+.switch::after {
   content: "";
   position: absolute;
   inset: 3px auto 3px 3px;
@@ -481,13 +485,13 @@ input[aria-invalid="true"] {
   background: var(--surface);
   transition: transform 0.12s;
 }
-.toggle input:checked {
+.switch:checked {
   background: var(--accent);
 }
-.toggle input:checked::after {
+.switch:checked::after {
   transform: translateX(16px);
 }
-.toggle input:disabled {
+.switch:disabled {
   opacity: 0.5;
 }
 .chips {
@@ -566,6 +570,21 @@ input.chip-input {
 .items summary .help,
 .items summary .issue {
   display: block;
+}
+/* The switch of a list is beside the part that opens, and not inside it. */
+.switched {
+  position: relative;
+}
+.switched summary {
+  padding-right: 3.5rem;
+}
+.switched > .switch {
+  position: absolute;
+  top: 0.75rem;
+  right: 0;
+}
+.switched.off strong {
+  color: var(--muted);
 }
 .row {
   display: flex;
@@ -1073,7 +1092,7 @@ main:has(~ .savebar:not(.done)) {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .toggle input::after,
+  .switch::after,
   summary::before {
     transition: none;
   }
