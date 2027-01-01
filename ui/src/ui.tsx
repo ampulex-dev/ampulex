@@ -111,6 +111,17 @@ export function Action(props: {
   );
 }
 
+/** Copies a text, where the browser lets a page do that: not without encryption. */
+export function Copy({ text }: { text: string }) {
+  const [copied, setCopied] = useState('');
+  if (!navigator.clipboard) return null;
+  return (
+    <Action run={() => navigator.clipboard.writeText(text).then(() => setCopied(text))}>
+      {copied === text ? 'Copied' : 'Copy'}
+    </Action>
+  );
+}
+
 /** A small button that is either on or off. */
 export function Chip(props: {
   on: boolean;

@@ -72,6 +72,15 @@ function useInterfaces(): Interface[] {
   return found;
 }
 
+/** What the lists of clients that may use a service accept. */
+export const AccessHelp = () => (
+  <>
+    <code>private</code> is every private address, <code>onlink</code> the networks that this server is
+    attached to, and <code>any</code> everyone. Addresses and networks such as <code>192.168.1.0/24</code>{' '}
+    work too.
+  </>
+);
+
 export function Bind(props: { path: string; label: string }) {
   const interfaces = useInterfaces();
   const [address, setAddress] = useState('');

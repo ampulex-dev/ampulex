@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { ApiToken, CreatedToken, Status } from '../api.gen.ts';
 import { call, post, startSession } from '../api.ts';
-import { Bind } from '../bind.tsx';
+import { AccessHelp, Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, parseBytes } from '../format.ts';
 import { LOG_MODES } from '../options.ts';
 import { store, usePolling, useStore } from '../store.ts';
-import { Action, Card, Empty, Sections } from '../ui.tsx';
+import { Action, Card, Copy, Empty, Sections } from '../ui.tsx';
 
 const SECTIONS: [id: string, label: string][] = [
   ['settings/panel', 'Control panel'],
@@ -51,11 +51,7 @@ export function Settings() {
         <div class="halves">
           <Text path="panel.cert" label="Certificate file" placeholder="Self-signed" />
           <Text path="panel.key" label="Key file" placeholder="Self-signed" />
-          <Lines
-            path="panel.allow"
-            label="Clients that may open the panel"
-            help="private, onlink, any, an address or a network."
-          />
+          <Lines path="panel.allow" label="Clients that may open the panel" help={<AccessHelp />} />
           <Lines
             path="panel.hosts"
             label="Host names of the panel"
@@ -228,7 +224,7 @@ function Password() {
         />
         <input
           type="password"
-          placeholder="New password"
+          placeholder="New password, at least 8 characters"
           aria-label="New password"
           autocomplete="new-password"
           value={next}
@@ -281,7 +277,7 @@ function Tokens() {
       </ul>
       {created && (
         <p role="status">
-          Copy it now; it is not shown again: <code class="wrap">{created}</code>
+          Copy it now; it is not shown again: <code class="wrap">{created}</code> <Copy text={created} />
         </p>
       )}
       <div class="filters">

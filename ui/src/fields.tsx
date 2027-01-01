@@ -2,7 +2,7 @@
 // that every setting of the configuration has one.
 import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
-import { bytes, parseBytes } from './format.ts';
+import { bytes, inLargerUnits, parseBytes } from './format.ts';
 import { getPath, same, store, useStore } from './store.ts';
 
 interface Common {
@@ -40,7 +40,9 @@ function Field(props: Common & { id: string; wide?: boolean; children: Component
   const hasDefault = props.path.includes('.') && !/\.\d+\./.test(props.path);
   const changed = useStore((s) => {
     const initial = hasDefault ? getPath(s.defaults, props.path) : undefined;
-    return initial !== undefined && !same(s.value(props.path), initial);
+    // Nothing to go back to: what the user wrote is only theirs to delete.
+    const isEmpty = initial === undefined || initial === '' || same(initial, []);
+    return !isEmpty && !same(s.value(props.path), initial);
   });
   return (
     <div class={`field${props.wide ? ' wide' : ''}${issue ? ' invalid' : ''}`} data-path={props.path}>
@@ -50,6 +52,7 @@ function Field(props: Common & { id: string; wide?: boolean; children: Component
           <button
             type="button"
             class="link"
+            title={String(getPath(store.defaults, props.path))}
             onClick={() => store.set(props.path, getPath(store.defaults, props.path))}
           >
             Use default
@@ -173,6 +176,7 @@ export function NumberInput(props: {
 
 export function Num(props: Common & { min?: number; max?: number; unit?: string }) {
   const value = useStore((s) => s.value<number>(props.path));
+  const larger = inLargerUnits(value, props.unit ?? '');
   const { id, below } = useControl(props);
   return (
     <Field {...props} id={id}>
@@ -185,7 +189,12 @@ export function Num(props: Common & { min?: number; max?: number; unit?: string 
           describedBy={below}
           onValue={(value) => store.set(props.path, value)}
         />
-        {props.unit && <span>{props.unit}</span>}
+        {props.unit && (
+          <span>
+            {props.unit}
+            {larger && ` (${larger})`}
+          </span>
+        )}
       </div>
     </Field>
   );

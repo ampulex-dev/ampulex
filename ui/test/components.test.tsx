@@ -16,7 +16,7 @@ import { ProxyPage } from '../src/pages/proxy.tsx';
 import { Queries } from '../src/pages/queries.tsx';
 import { Settings } from '../src/pages/settings.tsx';
 import { panelAddress, setPath, store, usePolling } from '../src/store.ts';
-import { Ago, Meter, sectionAt } from '../src/ui.tsx';
+import { Ago, Copy, Meter, sectionAt } from '../src/ui.tsx';
 import {
   browser,
   button,
@@ -260,6 +260,78 @@ test('the first setup says that the password is set, though the profile was not 
   });
   await settle(1000);
   expect(store.warnings).toEqual([`The password is set, but ${warning}`]);
+});
+
+describe('the setup form', () => {
+  const needed = () => [...page.root.querySelectorAll('input')].map((field) => field.type);
+  beforeEach(() => {
+    page.daemon.on('GET /info', () => ({ name: 'Ampulex', setup_required: true, authenticated: false }));
+  });
+
+  test('asks for the token when it was not opened from the link', async () => {
+    await show(page, <App />);
+    expect(needed()).toEqual(['text', 'password', 'password']);
+    expect(page.root.textContent).toContain('journalctl');
+  });
+
+  test('takes the token from the link, and shows it when it is refused', async () => {
+    location.hash = '#setup=abc123';
+    let sent: unknown;
+    page.daemon.on('POST /setup', (body) => {
+      sent = body;
+      return new Refusal(403, 'wrong setup token');
+    });
+    await show(page, <App />);
+    expect(needed()).toEqual(['password', 'password']);
+    expect(page.window.document.activeElement).toBe(input('input[type="password"]') as never);
+    for (const field of page.root.querySelectorAll('input')) await type(field, 'a long password');
+    await act(async () => {
+      find(page.root, 'form').dispatchEvent(new page.window.Event('submit') as never);
+    });
+    await settle();
+    expect(sent).toMatchObject({ token: 'abc123' });
+    expect(page.root.textContent).toContain('wrong setup token');
+    expect(needed()).toEqual(['text', 'password', 'password']);
+  });
+});
+
+test('a default is offered only where there is one to go back to', async () => {
+  store.defaults = { ...config(), filter: { ...config().filter, rules: [] } };
+  store.draft = setPath(setPath(config(), 'filter.rules', ['||ads.example^']), 'dns.port', 5353);
+  await show(page, <Lines path="filter.rules" label="Rules" />);
+  expect(page.root.textContent).not.toContain('Use default');
+  await show(page, <Num path="dns.port" label="Port" />);
+  expect(button(page.root, 'Use default').title).toBe('53');
+});
+
+test('a token can be copied where the browser lets the page', async () => {
+  const copied: string[] = [];
+  const clipboard = { writeText: async (text: string) => void copied.push(text) };
+  const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  try {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    await show(page, <Copy text="secret" />);
+    expect(page.root.textContent).toBe('');
+    Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true });
+    await show(page, <Copy key="allowed" text="secret" />);
+    await click(button(page.root, 'Copy'));
+    expect(copied).toEqual(['secret']);
+    expect(page.root.textContent).toBe('Copied');
+  } finally {
+    if (original) Object.defineProperty(navigator, 'clipboard', original);
+    else Reflect.deleteProperty(navigator, 'clipboard');
+  }
+});
+
+test('the enrollment page is a link where other devices can open it', async () => {
+  page.daemon.empty('/interfaces');
+  page.daemon.on('GET /proxy', never);
+  store.draft = store.saved = setPath(withProxy(), 'enroll.port', 8081);
+  await show(page, <ProxyPage capabilities={{} as Capabilities} />);
+  expect(page.root.querySelector('[href="http://192.168.1.2:8081"]')).not.toBeNull();
+  page.window.happyDOM.setURL('http://127.0.0.1:8053/');
+  await show(page, <ProxyPage key="local" capabilities={{} as Capabilities} />);
+  expect(page.root.textContent).toContain('http://<address of this server>:8081');
 });
 
 test('what a save could not do is said as such, until a save that has none', async () => {
