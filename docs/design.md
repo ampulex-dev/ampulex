@@ -1,0 +1,269 @@
+# Design of the control panel
+
+How the panel looks and behaves, and why. Read this before you change a page, a text or a color. The code is in `ui/`:
+Preact, one style sheet and no component library. Decisions about the daemon are in [decisions.md](decisions.md), and
+[configuration.md](configuration.md) explains every setting.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/panel-overview-dark.png">
+  <img src="images/panel-overview.png" alt="The overview: blocking is on, four counters, a chart of allowed and blocked queries over 24 hours, and rankings below it" width="900">
+</picture>
+
+The pictures are from 2027-01-01 and show a demo network. Replace those that a change makes wrong.
+
+## Goals
+
+1. **Every setting has a control**, so that nobody has to edit the file. A test compares the configuration schema with
+   the pages and fails for a setting without one.
+2. **Nothing is lost or changed without a word.** Typed text survives other pages, sessions and live updates, and a
+   change that affects something else says so first.
+3. **Plain words.** A page says what a setting does for a device, and names a list or policy instead of its id.
+4. **It fits a router.** The panel is 38 KB compressed and asks the daemon only for what is on the screen.
+5. **It works without the internet**, with nothing from another server: no fonts, scripts, icons or pictures.
+
+## Pages
+
+| Page | Answers | Sections |
+|---|---|---|
+| Overview | Is it working, and what is it doing? | |
+| Queries | What happened to this name, and how do I change that? | |
+| Filters | What is blocked, and for whom? | Lists, your rules, policies |
+| Devices | Who is on the network, and which policy applies? | |
+| DNS | Where does it listen, and whom does it ask? | Eight, from listening to names |
+| Proxy | Which connections are filtered or inspected? | Five. Hidden in builds without the proxy |
+| Settings | Who may open the panel, how much memory is used, what is kept? | Eight, from the panel to the file |
+
+- The order follows use: first what is looked at every day, last what is set once. Devices comes after Filters, because
+  its policies are what devices use.
+- A page of several screens begins with links to its cards. They stay at the top on large screens and mark the section
+  that is being read.
+- Every page has an address, and so do the cards of long pages: `#settings/limits`. Other pages link to the exact place.
+  The query log can be opened with a filter: `#queries/client=tv`.
+- A setting is where people look for it, which is not always its table in the file. Protection against DNS rebinding is
+  under Settings, although it is `dns.rebind_protection`. `PAGES_OF_SETTINGS` in `lead.ts` has these exceptions, and the
+  test of goal 1 also checks that an error leads to the right page.
+
+## Look
+
+### Colors
+
+The colors are variables at the top of `ui/src/style.css`, once for light and once for dark. The browser's preference
+chooses; there is no switch in the panel.
+
+| Variable | Light | Dark | Used for |
+|---|---|---|---|
+| `--page` | `#f5f5f2` | `#121211` | Background |
+| `--surface` | `#ffffff` | `#1a1a19` | Cards, menu, fields |
+| `--raised` | `#f0f0ec` | `#252523` | Buttons, the current page |
+| `--line` | `#dddcd6` | `#343431` | Borders |
+| `--text` | `#1b1c1a` | `#ececea` | Text |
+| `--muted` | `#5f615b` | `#a3a49e` | Help, labels of tables |
+| `--off` | `#8a8c85` | `#6f706a` | A switch that is off |
+| `--accent` | `#1d6b52` | `#58b892` | Links, main buttons, what is chosen |
+| `--accent-text` | `#ffffff` | `#0c1d16` | Text on the accent |
+| `--good` | `#0a7a2f` | `#58c878` | Works |
+| `--warning` | `#8a5300` | `#f0b14a` | Needs attention |
+| `--bad` | `#b3261e` | `#ff8a80` | Blocked, failed, deletes something |
+| `--series-allowed` | `#2a78d6` | `#3987e5` | Allowed queries in charts |
+| `--series-blocked` | `#eb6834` | `#d95926` | Blocked queries in charts |
+
+- Text has a contrast of at least 4.5:1 on the card it is on, also in a badge with its tinted background. The lowest is
+  `--good` in a light badge with 4.7:1. Check both modes when you change a color.
+- The neutral colors are slightly warm, and the accent is the green of the icon.
+- **Color never stands alone.** A badge has a sign and a word: ● good, ▲ warning, ✕ bad. The chart has a legend, a gap
+  between its two parts and a table with the same numbers.
+- Blue and orange belong to allowed and blocked, in the chart and in the rankings beside it. A ranking that counts both
+  has the accent. Blue and orange also stay apart for people who do not tell red from green.
+- The enrollment page is served by the proxy and has a copy of these colors in `STYLE` in
+  `crates/ampulex-proxy/src/enroll.rs`. Change both.
+
+### Type and space
+
+- `system-ui` at 15 px with a line height of 1.5, and the system's monospace font for names, addresses and rules. Help
+  is 0.87 rem in `--muted`. Fields have 16 px on phones, because iOS zooms into smaller ones.
+- Numbers in columns are right-aligned and equally wide (`.num`).
+- Cards have a border and a radius of 10 px, and no shadow. Only what floats above the page has one: the save bar and
+  the tooltip of the chart.
+- **Fields have two widths** on all cards: `.grid` from 270 px for names, numbers and choices, `.halves` from 400 px for
+  lists of lines and file paths. Columns then line up from card to card, and a number does not stretch over the page.
+- The content is at most 1080 px wide and in the middle.
+- Icons exist only for the seven pages, are drawn with lines in the color of the text and always have their name beside
+  or below them. Buttons have words.
+
+### Phones
+
+Below 760 px there is one other layout:
+
+<p>
+  <img src="images/panel-phone-overview.png" alt="The overview on a phone, in dark colors" width="270">
+  <img src="images/panel-phone-queries.png" alt="The query log on a phone, with two lines for each entry" width="270">
+  <img src="images/panel-phone-filters.png" alt="The lists on a phone, each with its switch" width="270">
+</p>
+
+- The pages are one row of icons with names that stays at the top, while the name of the server scrolls away.
+- An entry of the query log takes two lines: the name and the result, then time, client and type. A table would push the
+  result out of sight.
+- No page scrolls sideways. Only the section links and wide tables do, inside their own box.
+
+## Behavior
+
+### One draft, one save
+
+All pages edit one draft of the configuration (`store.ts`). The save bar appears with the first change, stays on every
+page and sends everything together, so the daemon checks the whole and applies all of it or nothing.
+
+![The DNS page after a save was refused: the field is marked, and the save bar names the setting as a link](images/panel-refused-save.png)
+
+- A refused save goes to the first wrong field if the page has it. Every error in the bar is a link that opens the page,
+  the entry and the field.
+- An error stays until its setting changes. Text that is no value, such as an empty number, stays in the field and never
+  reaches the draft, and the save does not go out.
+- Ctrl+S or Cmd+S saves. In the editor of the file it means the file.
+- Edits typed while a save is under way stay. When someone else changed the configuration, the bar offers to load it
+  again instead of overwriting it.
+- Leaving the site or reading the file again asks first when edits would be lost.
+- The buttons of an entry in the query log, such as "Always allow", save their one change at once and leave unsaved
+  edits alone.
+
+### Adding, renaming and removing
+
+- A new entry opens with the focus in its first field. A provisional name is selected, so that typing replaces it. A new
+  server starts with `https://` and the cursor behind it: an address without a scheme is valid and means DNS without
+  encryption.
+- **References follow.** Renaming a list, policy or pool changes what uses it. Removing a list takes it out of the
+  policies. Removing a policy that devices use names them and asks. A pool that is in use is not removed, because
+  another one in its place could send private names to a public server.
+- The browser's own dialog asks before something that cannot be undone or reaches further than it looks. Other removals
+  only change the draft, and "Discard" brings them back.
+
+### Show less first
+
+![The filters page: own rules, and two policies of which one is open, with its further settings closed](images/panel-filters.png)
+
+- A list of things shows one line for each with its state, and opens for the details. A list is turned on and off in its
+  row.
+- Settings that few people need are under "More settings", which starts open when one of them is set. A hidden setting
+  that is in effect would be a trap.
+- A policy says "As the network: …" with the present value for what it does not set itself.
+- "Use default" appears only when a value differs from a default that is not empty. On a list of own rules it would
+  delete them.
+- An empty place says why it is empty and what to do. Until the first answer arrives, it says nothing.
+
+### Explaining what happened
+
+![The query log with an open entry that says what blocked the name, and a button to allow it](images/panel-queries.png)
+
+- A press anywhere on a row opens the entry: what the result means, which rule of which list decided, and what can be
+  done about it there.
+- The meaning of a result has to hold for DNS and for the proxy. Compare such texts with the Rust code.
+- After "Always allow" the panel asks the daemon what applies now, and says so if something else still decides.
+- In the log, allowed queries have no color, because they are the normal case. Blocked ones have `--bad`, and failures
+  `--warning`.
+- A meter takes a warning color only when reaching the limit refuses something. A cache is meant to be full.
+
+![The devices page: three configured devices, one open, and other clients with a button to configure them](images/panel-devices.png)
+
+- A device says what its filtering level still needs, such as the proxy that is off or the certificate to install.
+
+### Live data
+
+- Overview and the log follow a stream of events; other pages ask every 3 to 60 seconds. A hidden tab asks for nothing.
+- An answer like the last one renders nothing, and a typed character renders its own field. New log entries arrive twice
+  a second at most.
+- The chart keeps its space while it loads, so that nothing below it moves.
+- One lost request says nothing. After a second one, the page says that the server cannot be reached, until it answers.
+
+## Texts
+
+- Sentences are short, in the present tense, and name the effect: "A failed or damaged download never replaces a working
+  version."
+- Labels say what happens: "Use expired answers for", not "Stale TTL". The name of the setting in the file is in the
+  documentation, and in errors of the save bar.
+- Say what a choice costs, in the same place: "It may get the old address of a site that moved."
+- A field that accepts special words explains them below it. Examples use `example.com`, `.lan` and `192.168.1.x`.
+- Sizes are in KiB and MiB as in the file. Long times have the larger unit beside them: 86400 s (1 d).
+- Links and buttons are verbs or names of places. Headings are in sentence case.
+
+## First contact
+
+<p>
+  <img src="images/panel-setup.png" alt="The first setup, with the password twice and the choice of memory use" width="400">
+  <img src="images/enrollment.png" alt="The enrollment page on a phone: a warning, the fingerprint and how to install the certificate" width="270">
+</p>
+
+- The link that the daemon prints contains the setup token, so the form does not ask for it. Without that link, or when
+  the token is refused, it does and says where to find it on each system.
+- Until the first query arrives, the overview says which address to enter in the router.
+- The enrollment page is for the device that gets the certificate, often a phone. It begins with what the certificate
+  lets this server read, and puts the steps for the visitor's own system first. It has no script.
+
+## Accessibility
+
+- Everything can be done with the keyboard. The tooltip of the chart needs a mouse, so the table below it has the same
+  numbers. The focus is visible, moves to the title of a new page and stays clear of the save bar.
+- Controls are the browser's own elements. Switches are checkboxes with `role="switch"`, and what opens is a
+  `<details>`. In the log, the name in a row is the button; the rest of the row is a convenience for the mouse.
+- Help and errors are tied to their field with `aria-describedby`. The region of the save bar exists before its text, or
+  screen readers would miss the first message.
+- Movement is limited to switches and arrows, for 0.12 seconds, and is off with `prefers-reduced-motion`.
+
+## Limits set by security and size
+
+- The daemon sends a policy that allows scripts and styles only from itself and none inline (`CONTENT_SECURITY_POLICY`
+  in `crates/ampulex-api/src/server.rs`). The arrow of a select is therefore drawn with gradients, and Vite embeds no
+  files. Other sites cannot show the panel in a frame.
+- The Vite server does not send that policy. Try a change with the daemon before a release. A daemon with a panel built
+  in ignores `--panel`, so build it without `ui/dist` for that.
+- Before you add a dependency to the panel, compare its compressed size with 38 KB, and see rule 6 in
+  [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## What is missing
+
+- The border of fields has a contrast of 1.4:1 on a card, less than the 3:1 that WCAG asks for the edges of controls.
+- The example texts in empty fields have the browser's own gray. In dark mode, that is 3.8:1 in Chromium instead of 4.5:1.
+- The panel is in English only.
+- It was checked in Chromium. Firefox, Safari, real phones and screen readers have not been tried.
+
+## Where things are
+
+| File in `ui/src` | Content |
+|---|---|
+| `style.css` | Colors, layout and all components |
+| `ui.tsx` | Card, sections, badge, button with its own errors, meter |
+| `fields.tsx`, `bind.tsx` | Controls bound to a setting by its path |
+| `lead.ts` | Leads to a field or a new entry, and Ctrl+S |
+| `store.ts` | The draft, saving, polling |
+| `chart.tsx`, `icons.tsx` | The chart and the icons, drawn as SVG |
+| `sources.tsx`, `format.ts`, `options.ts` | Words for rules, numbers and choices |
+
+## References
+
+- [WCAG 2.2](https://www.w3.org/TR/WCAG22/), explained for
+  [contrast of text](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum),
+  [contrast of controls](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast),
+  [use of color](https://www.w3.org/WAI/WCAG22/Understanding/use-of-color),
+  [narrow windows](https://www.w3.org/WAI/WCAG22/Understanding/reflow) and
+  [status messages](https://www.w3.org/WAI/WCAG22/Understanding/status-messages)
+- ARIA patterns for [switches](https://www.w3.org/WAI/ARIA/apg/patterns/switch/) and
+  [parts that open](https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/)
+- MDN on [`prefers-color-scheme`](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-color-scheme),
+  [`prefers-reduced-motion`](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-reduced-motion) and
+  [Content Security Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CSP)
+- [Preact](https://preactjs.com/)
+
+These changes made the decisions, and their messages have more of the reasons:
+
+| Change | About |
+|---|---|
+| 57d2edb | The first panel: one draft, a control for every setting |
+| [#216](https://github.com/ampulex-dev/ampulex/pull/216), [#285](https://github.com/ampulex-dev/ampulex/pull/285) | Typed text stays, and a change says what it did |
+| [#219](https://github.com/ampulex-dev/ampulex/pull/219) | Rendering and asking only for what changed |
+| [#296](https://github.com/ampulex-dev/ampulex/pull/296), [#299](https://github.com/ampulex-dev/ampulex/pull/299) | References follow, and pools are not removed silently |
+| [#338](https://github.com/ampulex-dev/ampulex/pull/338), [#339](https://github.com/ampulex-dev/ampulex/pull/339) | Layout, icons, phones, section links |
+| [#340](https://github.com/ampulex-dev/ampulex/pull/340), [#347](https://github.com/ampulex-dev/ampulex/pull/347) | Leading to fields, Ctrl+S, the scheme of a new server |
+| [#341](https://github.com/ampulex-dev/ampulex/pull/341), [#346](https://github.com/ampulex-dev/ampulex/pull/346) | The query log |
+| [#342](https://github.com/ampulex-dev/ampulex/pull/342) | The chart and the rankings |
+| [#343](https://github.com/ampulex-dev/ampulex/pull/343) | Help in the fields, the setup |
+| [#344](https://github.com/ampulex-dev/ampulex/pull/344) | Filters, policies and devices |
+| [#345](https://github.com/ampulex-dev/ampulex/pull/345) | Messages |
+| [#348](https://github.com/ampulex-dev/ampulex/pull/348) | The enrollment page |
