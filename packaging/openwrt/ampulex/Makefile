@@ -56,7 +56,7 @@ endef
 
 define Package/ampulex-panel/description
   The control panel in the browser, which the minimal build of Ampulex serves
-  once it is installed. Takes about 30 KB.
+  once it is installed. Takes about 40 KB.
 endef
 
 # Building the panel needs Bun, which OpenWrt does not have, so it comes from the

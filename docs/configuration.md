@@ -320,7 +320,7 @@ uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5354'
 uci commit dhcp && /etc/init.d/dnsmasq restart
 ```
 
-The package `ampulex-panel` adds the control panel, which takes about 30 KB. It is then at `https://192.168.1.1:8053` with
+The package `ampulex-panel` adds the control panel, which takes about 40 KB. It is then at `https://192.168.1.1:8053` with
 the address of your router, once `/etc/ampulex/ampulex.toml` lets the local network reach it:
 
 ```toml
