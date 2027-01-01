@@ -18,6 +18,18 @@ export function ticks(max: number): number[] {
   return Array.from({ length: Math.ceil(Math.max(1, max) / step) + 1 }, (_, n) => n * step);
 }
 
+const STEPS = [5, 10, 15, 30, 60, 120, 180, 240, 360, 720].map((minutes) => minutes * 60);
+
+/**
+ * Round times of the day between two times, at most `most` of them. `offset`
+ * is how many seconds the local time is ahead of UTC.
+ */
+export function roundTimes(start: number, end: number, most: number, offset: number): number[] {
+  const step = STEPS.find((seconds) => (end - start) / seconds <= most) ?? 86_400;
+  const first = Math.ceil((start + offset) / step) * step - offset;
+  return Array.from({ length: Math.max(0, Math.ceil((end - first) / step)) }, (_, n) => first + n * step);
+}
+
 /** A column with rounded top corners, square at its base. */
 function column(x: number, y: number, width: number, height: number, rounded: boolean) {
   const r = rounded ? Math.min(3, width / 2, height) : 0;
@@ -34,7 +46,10 @@ export function QueryChart(props: { buckets: Bucket[]; bucketSeconds: number }) 
   const slot = Math.max(0, width - LEFT) / Math.max(1, buckets.length);
   const bar = Math.max(1, Math.min(24, slot - 2));
   const y = (value: number) => TOP + plot * (1 - value / top);
-  const labelEvery = Math.max(1, Math.ceil(buckets.length / Math.max(2, Math.floor(width / 110))));
+  const start = buckets[0]?.start ?? 0;
+  const end = start + buckets.length * props.bucketSeconds;
+  const timeAt = (time: number) => LEFT + ((time - start) / props.bucketSeconds) * slot;
+  const offset = new Date(start * 1000).getTimezoneOffset() * -60;
   const shown = active === null ? undefined : buckets[active];
 
   const pick = (event: PointerEvent & { currentTarget: SVGSVGElement }) => {
@@ -72,6 +87,13 @@ export function QueryChart(props: { buckets: Bucket[]; bucketSeconds: number }) 
           {active !== null && (
             <rect class="cursor" x={LEFT + active * slot} y={TOP} width={slot} height={plot} />
           )}
+          {roundTimes(start, end, Math.max(2, Math.floor(width / 80)), offset)
+            .filter((time) => timeAt(time) < width - 16)
+            .map((time) => (
+              <text key={time} class="axis" x={timeAt(time)} y={HEIGHT - 5} text-anchor="middle">
+                {clock(time)}
+              </text>
+            ))}
           {buckets.map((bucket, index) => {
             const x = LEFT + index * slot + (slot - bar) / 2;
             const allowed = bucket.queries - bucket.blocked;
@@ -87,11 +109,6 @@ export function QueryChart(props: { buckets: Bucket[]; bucketSeconds: number }) 
                 )}
                 {bucket.blocked > 0 && (
                   <path class="blocked" d={column(x, base - blockedHeight, bar, blockedHeight - gap, true)} />
-                )}
-                {index % labelEvery === 0 && index * slot < width - LEFT - 30 && (
-                  <text class="axis" x={x} y={HEIGHT - 5}>
-                    {clock(bucket.start)}
-                  </text>
                 )}
               </g>
             );

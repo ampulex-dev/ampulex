@@ -3,6 +3,7 @@ import type { Count, ListenerStatus, Stats, Status } from '../api.gen.ts';
 import { get, listen, post, whileVisible } from '../api.ts';
 import { QueryChart } from '../chart.tsx';
 import { bytes, compact, duration, milliseconds, number, percent, queries } from '../format.ts';
+import { sourceTitle } from '../sources.tsx';
 import { usePolling } from '../store.ts';
 import { Action, Badge, Card, Empty, Meter } from '../ui.tsx';
 
@@ -52,10 +53,10 @@ export function Overview() {
     () =>
       stats && (
         <div class="columns">
-          <Top title="Blocked domains" counts={stats.top_blocked} link="domain" />
-          <Top title="Allowed domains" counts={stats.top_domains} link="domain" />
+          <Top title="Blocked domains" counts={stats.top_blocked} link="domain" color="blocked" />
+          <Top title="Allowed domains" counts={stats.top_domains} link="domain" color="allowed" />
           <Top title="Clients" counts={stats.top_clients} link="client" />
-          <Top title="Lists that blocked" counts={stats.top_lists} />
+          <Top title="What blocked" counts={stats.top_lists} nameOf={sourceTitle} color="blocked" />
         </div>
       ),
     [stats],
@@ -75,11 +76,15 @@ export function Overview() {
             {status.blocking ? 'Blocking is on' : paused ? 'Blocking is paused' : 'Blocking is off'}
           </strong>
           <p class="help">
-            {paused
-              ? `Resumes in ${duration(status.paused_seconds)}.`
-              : status.blocking
-                ? `${number(status.blocked_domains)} rules in effect. Running for ${duration(status.uptime_seconds)}.`
-                : 'Turn filtering on under Filters.'}
+            {paused ? (
+              `Resumes in ${duration(status.paused_seconds)}.`
+            ) : status.blocking ? (
+              `${number(status.blocked_domains)} rules in effect. Running for ${duration(status.uptime_seconds)}.`
+            ) : (
+              <>
+                You can turn it on under <a href="#filters">Filters</a>.
+              </>
+            )}
           </p>
         </div>
         <div class="actions">
@@ -152,7 +157,8 @@ export function Overview() {
           </fieldset>
         }
       >
-        {chart}
+        {/* The space is there before the chart, so that nothing below moves. */}
+        <div class="chart-space">{chart}</div>
       </Card>
 
       {rankings}
@@ -254,7 +260,14 @@ function Tile(props: { label: string; value: string; detail: string }) {
   );
 }
 
-function Top(props: { title: string; counts: Count[]; link?: 'domain' | 'client' }) {
+function Top(props: {
+  title: string;
+  counts: Count[];
+  link?: 'domain' | 'client';
+  nameOf?: (id: string) => string;
+  /** As in the chart. Without one, the counts have both kinds. */
+  color?: 'allowed' | 'blocked';
+}) {
   const most = props.counts[0]?.count ?? 1;
   return (
     <Card title={props.title}>
@@ -269,10 +282,10 @@ function Top(props: { title: string; counts: Count[]; link?: 'domain' | 'client'
                   {item.name}
                 </a>
               ) : (
-                <span title={item.name}>{item.name}</span>
+                <span title={item.name}>{props.nameOf?.(item.name) ?? item.name}</span>
               )}
               <span class="num">{number(item.count)}</span>
-              <i style={{ width: `${(item.count * 100) / most}%` }} />
+              <i class={props.color} style={{ width: `${(item.count * 100) / most}%` }} />
             </li>
           ))}
         </ol>

@@ -1747,6 +1747,35 @@ describe('work that is not needed', () => {
     }
   });
 
+  test('the overview names what blocked and keeps the colors of the chart', async () => {
+    store.draft = {
+      ...config(),
+      filter: { ...config().filter, list: [{ id: 'ads', name: 'All ads' }] },
+    } as Config;
+    const count = (name: string) => [{ name, count: 1 }];
+    page.daemon.on('GET /stats', () => ({
+      bucket_seconds: 60,
+      buckets: [],
+      top_blocked: count('ads.example'),
+      top_domains: count('good.example'),
+      top_clients: count('TV'),
+      top_lists: [...count('ads'), ...count('custom')],
+    }));
+    await show(page, <Overview />);
+    await act(() => FakeEventSource.opened.at(-1)?.send('status', status));
+    await settle();
+    const rows = [...page.root.querySelectorAll('.ranking li')];
+    expect(
+      rows.map((row) => [row.firstElementChild?.textContent, row.querySelector('i')?.className]),
+    ).toEqual([
+      ['ads.example', 'blocked'],
+      ['good.example', 'allowed'],
+      ['TV', ''],
+      ['All ads', 'blocked'],
+      ['Your rules', 'blocked'],
+    ]);
+  });
+
   test('the overview takes its status from the stream alone', async () => {
     page.daemon.on('GET /stats', never);
     await show(page, <Overview />);
