@@ -749,6 +749,12 @@ fn is_address_or_name(text: &str) -> bool {
     text.parse::<IpAddr>().is_ok() || is_host_name(text) && !last.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn address_or_name(text: &str) -> Result<(), String> {
+    is_address_or_name(text)
+        .then_some(())
+        .ok_or_else(|| format!("invalid value: {text:?} | expected: an IP address or a host name"))
+}
+
 /// Identifiers end up in file names and URLs, so they stay simple.
 fn is_identifier(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -910,9 +916,7 @@ impl Config {
         i.check_each("panel.hosts", &self.panel.hosts, host_name);
         for (n, name) in self.log.exclude.iter().enumerate() {
             // Connections of the proxy without a name have the address instead.
-            if name.parse::<IpAddr>().is_err() {
-                i.check(format!("log.exclude.{n}"), host_name(name));
-            }
+            i.check(format!("log.exclude.{n}"), address_or_name(name));
         }
         i.at_least("panel.session_hours", self.panel.session_hours, 1);
         if self.proxy.default_level == Level::Inspect {
@@ -1055,12 +1059,7 @@ impl Config {
                 format!("{path}.name"),
                 host_name(record.name.strip_prefix("*.").unwrap_or(&record.name)),
             );
-            if !is_address_or_name(&record.value) {
-                i.add(
-                    format!("{path}.value"),
-                    format!("invalid value: {:?} | expected: an IP address or a host name", record.value),
-                );
-            }
+            i.check(format!("{path}.value"), address_or_name(&record.value));
         }
     }
 
@@ -1297,8 +1296,10 @@ mod tests {
     fn names_left_out_of_the_log_are_checked() {
         let mut config = Config::default();
         config.log.exclude =
-            ["bank.example", "https://bank.example/", "192.0.2.1", "2001:db8::1"].map(String::from).into();
-        assert_eq!(issue_paths(&config), ["log.exclude.1"]);
+            ["bank.example", "https://bank.example/", "192.0.2.1", "2001:db8::1", "192.0.2.300"]
+                .map(String::from)
+                .into();
+        assert_eq!(issue_paths(&config), ["log.exclude.1", "log.exclude.4"]);
     }
 
     /// As a name, a mistyped address would be an alias that leads nowhere.
