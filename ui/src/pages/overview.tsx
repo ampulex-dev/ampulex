@@ -173,7 +173,7 @@ export function Overview() {
             />
           ))}
           <p>
-            <a href="#settings">Change limits</a>
+            <a href="#settings/limits">Change limits</a>
           </p>
         </Card>
         <Card title="Listening on">

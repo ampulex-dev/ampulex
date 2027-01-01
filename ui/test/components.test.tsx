@@ -15,7 +15,7 @@ import { ProxyPage } from '../src/pages/proxy.tsx';
 import { Queries } from '../src/pages/queries.tsx';
 import { Settings } from '../src/pages/settings.tsx';
 import { panelAddress, store, usePolling } from '../src/store.ts';
-import { Ago, Meter } from '../src/ui.tsx';
+import { Ago, Meter, sectionAt } from '../src/ui.tsx';
 import {
   browser,
   button,
@@ -62,6 +62,15 @@ const config = () =>
     policy: [],
     device: [],
     proxy: { exclude: [] },
+  }) as unknown as Config;
+
+/** With the settings that the proxy page needs. */
+const withProxy = () =>
+  ({
+    ...config(),
+    proxy: { exclude: [], bind: [] },
+    enroll: { bind: [] },
+    transparent: { interfaces: [] },
   }) as unknown as Config;
 
 /** A document as the daemon sends it. */
@@ -942,6 +951,51 @@ describe('the whole panel', () => {
   });
 });
 
+describe('the sections of a long page', () => {
+  let shown: string[] = [];
+  beforeEach(() => {
+    shown = [];
+    page.window.Element.prototype.scrollIntoView = function () {
+      shown.push((this as unknown as Element).id);
+    };
+  });
+
+  for (const [name, content] of [
+    ['dns', <Dns key="dns" />],
+    ['proxy', <ProxyPage key="proxy" capabilities={{} as Capabilities} />],
+    ['settings', <Settings key="settings" />],
+  ] as const) {
+    test(`each link of ${name} leads to a card, and no card is left out`, async () => {
+      page.daemon.empty('/interfaces', '/upstreams', '/tokens');
+      page.daemon.on('GET /proxy', never);
+      page.daemon.on('GET /status', never);
+      store.draft = store.saved = withProxy();
+      await show(page, content);
+      const links = [...page.root.querySelectorAll('.sections a')].map((link) => link.getAttribute('href'));
+      const cards = [...page.root.querySelectorAll('.card')].map((card) => `#${card.id}`);
+      expect(links).toEqual(cards);
+    });
+  }
+
+  test('a link from another page leads to the section', async () => {
+    loggedIn();
+    page.daemon.empty('/devices', '/interfaces', '/tokens');
+    page.daemon.on('GET /status', never);
+    location.hash = '#devices';
+    await show(page, <App />);
+    location.hash = '#settings/limits';
+    await act(() => void dispatchEvent(new Event('hashchange')));
+    await settle();
+    expect(shown).toEqual(['settings/limits']);
+  });
+
+  test('a section is current once it begins in the upper part of the window', () => {
+    expect(sectionAt([80, 600, 1200], 1000)).toBe(0);
+    expect(sectionAt([-500, 250, 900], 1000)).toBe(1);
+    expect(sectionAt([400, 900], 1000)).toBe(0);
+  });
+});
+
 describe('a daemon that does not answer', () => {
   /** Timers that run when the test says so. */
   class ManualTimers {
@@ -1248,12 +1302,7 @@ test('hosts that are not inspected are listed by reason', async () => {
   let passthrough = [pair('bank.example', 'client-certificate')];
   let refused: typeof passthrough = [];
   page.daemon.on('GET /proxy', () => ({ running: false, passthrough, refused }));
-  const listening = {
-    proxy: { exclude: [], bind: [] },
-    enroll: { bind: [] },
-    transparent: { interfaces: [] },
-  };
-  store.draft = store.saved = { ...config(), ...listening } as unknown as Config;
+  store.draft = store.saved = withProxy();
   const capabilities = { transparent: true, isolated_ca: true } as Capabilities;
   await show(page, <ProxyPage capabilities={capabilities} />);
   const listed = () => [...page.root.querySelectorAll('ul.plain')].map((list) => list.textContent);

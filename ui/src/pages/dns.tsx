@@ -17,7 +17,7 @@ import { Lines, Num, NumberInput, noteBelow, Select, Text, Toggle } from '../fie
 import { milliseconds, number, queries } from '../format.ts';
 import { BLOCK_MODES } from '../options.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
-import { Action, Badge, Card, Empty } from '../ui.tsx';
+import { Action, Badge, Card, Empty, Sections } from '../ui.tsx';
 import { uniqueId } from './filters.tsx';
 
 const STATES: Record<HealthState, [label: string, kind: 'good' | 'warning' | 'bad']> = {
@@ -80,11 +80,24 @@ function poolUsers({ dns }: Config, index: number): string[] {
   ];
 }
 
+const SECTIONS: [id: string, label: string][] = [
+  ['dns/listening', 'Listening'],
+  ['dns/encrypted', 'Encryption'],
+  ['dns/upstreams', 'Upstreams'],
+  ['dns/routes', 'Routes'],
+  ['dns/records', 'Records'],
+  ['dns/blocked', 'Blocked answers'],
+  ['dns/cache', 'Cache'],
+  ['dns/names', 'Names'],
+];
+
 export function Dns() {
   return (
     <>
+      <Sections items={SECTIONS} />
       <Card
         title="Listening"
+        id="dns/listening"
         help="Give one of these addresses to your devices, or to your router as its DNS server."
       >
         <Bind path="dns.bind" label="Answer DNS queries on" />
@@ -116,9 +129,10 @@ export function Dns() {
 
       <Card
         title="Cache"
+        id="dns/cache"
         help={
           <>
-            Its size is under <a href="#settings">Settings</a>.
+            Its size is under <a href="#settings/limits">Settings</a>.
           </>
         }
         actions={<Action run={() => post('/cache/flush')}>Empty the cache</Action>}
@@ -148,7 +162,7 @@ export function Dns() {
         <Toggle path="dns.cache.prefetch" label="Refresh popular names before they expire" />
       </Card>
 
-      <Card title="Names">
+      <Card title="Names" id="dns/names">
         <Toggle
           path="dns.keep_browsers_local"
           label="Keep Firefox on this server"
@@ -188,6 +202,7 @@ function Upstreams() {
   return (
     <Card
       title="Upstream servers"
+      id="dns/upstreams"
       help="The first pool answers everything that no route covers. When a pool fails, its fallback takes over."
       actions={
         <button
@@ -248,7 +263,7 @@ function BlockedAnswers() {
       s.value<PolicyConfig[]>('policy').some((p) => p.block_mode === 'address'),
   );
   return (
-    <Card title="Blocked answers">
+    <Card title="Blocked answers" id="dns/blocked">
       <div class="grid">
         <Select path="dns.block.mode" label="Answer blocked names with" options={BLOCK_MODES} />
         <Num path="dns.block.ttl" label="Devices remember it for" unit="s" />
@@ -454,6 +469,7 @@ function Routes() {
   return (
     <Card
       title="Routes"
+      id="dns/routes"
       help="Send some domains to another pool, for example names of your router or company."
       actions={
         <button
@@ -502,6 +518,7 @@ function Records() {
   return (
     <Card
       title="Local records"
+      id="dns/records"
       help="Names of your own machines. *.apps.lan covers all subdomains. The value is an address or another name."
       actions={
         <button type="button" onClick={() => store.append('dns.record', { name: '', value: '', ttl: 300 })}>
@@ -537,6 +554,7 @@ function Encrypted() {
   return (
     <Card
       title="Encrypted queries"
+      id="dns/encrypted"
       help="DNS over TLS and DNS over HTTPS, on the addresses above. Others on the network cannot read these queries."
     >
       <Toggle path="dns.encrypted.tls" label="DNS over TLS" help="For Android’s Private DNS." />
