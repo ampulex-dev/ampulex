@@ -165,6 +165,8 @@ export function SaveBar() {
   const [isDone, setDone] = useState(false);
   const isPending = dirty || !!error || warnings.length > 0 || moved !== null;
   const visible = isPending || isDone;
+  // The daemon words a single error with its setting. The link below says the same.
+  const isSaidBelow = issues.length === 1 && error === `${issues[0]?.path}: ${issues[0]?.message}`;
   const save = async () => {
     // Its value is not in the draft, so saving would send another one.
     const invalid = document.querySelector<HTMLElement>('main [aria-invalid="true"]');
@@ -205,13 +207,11 @@ export function SaveBar() {
         <>
           {/* biome-ignore lint/a11y/noNoninteractiveTabindex: it scrolls, also with the keyboard. */}
           <div class="said" tabIndex={0}>
-            {error ? (
-              <span class="issue">{error}</span>
-            ) : dirty ? (
-              'You have unsaved changes.'
-            ) : (
-              isDone && !isPending && 'Saved.'
-            )}
+            {error
+              ? !isSaidBelow && <span class="issue">{error}</span>
+              : dirty
+                ? 'You have unsaved changes.'
+                : isDone && !isPending && 'Saved.'}
             {issues
               .filter((issue) => issue.path)
               .map((issue) => (

@@ -227,7 +227,6 @@ into effect is in the bar after the save.
   ([#353](https://github.com/ampulex-dev/ampulex/issues/353)).
 - The example texts in empty fields have the browser's own gray. In dark mode, that is 3.8:1 in Chromium instead of
   4.5:1 ([#353](https://github.com/ampulex-dev/ampulex/issues/353)).
-- The save bar says a single error twice ([#352](https://github.com/ampulex-dev/ampulex/issues/352)).
 - The panel is in English only.
 - It was checked in Chromium. Firefox, Safari, real phones and screen readers have not been tried.
 
