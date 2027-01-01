@@ -1636,8 +1636,9 @@ describe('the query log', () => {
     const mouse = new page.window.MouseEvent('click', { bubbles: true, detail: 1 });
     await act(() => void find(page.root, 'tr.entry td.time').dispatchEvent(mouse as never));
     expect(isOpen()).toBe(false);
-    // The keyboard selects nothing.
-    await click(button(page.root, 'd1.example'));
+    // The button is no text to select.
+    const pressed = new page.window.MouseEvent('click', { bubbles: true, detail: 1 });
+    await act(() => void button(page.root, 'd1.example').dispatchEvent(pressed as never));
     expect(isOpen()).toBe(true);
   });
 
@@ -1654,6 +1655,22 @@ describe('the query log', () => {
     await settle(200);
     expect(page.daemon.requests.at(-1)).toContain('client=&');
     expect(location.hash).toBe('#queries');
+  });
+
+  test('a link to a client works again after its filter was cleared by hand', async () => {
+    location.hash = '#queries/client=TV';
+    await showLog();
+    await type(find(page.root, '[aria-label="Client address or device"]'), '');
+    expect(location.hash).toBe('#queries');
+  });
+
+  test('a filter that is cleared does not make the log look empty while it loads', async () => {
+    location.hash = '#queries/domain=nowhere';
+    await showLog();
+    page.daemon.on('GET /queries', never);
+    await click(button(page.root, 'Show all'));
+    await settle(200);
+    expect(page.root.textContent).not.toContain('Nothing yet');
   });
 
   describe('that is empty says why', () => {
