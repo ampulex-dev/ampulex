@@ -84,11 +84,16 @@ export function App() {
   useEffect(() => {
     if (info) document.title = info.authenticated ? `${title} · ${info.name}` : info.name;
   }, [info, title]);
-  // The next key press or screen reader goes on from the new page.
+  // The next key press or screen reader goes on from the new page. The browser
+  // leads to a section itself, but not to one of a page that was not there yet.
+  const isReady = info?.authenticated ?? false;
   useEffect(() => {
+    if (!isReady) return;
     if (shown.current !== path) heading.current?.focus();
     shown.current = path;
-  }, [path]);
+    const section = document.getElementById(location.hash.slice(1));
+    if (section !== heading.current) section?.scrollIntoView();
+  }, [path, isReady]);
 
   if (error)
     return (
@@ -101,7 +106,7 @@ export function App() {
 
   return (
     <div class="shell">
-      <nav aria-label="Main">
+      <nav class="menu" aria-label="Main">
         <a class="brand" href="#overview">
           <img src="/icon.svg" alt="" width="28" height="28" />
           {info.name}
@@ -136,7 +141,8 @@ export function App() {
       </nav>
       <main>
         <div role="status">{down && <p class="card issue">The server cannot be reached.</p>}</div>
-        <h1 ref={heading} tabIndex={-1}>
+        {/* With the id, the link to the page that is open leads back to its top. */}
+        <h1 ref={heading} id={path} tabIndex={-1}>
           {title}
         </h1>
         <Page capabilities={info.capabilities} />

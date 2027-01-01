@@ -7,6 +7,7 @@ export function Card(props: {
   title: string;
   help?: ComponentChildren;
   actions?: ComponentChildren;
+  /** The page and a name, such as `dns/routes`, which a link then leads to. */
   id?: string;
   children: ComponentChildren;
 }) {
@@ -21,6 +22,40 @@ export function Card(props: {
       </header>
       {props.children}
     </section>
+  );
+}
+
+/** The section that is being read: the last one that begins in the upper part of the window. */
+export function sectionAt(tops: number[], height: number): number {
+  return Math.max(
+    0,
+    tops.findLastIndex((top) => top < height * 0.3),
+  );
+}
+
+/** Links to the cards of a long page. */
+export function Sections({ items }: { items: [id: string, label: string][] }) {
+  const [current, setCurrent] = useState(0);
+  useEffect(() => {
+    const follow = () => {
+      const tops = items.map(([id]) => document.getElementById(id)?.getBoundingClientRect().top ?? 0);
+      const { scrollTop, clientHeight, scrollHeight } = document.documentElement;
+      // The last card may be too short to reach the upper part.
+      const isAtEnd = scrollTop > 0 && scrollTop + clientHeight >= scrollHeight - 2;
+      setCurrent(isAtEnd ? items.length - 1 : sectionAt(tops, clientHeight));
+    };
+    follow();
+    addEventListener('scroll', follow, { passive: true });
+    return () => removeEventListener('scroll', follow);
+  }, [items]);
+  return (
+    <nav class="sections" aria-label="Sections of this page">
+      {items.map(([id, label], index) => (
+        <a key={id} href={`#${id}`} aria-current={index === current ? 'location' : undefined}>
+          {label}
+        </a>
+      ))}
+    </nav>
   );
 }
 

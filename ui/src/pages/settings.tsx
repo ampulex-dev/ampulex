@@ -6,13 +6,26 @@ import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, parseBytes } from '../format.ts';
 import { LOG_MODES } from '../options.ts';
 import { store, usePolling, useStore } from '../store.ts';
-import { Action, Card, Empty } from '../ui.tsx';
+import { Action, Card, Empty, Sections } from '../ui.tsx';
+
+const SECTIONS: [id: string, label: string][] = [
+  ['settings/panel', 'Control panel'],
+  ['settings/limits', 'Limits'],
+  ['settings/privacy', 'Privacy'],
+  ['settings/rebinding', 'DNS rebinding'],
+  ['settings/authorities', 'Authorities'],
+  ['settings/password', 'Password'],
+  ['settings/tokens', 'API tokens'],
+  ['settings/file', 'File'],
+];
 
 export function Settings() {
   return (
     <>
+      <Sections items={SECTIONS} />
       <Card
         title="Control panel"
+        id="settings/panel"
         help="Changing the address takes effect at once. If the new one cannot be used, the old one stays."
       >
         <Toggle
@@ -54,7 +67,7 @@ export function Settings() {
 
       <Limits />
 
-      <Card title="Privacy">
+      <Card title="Privacy" id="settings/privacy">
         <div class="grid">
           <Select
             path="log.queries"
@@ -91,6 +104,7 @@ export function Settings() {
 
       <Card
         title="DNS rebinding"
+        id="settings/rebinding"
         help="A web page can use a public name that leads to a private address to reach your router and other devices."
       >
         <Toggle
@@ -110,6 +124,7 @@ export function Settings() {
 
       <Card
         title="Certificate authorities"
+        id="settings/authorities"
         help="For encrypted upstreams and lists on servers whose certificate comes from your own authority."
       >
         <div class="halves">
@@ -158,7 +173,7 @@ function Limits() {
   const { data: status } = usePolling<Status>('/status', 30, saved);
   const used = (path: string) => status?.memory.limits.find((l) => l.path === path)?.used;
   return (
-    <Card title="Limits" id="limits" help={<MemorySum status={status} />}>
+    <Card title="Limits" id="settings/limits" help={<MemorySum status={status} />}>
       <MemoryWarning status={status} />
       <div class="grid">
         <Size path="limits.dns_cache" label="DNS cache" used={used('limits.dns_cache')} minimum="256KiB" />
@@ -200,7 +215,7 @@ function Password() {
   const [next, setNext] = useState('');
   const [done, setDone] = useState(false);
   return (
-    <Card title="Password" help="Changing it ends all other sessions.">
+    <Card title="Password" id="settings/password" help="Changing it ends all other sessions.">
       {/* A form, so that password managers notice the change. */}
       <form class="filters" onSubmit={(e) => e.preventDefault()}>
         <input
@@ -242,7 +257,11 @@ function Tokens() {
   const [name, setName] = useState('');
   const [created, setCreated] = useState('');
   return (
-    <Card title="API tokens" help="For scripts. A token can do everything the panel can.">
+    <Card
+      title="API tokens"
+      id="settings/tokens"
+      help="For scripts. A token can do everything the panel can."
+    >
       {data?.length === 0 && <Empty>No tokens.</Empty>}
       <ul class="plain">
         {data?.map((token) => (
@@ -302,7 +321,11 @@ function Raw() {
   // Reloading drops both.
   const both = 'Unsaved changes of the text and of the settings above are lost. Continue?';
   return (
-    <Card title="Configuration file" help="Everything above in one file. Invalid content is never applied.">
+    <Card
+      title="Configuration file"
+      id="settings/file"
+      help="Everything above in one file. Invalid content is never applied."
+    >
       {file === null ? (
         <Action run={() => store.openFile()}>Edit as text</Action>
       ) : (

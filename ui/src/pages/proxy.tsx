@@ -5,7 +5,7 @@ import { Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, number } from '../format.ts';
 import { usePolling, useStore } from '../store.ts';
-import { Action, Ago, Badge, Card, Empty } from '../ui.tsx';
+import { Action, Ago, Badge, Card, Empty, Sections } from '../ui.tsx';
 import { LEVELS } from './devices.tsx';
 
 function Pairs({ pairs }: { pairs: PassthroughPair[] }) {
@@ -20,6 +20,14 @@ function Pairs({ pairs }: { pairs: PassthroughPair[] }) {
   );
 }
 
+const SECTIONS: [id: string, label: string][] = [
+  ['proxy/connections', 'Connections'],
+  ['proxy/inspection', 'Inspection'],
+  ['proxy/ca', 'Certificate authority'],
+  ['proxy/enrollment', 'Enrollment'],
+  ['proxy/transparent', 'Transparent mode'],
+];
+
 export function ProxyPage({ capabilities }: PageProps) {
   const saved = useStore((s) => s.saved?.proxy.enabled ?? false);
   const enrollPort = useStore((s) => s.value<number>('enroll.port'));
@@ -33,8 +41,10 @@ export function ProxyPage({ capabilities }: PageProps) {
   const asking = passedFor('client-certificate');
   return (
     <>
+      <Sections items={SECTIONS} />
       <Card
         title="Filtering proxy"
+        id="proxy/connections"
         help="Filters connections of devices that use it. DNS keeps working when the proxy is off or fails."
       >
         <Toggle path="proxy.enabled" label="Run the proxy" />
@@ -69,6 +79,7 @@ export function ProxyPage({ capabilities }: PageProps) {
 
       <Card
         title="Inspection"
+        id="proxy/inspection"
         help="Only for devices with the level “Inspect HTTPS” that trust this server’s CA."
       >
         <Toggle
@@ -141,6 +152,7 @@ export function ProxyPage({ capabilities }: PageProps) {
 
       <Card
         title="Certificate authority"
+        id="proxy/ca"
         help="Unique to this installation. A device that trusts it lets this server read its HTTPS traffic."
       >
         {data?.ca ? (
@@ -179,6 +191,7 @@ export function ProxyPage({ capabilities }: PageProps) {
 
       <Card
         title="Enrollment page"
+        id="proxy/enrollment"
         help={`Devices open http://<server>:${enrollPort} to install the CA and find the proxy settings.`}
       >
         <Toggle path="enroll.enabled" label="Serve the enrollment page while the proxy runs" />
@@ -191,6 +204,7 @@ export function ProxyPage({ capabilities }: PageProps) {
 
       <Card
         title="Transparent mode"
+        id="proxy/transparent"
         help="For a server that is the router of the network: filters devices without any setting on them."
       >
         <Toggle

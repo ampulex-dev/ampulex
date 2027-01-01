@@ -92,7 +92,7 @@ ol {
   grid-template-columns: 200px minmax(0, 1fr);
   min-height: 100vh;
 }
-nav {
+.menu {
   position: sticky;
   top: 0;
   z-index: 1;
@@ -104,7 +104,7 @@ nav {
   border-right: 1px solid var(--line);
   background: var(--surface);
 }
-nav .brand {
+.menu .brand {
   display: flex;
   align-items: center;
   gap: 0.6rem;
@@ -113,10 +113,10 @@ nav .brand {
   color: inherit;
   text-decoration: none;
 }
-nav li + li {
+.menu li + li {
   margin-top: 2px;
 }
-nav li a {
+.menu li a {
   display: flex;
   align-items: center;
   gap: 0.7rem;
@@ -125,15 +125,15 @@ nav li a {
   color: var(--muted);
   text-decoration: none;
 }
-nav li a:hover {
+.menu li a:hover {
   background: var(--raised);
 }
-nav li a[aria-current] {
+.menu li a[aria-current] {
   background: var(--raised);
   color: var(--text);
   font-weight: 600;
 }
-nav li a[aria-current] .icon {
+.menu li a[aria-current] .icon {
   color: var(--accent);
 }
 .icon {
@@ -144,13 +144,13 @@ nav li a[aria-current] .icon {
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-nav .logout {
+.menu .logout {
   margin-top: auto;
   display: grid;
   justify-items: start;
   padding-left: 0.75rem;
 }
-nav .version {
+.menu .version {
   margin: 0;
   padding-left: 0.75rem;
   font-size: 0.8rem;
@@ -162,6 +162,36 @@ main {
   width: 100%;
   max-width: 1080px;
   margin-inline: auto;
+}
+/* The links of a long page to its cards stay in reach. */
+.sections {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem;
+  margin: -0.5rem -0.25rem 0.75rem;
+  padding: 0.5rem 0;
+  background: var(--page);
+}
+.sections a {
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  font-size: 0.87rem;
+  color: var(--muted);
+  text-decoration: none;
+}
+.sections a:hover {
+  background: var(--raised);
+}
+.sections a[aria-current] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  font-weight: 600;
+}
+html:has(.sections) {
+  scroll-padding-top: 3.5rem;
 }
 .columns {
   display: grid;
@@ -858,14 +888,24 @@ main:has(~ .savebar) {
 }
 
 @media (max-width: 760px) {
-  html {
+  html,
+  html:has(.sections) {
     scroll-padding-top: 4.5rem;
+  }
+  /* The pages stay at the top here, and one row is enough. */
+  .sections {
+    position: static;
+    flex-wrap: nowrap;
+    margin: -0.5rem -1rem 0.75rem;
+    padding-inline: 0.75rem;
+    overflow-x: auto;
+    white-space: nowrap;
   }
   .shell {
     display: block;
   }
   /* The name scrolls away, and the pages stay. */
-  nav {
+  .menu {
     top: -3.25rem;
     height: auto;
     padding: 0.75rem 0.5rem 0.25rem;
@@ -873,35 +913,35 @@ main:has(~ .savebar) {
     border-bottom: 1px solid var(--line);
     gap: 0.5rem;
   }
-  nav .brand {
+  .menu .brand {
     height: 2rem;
   }
-  nav ul {
+  .menu ul {
     display: grid;
     grid-auto-flow: column;
     grid-auto-columns: minmax(0, 1fr);
   }
-  nav li + li {
+  .menu li + li {
     margin-top: 0;
   }
-  nav li a {
+  .menu li a {
     flex-direction: column;
     gap: 0.1rem;
     padding: 0.35rem 0;
     font-size: 0.68rem;
   }
-  nav li a[aria-current] {
+  .menu li a[aria-current] {
     background: none;
     color: var(--accent);
   }
-  nav .version {
+  .menu .version {
     display: none;
   }
   /* The button moves beside the name. Its error stays below the pages. */
-  nav .logout {
+  .menu .logout {
     display: contents;
   }
-  nav .logout button {
+  .menu .logout button {
     position: absolute;
     top: 1rem;
     right: 1rem;
