@@ -1,5 +1,7 @@
 //! The whole proxy between real clients and origins, with a scripted core.
 
+mod ports;
+
 use ampulex_protocol::{
     config::{DownloadBuffer, OverLimit},
     net::Network,
@@ -240,15 +242,19 @@ impl Drop for FakeCore {
     }
 }
 
-/// An address below the range that systems hand out for port 0, so that no
-/// parallel test can get it between this check and its use.
-async fn free_address() -> SocketAddr {
-    static NEXT_PORT: AtomicU32 = AtomicU32::new(0);
-    loop {
-        let offset = std::process::id() * 64 + NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        let address = SocketAddr::new(LOCALHOST, 12_000 + (offset % 18_000) as u16);
-        if TcpListener::bind(address).await.is_ok() {
-            return address;
+fn free_address() -> SocketAddr {
+    SocketAddr::new(LOCALHOST, ports::free_port())
+}
+
+/// Process ids only say where to begin, so two processes can begin at the same block.
+#[test]
+fn processes_that_begin_at_the_same_block_get_different_ports() {
+    let (mut one, mut other) = (ports::Ports::starting_at(7), ports::Ports::starting_at(7));
+    let mut seen = std::collections::HashSet::new();
+    // More than one block.
+    for _ in 0..70 {
+        for port in [one.free(), other.free()] {
+            assert!(seen.insert(port), "port {port} was given out twice");
         }
     }
 }
@@ -273,7 +279,7 @@ impl FakeCore {
         prepare: impl FnOnce(&std::path::Path),
     ) -> Self {
         let actions: HashMap<String, Action> = actions.iter().map(|(h, a)| ((*h).to_owned(), *a)).collect();
-        let (proxy, enroll, test) = (free_address().await, free_address().await, free_address().await);
+        let (proxy, enroll, test) = (free_address(), free_address(), free_address());
         let mut settings = Settings {
             name: "Home".into(),
             explicit: vec![proxy],

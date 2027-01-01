@@ -15,20 +15,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-static NEXT: AtomicU32 = AtomicU32::new(0);
+#[path = "../../ampulex-proxy/tests/ports/mod.rs"]
+mod ports;
+use ports::free_port;
 
-/// A port below the range that systems hand out for port 0, so that no
-/// parallel test can get it between this check and its use.
-fn free_port() -> u16 {
-    static NEXT_PORT: AtomicU32 = AtomicU32::new(0);
-    loop {
-        let offset = std::process::id() * 64 + NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        let port = 12_000 + (offset % 18_000) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() && UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
+static NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// Windows answers `WSAENOBUFS` now and then when it is asked for a port,
 /// although ports are free.
