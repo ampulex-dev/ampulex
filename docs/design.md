@@ -13,10 +13,10 @@ The pictures are from 2027-01-01 and show a demo network. Replace those that a c
 
 ## Goals
 
-1. **Every setting has a control**, so that nobody has to edit the file. A test compares the configuration schema with
-   the pages and fails for a setting without one.
-2. **Nothing is lost or changed without a word.** Typed text survives other pages, sessions and live updates, and a
-   change that affects something else says so first.
+1. **Every setting has a control**, so the file needs no editing. Only a panel that was turned off comes back through
+   the file. A test compares the configuration schema with the pages and fails for a setting without one.
+2. **Nothing is lost or changed without a word.** Edits survive other pages, a new login and live updates. Removing a
+   policy that devices use, or the first pool, asks first.
 3. **Plain words.** A page says what a setting does for a device, and names a list or policy instead of its id.
 4. **It fits a router.** The panel is 38 KB compressed and asks the daemon only for what is on the screen.
 5. **It works without the internet**, with nothing from another server: no fonts, scripts, icons or pictures.
@@ -35,8 +35,8 @@ The pictures are from 2027-01-01 and show a demo network. Replace those that a c
 
 - The order follows use: first what is looked at every day, last what is set once. Devices comes after Filters, because
   its policies are what devices use.
-- A page of several screens begins with links to its cards. They stay at the top on large screens and mark the section
-  that is being read.
+- Filters, DNS, Proxy and Settings begin with links to their cards. They stay at the top on large screens and mark the
+  section that is being read.
 - Every page has an address, and so do the cards of long pages: `#settings/limits`. Other pages link to the exact place.
   The query log can be opened with a filter: `#queries/client=tv`.
 - A setting is where people look for it, which is not always its table in the file. Protection against DNS rebinding is
@@ -62,33 +62,34 @@ chooses; there is no switch in the panel.
 | `--accent` | `#1d6b52` | `#58b892` | Links, main buttons, what is chosen |
 | `--accent-text` | `#ffffff` | `#0c1d16` | Text on the accent |
 | `--good` | `#0a7a2f` | `#58c878` | Works |
-| `--warning` | `#8a5300` | `#f0b14a` | Needs attention |
-| `--bad` | `#b3261e` | `#ff8a80` | Blocked, failed, deletes something |
+| `--warning` | `#8a5300` | `#f0b14a` | Needs attention, a query that failed |
+| `--bad` | `#b3261e` | `#ff8a80` | Blocked, an error, deletes something |
 | `--series-allowed` | `#2a78d6` | `#3987e5` | Allowed queries in charts |
 | `--series-blocked` | `#eb6834` | `#d95926` | Blocked queries in charts |
 
-- Text has a contrast of at least 4.5:1 on the card it is on, also in a badge with its tinted background. The lowest is
-  `--good` in a light badge with 4.7:1. Check both modes when you change a color.
+- Text in the panel's own colors has a contrast of at least 4.5:1 on its card, also in a badge with its tinted
+  background. The lowest is `--good` in a light badge with 4.7:1. Check both modes when you change a color.
 - The neutral colors are slightly warm, and the accent is the green of the icon.
-- **Color never stands alone.** A badge has a sign and a word: ● good, ▲ warning, ✕ bad. The chart has a legend, a gap
-  between its two parts and a table with the same numbers.
+- **Color never stands alone.** A colored badge has a sign and a word: ● good, ▲ warning, ✕ bad. The chart has a legend,
+  a gap between its two parts where there is room, and a table with the same numbers.
 - Blue and orange belong to allowed and blocked, in the chart and in the rankings beside it. A ranking that counts both
   has the accent. Blue and orange also stay apart for people who do not tell red from green.
-- The enrollment page is served by the proxy and has a copy of these colors in `STYLE` in
-  `crates/ampulex-proxy/src/enroll.rs`. Change both.
+- The enrollment page is served by the proxy and has its own copy of the colors that it uses, in `STYLE` and `TRUSTED`
+  in `crates/ampulex-proxy/src/enroll.rs`. Change both.
 
 ### Type and space
 
-- `system-ui` at 15 px with a line height of 1.5, and the system's monospace font for names, addresses and rules. Help
-  is 0.87 rem in `--muted`. Fields have 16 px on phones, because iOS zooms into smaller ones.
+- `system-ui` at 15 px with a line height of 1.5, and the system's monospace font for rules, lists of lines and code.
+  Help is 0.87 rem in `--muted`. Fields have 16 px on phones, because iOS zooms into smaller ones.
 - Numbers in columns are right-aligned and equally wide (`.num`).
 - Cards have a border and a radius of 10 px, and no shadow. Only what floats above the page has one: the save bar and
   the tooltip of the chart.
-- **Fields have two widths** on all cards: `.grid` from 270 px for names, numbers and choices, `.halves` from 400 px for
-  lists of lines and file paths. Columns then line up from card to card, and a number does not stretch over the page.
+- **Most fields have one of two widths**, the same on all cards: `.grid` from 270 px for names, numbers and choices,
+  `.halves` from 400 px for lists of lines and file paths. Columns then line up from card to card, and a number does not
+  stretch over the page. Own rules take the whole card, and local records have columns of their own.
 - The content is at most 1080 px wide and in the middle.
-- Icons exist only for the seven pages, are drawn with lines in the color of the text and always have their name beside
-  or below them. Buttons have words.
+- Icons exist only for the seven pages, are drawn with lines in the color of the text, or the accent for the current
+  page, and always have their name beside or below them. Buttons have words.
 
 ### Phones
 
@@ -110,14 +111,15 @@ Below 760 px there is one other layout:
 ### One draft, one save
 
 All pages edit one draft of the configuration (`store.ts`). The save bar appears with the first change, stays on every
-page and sends everything together, so the daemon checks the whole and applies all of it or nothing.
+page and sends everything together, so the daemon checks the whole and saves all of it or nothing. What it could not put
+into effect is in the bar after the save.
 
 ![The DNS page after a save was refused: the field is marked, and the save bar names the setting as a link](images/panel-refused-save.png)
 
-- A refused save goes to the first wrong field if the page has it. Every error in the bar is a link that opens the page,
-  the entry and the field.
-- An error stays until its setting changes. Text that is no value, such as an empty number, stays in the field and never
-  reaches the draft, and the save does not go out.
+- A refused save goes to the first wrong field if the page has it. Each setting with an error is a link in the bar that
+  opens the page, the entry and the field.
+- An error stays until its setting changes. Text that is no value, such as an empty number, never reaches the draft.
+  While its page is open, it stays in the field and holds back the save.
 - Ctrl+S or Cmd+S saves. In the editor of the file it means the file.
 - Edits typed while a save is under way stay. When someone else changed the configuration, the bar offers to load it
   again instead of overwriting it.
@@ -127,27 +129,28 @@ page and sends everything together, so the daemon checks the whole and applies a
 
 ### Adding, renaming and removing
 
-- A new entry opens with the focus in its first field. A provisional name is selected, so that typing replaces it. A new
-  server starts with `https://` and the cursor behind it: an address without a scheme is valid and means DNS without
-  encryption.
-- **References follow.** Renaming a list, policy or pool changes what uses it. Removing a list takes it out of the
-  policies. Removing a policy that devices use names them and asks. A pool that is in use is not removed, because
-  another one in its place could send private names to a public server.
+- A new device, policy, pool, route or record opens with the focus in its first field. A provisional name is selected,
+  so that typing replaces it. A new server starts with `https://` and the cursor behind it: an address without a scheme
+  is valid and means DNS without encryption.
+- **References follow.** A new id of a list, or a new name of a policy or pool, reaches what uses it. When `default`
+  gets another name, its devices stay on `default`. Removing a list takes it out of the policies. Removing a policy that
+  devices use names them and asks. A pool that is in use is not removed, because another one in its place could send
+  private names to a public server.
 - The browser's own dialog asks before something that cannot be undone or reaches further than it looks. Other removals
-  only change the draft, and "Discard" brings them back.
+  only change the draft, and "Discard" brings them back. "Discard" itself does not ask.
 
 ### Show less first
 
 ![The filters page: own rules, and two policies of which one is open, with its further settings closed](images/panel-filters.png)
 
-- A list of things shows one line for each with its state, and opens for the details. A list is turned on and off in its
-  row.
-- Settings that few people need are under "More settings", which starts open when one of them is set. A hidden setting
-  that is in effect would be a trap.
+- Lists, policies and devices show one line each with their state, and open for the details. A list is turned on and off
+  in its row.
+- The settings that few policies need are under "More settings", which starts open when one of them is set, so that none
+  is in effect unseen. "More" of an upstream server does not do that yet.
 - A policy says "As the network: …" with the present value for what it does not set itself.
 - "Use default" appears only when a value differs from a default that is not empty. On a list of own rules it would
   delete them.
-- An empty place says why it is empty and what to do. Until the first answer arrives, it says nothing.
+- An empty log or overview says why it is empty and what to do. Until the first answer arrives, the log says nothing.
 
 ### Explaining what happened
 
@@ -167,10 +170,11 @@ page and sends everything together, so the daemon checks the whole and applies a
 
 ### Live data
 
-- Overview and the log follow a stream of events; other pages ask every 3 to 60 seconds. A hidden tab asks for nothing.
-- An answer like the last one renders nothing, and a typed character renders its own field. New log entries arrive twice
-  a second at most.
-- The chart keeps its space while it loads, so that nothing below it moves.
+- The counters of the overview and the log follow a stream of events. The chart, the rankings and the other pages ask
+  every 3 to 60 seconds. A hidden tab stops both, and only the check for a server that was lost goes on.
+- An answer like the last one renders nothing, and a typed character renders its own field, or at most its entry or
+  card. New log entries arrive twice a second at most.
+- The chart has its space before it is there, so that it moves nothing when it appears.
 - One lost request says nothing. After a second one, the page says that the server cannot be reached, until it answers.
 
 ## Texts
@@ -181,8 +185,8 @@ page and sends everything together, so the daemon checks the whole and applies a
   documentation, and in errors of the save bar.
 - Say what a choice costs, in the same place: "It may get the old address of a site that moved."
 - A field that accepts special words explains them below it. Examples use `example.com`, `.lan` and `192.168.1.x`.
-- Sizes are in KiB and MiB as in the file. Long times have the larger unit beside them: 86400 s (1 d).
-- Links and buttons are verbs or names of places. Headings are in sentence case.
+- Sizes are in KiB, MiB and GiB, as in the file. Long times have the larger unit beside them: 86400 s (1 d).
+- Buttons say what they do, and links where they lead. Headings are in sentence case.
 
 ## First contact
 
@@ -200,18 +204,18 @@ page and sends everything together, so the daemon checks the whole and applies a
 ## Accessibility
 
 - Everything can be done with the keyboard. The tooltip of the chart needs a mouse, so the table below it has the same
-  numbers. The focus is visible, moves to the title of a new page and stays clear of the save bar.
+  numbers. The focus is visible, and moves to the title of a new page. What gets the focus is scrolled clear of the save
+  bar, unless the bar has many lines.
 - Controls are the browser's own elements. Switches are checkboxes with `role="switch"`, and what opens is a
   `<details>`. In the log, the name in a row is the button; the rest of the row is a convenience for the mouse.
-- Help and errors are tied to their field with `aria-describedby`. The region of the save bar exists before its text, or
-  screen readers would miss the first message.
+- Help and errors are tied to their field with `aria-describedby`, except for the addresses of upstream servers. The
+  region of the save bar exists before its text, or screen readers would miss the first message.
 - Movement is limited to switches and arrows, for 0.12 seconds, and is off with `prefers-reduced-motion`.
 
 ## Limits set by security and size
 
 - The daemon sends a policy that allows scripts and styles only from itself and none inline (`CONTENT_SECURITY_POLICY`
-  in `crates/ampulex-api/src/server.rs`). The arrow of a select is therefore drawn with gradients, and Vite embeds no
-  files. Other sites cannot show the panel in a frame.
+  in `crates/ampulex-api/src/server.rs`). Vite therefore embeds no files. Other sites cannot show the panel in a frame.
 - The Vite server does not send that policy. Try a change with the daemon before a release. A daemon with a panel built
   in ignores `--panel`, so build it without `ui/dist` for that.
 - Before you add a dependency to the panel, compare its compressed size with 38 KB, and see rule 6 in
@@ -219,8 +223,11 @@ page and sends everything together, so the daemon checks the whole and applies a
 
 ## What is missing
 
-- The border of fields has a contrast of 1.4:1 on a card, less than the 3:1 that WCAG asks for the edges of controls.
-- The example texts in empty fields have the browser's own gray. In dark mode, that is 3.8:1 in Chromium instead of 4.5:1.
+- The border of fields has a contrast of 1.4:1 on a card, less than the 3:1 that WCAG asks for the edges of controls
+  ([#353](https://github.com/ampulex-dev/ampulex/issues/353)).
+- The example texts in empty fields have the browser's own gray. In dark mode, that is 3.8:1 in Chromium instead of
+  4.5:1 ([#353](https://github.com/ampulex-dev/ampulex/issues/353)).
+- The save bar says a single error twice ([#352](https://github.com/ampulex-dev/ampulex/issues/352)).
 - The panel is in English only.
 - It was checked in Chromium. Firefox, Safari, real phones and screen readers have not been tried.
 
