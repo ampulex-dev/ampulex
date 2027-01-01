@@ -55,10 +55,10 @@ chooses; there is no switch in the panel.
 | `--page` | `#f5f5f2` | `#121211` | Background |
 | `--surface` | `#ffffff` | `#1a1a19` | Cards, menu, fields |
 | `--raised` | `#f0f0ec` | `#252523` | Buttons, the current page |
-| `--line` | `#dddcd6` | `#343431` | Borders |
+| `--line` | `#dddcd6` | `#343431` | Borders of cards and buttons, lines between rows |
 | `--text` | `#1b1c1a` | `#ececea` | Text |
-| `--muted` | `#5f615b` | `#a3a49e` | Help, labels of tables |
-| `--off` | `#8a8c85` | `#6f706a` | A switch that is off |
+| `--muted` | `#5f615b` | `#a3a49e` | Help, labels of tables, example texts in empty fields |
+| `--control` | `#8a8c85` | `#6f706a` | Borders of fields, a switch that is off |
 | `--accent` | `#1d6b52` | `#58b892` | Links, main buttons, what is chosen |
 | `--accent-text` | `#ffffff` | `#0c1d16` | Text on the accent |
 | `--good` | `#0a7a2f` | `#58c878` | Works |
@@ -68,7 +68,8 @@ chooses; there is no switch in the panel.
 | `--series-blocked` | `#eb6834` | `#d95926` | Blocked queries in charts |
 
 - Text in the panel's own colors has a contrast of at least 4.5:1 on its card, also in a badge with its tinted
-  background. The lowest is `--good` in a light badge with 4.7:1. Check both modes when you change a color.
+  background. The lowest is `--good` in a light badge with 4.7:1. The edges of fields and switches have at least 3:1. A
+  test calculates both for light and dark.
 - The neutral colors are slightly warm, and the accent is the green of the icon.
 - **Color never stands alone.** A colored badge has a sign and a word: ● good, ▲ warning, ✕ bad. The chart has a legend,
   a gap between its two parts where there is room, and a table with the same numbers.
@@ -223,10 +224,6 @@ into effect is in the bar after the save.
 
 ## What is missing
 
-- The border of fields has a contrast of 1.4:1 on a card, less than the 3:1 that WCAG asks for the edges of controls
-  ([#353](https://github.com/ampulex-dev/ampulex/issues/353)).
-- The example texts in empty fields have the browser's own gray. In dark mode, that is 3.8:1 in Chromium instead of
-  4.5:1 ([#353](https://github.com/ampulex-dev/ampulex/issues/353)).
 - The panel is in English only.
 - It was checked in Chromium. Firefox, Safari, real phones and screen readers have not been tried.
 

@@ -80,6 +80,46 @@ test('the panel has a control for every setting, where an error about it leads',
   expect(settings().filter((path) => !covered.get(pageOf(path))?.has(path))).toEqual([]);
 });
 
+test('texts and the edges of controls stand out in light and dark', () => {
+  const css = readFileSync(join(root, 'ui/src/style.css'), 'utf8');
+  const [light = '', dark = ''] = css.split('@media (prefers-color-scheme: dark)');
+  /** The brightness of a color, from 0 to 1, as WCAG defines it. */
+  const luminance = (rgb: number[]) => {
+    const [r = 0, g = 0, b = 0] = rgb
+      .map((value) => value / 255)
+      .map((value) => (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a: number[], b: number[]) => {
+    const [dim = 0, bright = 0] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+    return (bright + 0.05) / (dim + 0.05);
+  };
+  const tooLow: string[] = [];
+  for (const [mode, rules] of Object.entries({ light, dark })) {
+    const color = (name: string) => {
+      const hex = new RegExp(`--${name}: #([0-9a-f]{6});`).exec(rules)?.[1];
+      if (!hex) throw new Error(`--${name} in ${mode}: expected six hex digits`);
+      return [0, 2, 4].map((at) => Number.parseInt(hex.slice(at, at + 2), 16));
+    };
+    const check = (what: string, a: number[], b: number[], least: number) => {
+      const found = contrast(a, b);
+      if (found < least) tooLow.push(`${mode}, ${what}: ${found.toFixed(2)} | expected: at least ${least}`);
+    };
+    const surface = color('surface');
+    for (const name of ['text', 'muted', 'accent', 'good', 'warning', 'bad']) {
+      check(`${name} on a card`, color(name), surface, 4.5);
+      // The background of a badge has 11% of the color of its text.
+      const tint = color(name).map((value, n) => value * 0.11 + (surface[n] ?? 0) * 0.89);
+      check(`${name} in a badge`, color(name), tint, 4.5);
+    }
+    check('text on the accent', color('accent-text'), color('accent'), 4.5);
+    check('control on a card', color('control'), surface, 3);
+  }
+  expect(tooLow).toEqual([]);
+  expect(css).toMatch(/\ntextarea \{[^}]*border-color: var\(--control\);/);
+  expect(css).toMatch(/::placeholder \{\s*color: var\(--muted\);/);
+});
+
 describe('settings paths', () => {
   const config = { dns: { pool: [{ name: 'a' }, { name: 'b' }], port: 53 } };
   test('read and replace without touching the original', () => {

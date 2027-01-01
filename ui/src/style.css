@@ -6,7 +6,7 @@
   --line: #dddcd6;
   --text: #1b1c1a;
   --muted: #5f615b;
-  --off: #8a8c85;
+  --control: #8a8c85;
   --accent: #1d6b52;
   --accent-text: #ffffff;
   --good: #0a7a2f;
@@ -25,7 +25,7 @@
     --line: #343431;
     --text: #ececea;
     --muted: #a3a49e;
-    --off: #6f706a;
+    --control: #6f706a;
     --accent: #58b892;
     --accent-text: #0c1d16;
     --good: #58c878;
@@ -376,6 +376,11 @@ select,
 textarea {
   width: 100%;
   min-width: 0;
+  border-color: var(--control);
+}
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 select {
   appearance: none;
@@ -487,7 +492,7 @@ input[aria-invalid="true"] {
   padding: 0;
   border: 0;
   border-radius: 11px;
-  background: var(--off);
+  background: var(--control);
   position: relative;
   cursor: pointer;
 }
