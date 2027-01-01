@@ -742,6 +742,19 @@ pub fn is_host_name(name: &str) -> bool {
         })
 }
 
+/// An IP address, or the name of a host. No top-level domain is a number, so
+/// what ends in one, such as `192.168.1.300`, is an address with a mistake.
+fn is_address_or_name(text: &str) -> bool {
+    let last = text.strip_suffix('.').unwrap_or(text).rsplit('.').next().unwrap_or_default();
+    text.parse::<IpAddr>().is_ok() || is_host_name(text) && !last.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn address_or_name(text: &str) -> Result<(), String> {
+    is_address_or_name(text)
+        .then_some(())
+        .ok_or_else(|| format!("invalid value: {text:?} | expected: an IP address or a host name"))
+}
+
 /// Identifiers end up in file names and URLs, so they stay simple.
 fn is_identifier(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -806,8 +819,7 @@ impl std::str::FromStr for UpstreamUrl {
             authority.split_once(':').unwrap_or((authority, ""))
         };
         let port = if port.is_empty() { default_port } else { port.parse().map_err(|_| invalid())? };
-        let is_ip = host.parse::<IpAddr>().is_ok();
-        if port == 0 || !(is_ip || is_host_name(host)) {
+        if port == 0 || !is_address_or_name(host) {
             return Err(invalid());
         }
         let path = match (scheme, path) {
@@ -904,9 +916,7 @@ impl Config {
         i.check_each("panel.hosts", &self.panel.hosts, host_name);
         for (n, name) in self.log.exclude.iter().enumerate() {
             // Connections of the proxy without a name have the address instead.
-            if name.parse::<IpAddr>().is_err() {
-                i.check(format!("log.exclude.{n}"), host_name(name));
-            }
+            i.check(format!("log.exclude.{n}"), address_or_name(name));
         }
         i.at_least("panel.session_hours", self.panel.session_hours, 1);
         if self.proxy.default_level == Level::Inspect {
@@ -1049,12 +1059,7 @@ impl Config {
                 format!("{path}.name"),
                 host_name(record.name.strip_prefix("*.").unwrap_or(&record.name)),
             );
-            if record.value.parse::<IpAddr>().is_err() && !is_host_name(&record.value) {
-                i.add(
-                    format!("{path}.value"),
-                    format!("invalid value: {:?} | expected: an IP address or a host name", record.value),
-                );
-            }
+            i.check(format!("{path}.value"), address_or_name(&record.value));
         }
     }
 
@@ -1291,8 +1296,30 @@ mod tests {
     fn names_left_out_of_the_log_are_checked() {
         let mut config = Config::default();
         config.log.exclude =
-            ["bank.example", "https://bank.example/", "192.0.2.1", "2001:db8::1"].map(String::from).into();
-        assert_eq!(issue_paths(&config), ["log.exclude.1"]);
+            ["bank.example", "https://bank.example/", "192.0.2.1", "2001:db8::1", "192.0.2.300"]
+                .map(String::from)
+                .into();
+        assert_eq!(issue_paths(&config), ["log.exclude.1", "log.exclude.4"]);
+    }
+
+    /// As a name, a mistyped address would be an alias that leads nowhere.
+    #[test]
+    fn records_lead_to_addresses_or_names() {
+        let invalid = |value: &str| {
+            let mut config = Config::default();
+            config.dns.record =
+                vec![RecordConfig { name: "nas.lan".into(), value: value.into(), ttl: default_record_ttl() }];
+            issue_paths(&config) == ["dns.record.0.value"]
+        };
+        for value in
+            ["192.168.1.10", "fd00::10", "nas.home", "nas", "3.168.192.in-addr.arpa", "host.1a", "nas.lan."]
+        {
+            assert!(!invalid(value), "{value} was refused | expected: accepted");
+        }
+        for value in ["192.168.1.300", "192.168.1", "192.168.1.10.", "300", "192.168.1.10/24", "fd00::g", ""]
+        {
+            assert!(invalid(value), "{value:?} | expected: an error of dns.record.0.value");
+        }
     }
 
     #[test]
@@ -1425,6 +1452,8 @@ mod tests {
             "tls://[::1",
             "udp://a b",
             "tls://[::1]x",
+            "192.168.1.300",
+            "https://9.9.9/dns-query",
         ] {
             let error = parse(bad).unwrap_err();
             assert!(error.contains(&format!("{bad:?}")), "{bad}: {error}");
