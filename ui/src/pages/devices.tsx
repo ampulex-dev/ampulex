@@ -56,15 +56,17 @@ function DeviceSummary({ index, seen }: { index: number; seen: SeenDevice[] | nu
   const last = seen?.find((d) => d.device === device.id);
   return (
     <summary>
-      <strong>{device.name || device.id}</strong>{' '}
-      <span class="help">
-        Policy {device.policy}
-        {device.level && `, ${LEVELS.find(([level]) => level === device.level)?.[1]}`}
-        {last && (
-          <>
-            , last seen <Ago at={last.last_seen} /> at {last.address}
-          </>
-        )}
+      <span class="grow">
+        <strong>{device.name || device.id}</strong>
+        <span class="help">
+          Policy {device.policy}
+          {device.level && `, ${LEVELS.find(([level]) => level === device.level)?.[1]}`}
+          {last && (
+            <>
+              , last seen <Ago at={last.last_seen} /> at {last.address}
+            </>
+          )}
+        </span>
       </span>
     </summary>
   );

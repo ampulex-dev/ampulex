@@ -917,6 +917,17 @@ describe('the whole panel', () => {
     expect(asksBeforeLeaving()).toBe(true);
   });
 
+  test('each page has a link with its name and an icon that is not read out', async () => {
+    daemon();
+    location.hash = '#devices';
+    await show(page, <App />);
+    const links = [...page.root.querySelectorAll('nav li a')];
+    const names = ['Overview', 'Queries', 'Filters', 'Devices', 'DNS', 'Settings'];
+    expect(links.map((link) => link.textContent)).toEqual(names);
+    const icons = links.map((link) => link.querySelector('svg[aria-hidden="true"]')?.innerHTML);
+    expect(new Set(icons).size).toBe(names.length);
+  });
+
   test('each page has its title and takes the focus', async () => {
     daemon();
     location.hash = '#devices';

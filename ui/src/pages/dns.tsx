@@ -92,17 +92,19 @@ export function Dns() {
           <Num path="dns.port" label="Port" min={1} max={65535} />
           <Num path="dns.rate_limit" label="Rate limit" unit="queries/s per client" help="0 turns it off." />
         </div>
-        <Lines
-          path="dns.rate_limit_exempt"
-          label="Clients without a rate limit"
-          placeholder="192.168.1.2"
-          help="Addresses or networks, for example of a router or server that forwards the queries of many devices."
-        />
-        <Lines
-          path="dns.allow"
-          label="Clients that get answers"
-          help="private, onlink, any, an address or a network such as 192.168.1.0/24. Never allow “any” on a server that the internet can reach."
-        />
+        <div class="halves">
+          <Lines
+            path="dns.allow"
+            label="Clients that get answers"
+            help="private, onlink, any, an address or a network such as 192.168.1.0/24. Never allow “any” on a server that the internet can reach."
+          />
+          <Lines
+            path="dns.rate_limit_exempt"
+            label="Clients without a rate limit"
+            placeholder="192.168.1.2"
+            help="Addresses or networks, for example of a router or server that forwards the queries of many devices."
+          />
+        </div>
       </Card>
 
       <Encrypted />
@@ -129,21 +131,21 @@ export function Dns() {
             path="dns.cache.stale"
             label="Use expired answers for"
             unit="s"
-            help="While the upstream servers are slow or down, and at most this long for the setting below. 0 turns off both."
-          />
-          <Toggle
-            path="dns.cache.stale_first"
-            label="Send recently expired addresses at once"
-            help="The first device to ask does not wait for the refresh. It may get the old address of a site that moved."
+            help="While the upstream servers are slow or down. 0 turns this off, and the early answers below too."
           />
           <Num
             path="dns.cache.stale_first_for"
-            label="Recently means at most"
+            label="Recently expired means up to"
             unit="s"
-            help="Has no effect when that is turned off."
+            help="For “Send recently expired addresses at once”."
           />
-          <Toggle path="dns.cache.prefetch" label="Refresh popular names before they expire" />
         </div>
+        <Toggle
+          path="dns.cache.stale_first"
+          label="Send recently expired addresses at once"
+          help="The first device to ask does not wait for the refresh. It may get the old address of a site that moved."
+        />
+        <Toggle path="dns.cache.prefetch" label="Refresh popular names before they expire" />
       </Card>
 
       <Card title="Names">
@@ -162,11 +164,13 @@ export function Dns() {
           label="Hide IPv6 addresses"
           help="For networks whose IPv6 connection does not work."
         />
-        <Lines
-          path="dns.local_names"
-          label="Names that never leave this network"
-          help="Answered with “no such name” unless a record or route covers them."
-        />
+        <div class="halves">
+          <Lines
+            path="dns.local_names"
+            label="Names that never leave this network"
+            help="Answered with “no such name” unless a record or route covers them."
+          />
+        </div>
       </Card>
     </>
   );
@@ -226,11 +230,13 @@ function Upstreams() {
       <div class="grid">
         <Num path="dns.timeout_ms" label="Give up after" unit="ms" min={250} max={60000} />
       </div>
-      <Lines
-        path="dns.bootstrap"
-        label="Bootstrap servers"
-        help="Plain DNS servers used only to find the addresses of the servers above."
-      />
+      <div class="halves">
+        <Lines
+          path="dns.bootstrap"
+          label="Bootstrap servers"
+          help="Plain DNS servers used only to find the addresses of the servers above."
+        />
+      </div>
     </Card>
   );
 }
@@ -467,7 +473,9 @@ function Routes() {
       {count === 0 && <Empty>All domains use the first pool.</Empty>}
       {Array.from({ length: count }, (_, index) => (
         <div class="pool" key={index}>
-          <Lines path={`dns.route.${index}.domains`} label="Domains, with their subdomains" />
+          <div class="halves">
+            <Lines path={`dns.route.${index}.domains`} label="Domains, with their subdomains" />
+          </div>
           <div class="grid">
             <Select path={`dns.route.${index}.pool`} label="Pool" options={pools} />
             <Select
@@ -504,7 +512,7 @@ function Records() {
       {count === 0 && <Empty>No records.</Empty>}
       <ul class="items">
         {Array.from({ length: count }, (_, index) => (
-          <li key={index} class="grid record">
+          <li key={index} class="record">
             <Text path={`dns.record.${index}.name`} label="Name" placeholder="nas.lan" />
             <Text path={`dns.record.${index}.value`} label="Address or name" placeholder="192.168.1.10" />
             <Num path={`dns.record.${index}.ttl`} label="Remember for" unit="s" />
@@ -536,6 +544,8 @@ function Encrypted() {
       <div class="grid">
         <Num path="dns.encrypted.tls_port" label="TLS port" min={1} max={65535} />
         <Num path="dns.encrypted.https_port" label="HTTPS port" min={1} max={65535} />
+      </div>
+      <div class="halves">
         <Text path="dns.encrypted.cert" label="Certificate file" placeholder="That of the panel" />
         <Text path="dns.encrypted.key" label="Key file" placeholder="That of the panel" />
       </div>

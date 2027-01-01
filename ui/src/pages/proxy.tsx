@@ -85,23 +85,27 @@ export function ProxyPage({ capabilities }: PageProps) {
           path="proxy.default_exclusions"
           label="Never inspect banks, health, government and update services"
         />
-        <Lines path="proxy.exclude" label="Never inspect" placeholder="intranet.example.com" />
-        <Size
-          path="proxy.body_buffer"
-          label="Memory for rewriting one page"
-          minimum="64KiB"
-          help="A page that needs more is delivered without changes."
-        />
-        <Select
-          path="proxy.download_buffer"
-          label="Buffer for slow downloads"
-          options={[
-            ['auto', 'Automatic: small while less than 256 MiB are free'],
-            ['small', 'Small: saves memory'],
-            ['large', 'Large: faster from distant servers'],
-          ]}
-          help="How much of a download waits here when a device takes it slowly: about 0.6 or 2 MiB. Applies to new connections."
-        />
+        <div class="halves">
+          <Lines path="proxy.exclude" label="Never inspect" placeholder="intranet.example.com" />
+        </div>
+        <div class="grid">
+          <Size
+            path="proxy.body_buffer"
+            label="Memory for rewriting one page"
+            minimum="64KiB"
+            help="A page that needs more is delivered without changes."
+          />
+          <Select
+            path="proxy.download_buffer"
+            label="Buffer for slow downloads"
+            options={[
+              ['auto', 'Automatic, by free memory'],
+              ['small', 'Small: saves memory'],
+              ['large', 'Large: faster from distant servers'],
+            ]}
+            help="How much of a download waits here when a device takes it slowly: about 0.6 or 2 MiB. Automatic is small while less than 256 MiB are free. Applies to new connections."
+          />
+        </div>
         {refused.length > 0 && (
           <>
             <h3>Stopped inspecting</h3>
@@ -199,7 +203,9 @@ export function ProxyPage({ capabilities }: PageProps) {
               : 'Needs Linux with nftables and a daemon started as root.'
           }
         />
-        <Lines path="transparent.interfaces" label="LAN interfaces" placeholder="br-lan" />
+        <div class="halves">
+          <Lines path="transparent.interfaces" label="LAN interfaces" placeholder="br-lan" />
+        </div>
         <div class="grid">
           <Num path="transparent.port" label="Internal port" min={1} max={65535} />
         </div>

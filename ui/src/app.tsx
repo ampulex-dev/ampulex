@@ -10,6 +10,7 @@ import {
   setUnauthorizedHandler,
   startSession,
 } from './api.ts';
+import { Icon, type IconName } from './icons.tsx';
 import { Devices } from './pages/devices.tsx';
 import { Dns } from './pages/dns.tsx';
 import { Filters } from './pages/filters.tsx';
@@ -24,12 +25,12 @@ export interface PageProps {
   capabilities: Capabilities;
 }
 
-const PAGES: [path: string, title: string, page: FunctionComponent<PageProps>][] = [
+const PAGES: [path: IconName, title: string, page: FunctionComponent<PageProps>][] = [
   ['overview', 'Overview', Overview],
   ['queries', 'Queries', Queries],
   ['filters', 'Filters', Filters],
-  ['dns', 'DNS', Dns],
   ['devices', 'Devices', Devices],
+  ['dns', 'DNS', Dns],
   ['proxy', 'Proxy', ProxyPage],
   ['settings', 'Settings', Settings],
 ];
@@ -109,6 +110,7 @@ export function App() {
           {PAGES.filter(([name]) => name !== 'proxy' || info.capabilities.proxy).map(([name, label]) => (
             <li key={name}>
               <a href={`#${name}`} aria-current={name === path ? 'page' : undefined}>
+                <Icon name={name} />
                 {label}
               </a>
             </li>
