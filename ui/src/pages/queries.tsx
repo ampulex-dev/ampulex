@@ -14,12 +14,13 @@ const OUTCOMES: Record<
   forwarded: ['Allowed', 'plain', 'An upstream server answered.'],
   cached: ['Cached', 'plain', 'Allowed, and answered from the cache.'],
   stale: ['Stale', 'plain', 'Allowed, and answered from the cache with an answer that had expired.'],
-  local: ['Local', 'plain', 'This server answered by itself, from a record or a built-in name.'],
-  blocked: ['Blocked', 'bad', 'The device did not get the address.'],
+  local: ['Local', 'plain', 'This server answered by itself, because of a record or a setting.'],
+  // Of a name, a whole connection or one request.
+  blocked: ['Blocked', 'bad', 'Ampulex did not let it through.'],
   failed: ['Failed', 'warning', 'Nothing was blocked, but there was no usable answer or connection.'],
   refused: ['Refused', 'warning', 'More queries were waiting for an answer than the limit allows.'],
   passed: ['Passed', 'plain', 'The proxy connected the device without looking inside.'],
-  inspected: ['Inspected', 'plain', 'The proxy decrypted and filtered the connection.'],
+  inspected: ['Inspected', 'plain', 'The proxy looked inside the connection and filtered it.'],
 };
 const MAX_ROWS = 500;
 
@@ -102,8 +103,9 @@ export function Queries() {
   const [outcome, setOutcome] = useState('');
   const [live, setLive] = useState(true);
   const [entries, setEntries] = useState<QueryEntry[]>([]);
-  // Until the first answer, an empty log says nothing.
-  const [isLoaded, setLoaded] = useState(false);
+  const isFiltered = !!(search || client || outcome);
+  // Whether the answer that is shown was filtered. Until the first one, an empty log says nothing.
+  const [answered, setAnswered] = useState<{ isFiltered: boolean } | null>(null);
   const [next, setNext] = useState<number | null>(null);
   const [open, setOpen] = useState<number | null>(null);
   // Counts the connections of the live stream. Each may follow a gap.
@@ -142,7 +144,7 @@ export function Queries() {
     if (turn !== reloads.current) return;
     setEntries((shown) => withArrivals(page.entries, shown.filter(matches), newestBefore));
     setNext(page.next ?? null);
-    setLoaded(true);
+    setAnswered({ isFiltered });
   };
 
   useEffect(() => {
@@ -153,6 +155,11 @@ export function Queries() {
       searching.current?.abort();
     };
   }, []);
+  useEffect(() => {
+    // A link to what the address still named would do nothing.
+    const linked = fromHash();
+    if (linked.search !== search || linked.client !== client) history.replaceState(null, '', '#queries');
+  }, [search, client]);
   useEffect(() => {
     // Waits for a pause in typing.
     const timer = setTimeout(() => reload().catch(() => {}), 200);
@@ -194,12 +201,9 @@ export function Queries() {
 
   const today = new Date().toDateString();
   const toggle = (id: number) => setOpen((current) => (current === id ? null : id));
-  const isFiltered = !!(search || client || outcome);
   const clearFilters = () => {
     setText({ search: '', client: '' });
     setOutcome('');
-    // Or the same link would do nothing when it is pressed again.
-    history.replaceState(null, '', '#queries');
   };
 
   return (
@@ -255,7 +259,7 @@ export function Queries() {
           )}
         </div>
         {entries.length === 0 ? (
-          isLoaded && <NoEntries isFiltered={isFiltered} />
+          answered && <NoEntries isFiltered={answered.isFiltered} />
         ) : (
           <div class="scroll">
             <table class="log">
@@ -349,10 +353,11 @@ function Row({ entry, open, toggle }: RowProps) {
   // What "Always allow" or "Always block" saved, and what the daemon then says.
   const [saved, setSaved] = useState<{ allow: boolean; check: CheckResult | null } | null>(null);
   const hidden = isAnonymized(entry);
-  // Also for the button in the row, which the keyboard presses with a detail of
-  // 0. With the mouse, the end of selecting text is a click too.
+  // Also for the button in the row, which always works. Beside it, the end of
+  // selecting text is a click too.
   const press = (event: MouseEvent) => {
-    if (event.detail === 0 || !window.getSelection()?.toString()) toggle(entry.id);
+    const isButton = (event.target as Element).closest('button') !== null;
+    if (isButton || !window.getSelection()?.toString()) toggle(entry.id);
   };
   return (
     <>
