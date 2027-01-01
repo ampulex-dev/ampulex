@@ -290,6 +290,26 @@ const GUIDES: [Guide; 5] = [
     ),
 ];
 
+/// The colors and shapes of the control panel, which this page cannot load: it is served without it.
+const STYLE: &str = "\
+:root{color-scheme:light dark;--page:#f5f5f2;--surface:#fff;--line:#dddcd6;--text:#1b1c1a;--muted:#5f615b;\
+--accent:#1d6b52;--accent-text:#fff;--warning:#8a5300}\
+@media(prefers-color-scheme:dark){:root{--page:#121211;--surface:#1a1a19;--line:#343431;--text:#ececea;--muted:#a3a49e;\
+--accent:#58b892;--accent-text:#0c1d16;--warning:#f0b14a}}\
+*{box-sizing:border-box}\
+body{font:16px/1.55 system-ui,sans-serif;max-width:44rem;margin:0 auto;padding:1.5rem 1rem 3rem;background:var(--page);color:var(--text)}\
+h1{font-size:1.5rem;line-height:1.3;margin:0 0 1rem}h2{font-size:1.1rem;margin:0 0 .6rem}p{margin:.6rem 0}\
+section,.notice{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:1rem 1.15rem;margin:0 0 1rem}\
+.notice{border-left:4px solid var(--warning)}\
+section>:last-child{margin-bottom:0}\
+details{border-top:1px solid var(--line)}summary{font-weight:600;cursor:pointer;padding:.7rem 0}\
+ol{padding-left:1.4rem}li{margin:.35rem 0}\
+dl{margin:0}dt{font-weight:600;margin-top:.8rem}dd{margin:.15rem 0 0}dd p{margin:.15rem 0 0}\
+code{overflow-wrap:anywhere}img{max-width:100%;color:var(--warning)}svg{display:block;border-radius:8px}\
+.help{color:var(--muted);font-size:.9rem}\
+.button{display:inline-block;padding:.5rem 1rem;border-radius:8px;background:var(--accent);color:var(--accent-text);text-decoration:none}\
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}";
+
 fn page(shared: &Shared, host: &str, user_agent: &str) -> String {
     let settings = shared.settings.load();
     let fingerprint = shared.authority.load().fingerprint();
@@ -313,24 +333,22 @@ fn page(shared: &Shared, host: &str, user_agent: &str) -> String {
     let qr = qr_code(&format!("http://{host}:{}/", settings.enroll.first().map_or(80, |a| a.port())));
     format!(
         "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
-<title>{name}: set up this device</title><style>\
-:root{{color-scheme:light dark}}body{{font:16px/1.55 system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem}}\
-details{{border:1px solid #8886;border-radius:10px;padding:.7rem 1rem;margin:.6rem 0}}summary{{font-weight:600;cursor:pointer}}\
-code{{overflow-wrap:anywhere}}.button{{display:inline-block;padding:.5rem 1rem;border-radius:8px;background:#1d6b52;color:#fff;text-decoration:none}}\
-.notice{{border-left:4px solid #b36b00;padding-left:1rem}}</style>\
+<title>{name}: set up this device</title><style>{STYLE}</style>\
 <h1>{name}: set up this device</h1>\
-<div class=notice><p>With this certificate, <b>{name} can read the HTTPS traffic of this device</b>, including pages with \
+<p class=notice>With this certificate, <b>{name} can read the HTTPS traffic of this device</b>, including pages with \
 personal content, for as long as it is selected for inspection. Banks, health, government and update services are left out \
-by default. Install it only if you trust whoever runs this server.</div>\
-<h2>1. Compare the fingerprint</h2><p>It must match the one in the control panel, under Proxy:<p><code>{fingerprint}</code>\
-<h2>2. Install the certificate</h2>{guides}\
-<h2>3. Check this browser</h2><p><img src=\"https://{host}:{test}/trust.svg\" width=260 height=40 \
+by default. Install it only if you trust whoever runs this server.\
+<section><h2>1. Compare the fingerprint</h2><p>It must match the one in the control panel, under Proxy:\
+<p><code>{fingerprint}</code></section>\
+<section><h2>2. Install the certificate</h2>{guides}</section>\
+<section><h2>3. Check this browser</h2><p><img src=\"https://{host}:{test}/trust.svg\" width=260 height=40 \
 alt=\"Not trusted yet. Finish step 2, restart the browser and reload this page.\">\
-<p>The green sign proves trust for this browser only; other apps may use their own list.\
-<h2>4. Use the proxy</h2><p>In the network settings of the device, enter the proxy <code>{host}</code> with port \
-<code>{port}</code>, or the automatic configuration address <code>http://{host}:{port}/proxy.pac</code>. The automatic \
-address keeps the device online when the server is down.\
-<h2>Another device</h2>{qr}</html>"
+<p class=help>The green sign proves trust for this browser only; other apps may use their own list.</section>\
+<section><h2>4. Use the proxy</h2><p>In the network settings of the device, enter one of these:\
+<dl><dt>Automatic configuration address<dd><code>http://{host}:{port}/proxy.pac</code>\
+<p class=help>Recommended: it keeps the device online when the server is down.\
+<dt>Proxy and port<dd><code>{host}</code> and <code>{port}</code></dl></section>\
+<section><h2>Another device</h2><p>Scan this code with its camera to open this page there.<p>{qr}</section></html>"
     )
 }
 
