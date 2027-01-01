@@ -2,6 +2,7 @@ import type { DeviceConfig, Level, PolicyConfig, SeenDevice } from '../api.gen.t
 import type { PageProps } from '../app.tsx';
 import { Lines, Select, Text } from '../fields.tsx';
 import { number, percent } from '../format.ts';
+import { useAdding } from '../lead.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Ago, Card, Details, Empty } from '../ui.tsx';
 import { DEFAULT_POLICY, uniqueId } from './filters.tsx';
@@ -26,25 +27,27 @@ function addDevice(matches: string[], name: string) {
 export function Devices({ capabilities }: PageProps) {
   const count = useStore((s) => s.value<DeviceConfig[]>('device').length);
   const { data } = usePolling<SeenDevice[]>('/devices', 5);
+  const [list, adding] = useAdding<HTMLUListElement>(count);
+  const add = (matches: string[], name: string) => adding(() => addDevice(matches, name));
   return (
     <>
       <Card
         title="Your devices"
         help={`Match a device by its address${capabilities.mac_matching ? ' or MAC address' : ''}. Phones change their MAC address per network unless you turn that off.`}
         actions={
-          <button type="button" onClick={() => addDevice([], 'New device')}>
+          <button type="button" onClick={() => add([], 'New device')}>
             Add device
           </button>
         }
       >
         {count === 0 && <Empty>No devices configured. Every client uses the default policy.</Empty>}
-        <ul class="items">
+        <ul class="items" ref={list}>
           {Array.from({ length: count }, (_, index) => (
             <Device key={index} index={index} seen={data} proxy={capabilities.proxy} />
           ))}
         </ul>
       </Card>
-      <OtherClients seen={data} />
+      <OtherClients seen={data} add={add} />
     </>
   );
 }
@@ -104,7 +107,13 @@ function Device({ index, seen, proxy }: { index: number; seen: SeenDevice[] | nu
   );
 }
 
-function OtherClients({ seen }: { seen: SeenDevice[] | null }) {
+function OtherClients({
+  seen,
+  add,
+}: {
+  seen: SeenDevice[] | null;
+  add: (matches: string[], name: string) => void;
+}) {
   const matches = new Set(useStoreCopy((s) => s.value<DeviceConfig[]>('device').flatMap((d) => d.match)));
   const unknown = seen?.filter((d) => !d.device && !matches.has(d.mac ?? d.address)) ?? [];
   return (
@@ -137,10 +146,7 @@ function OtherClients({ seen }: { seen: SeenDevice[] | null }) {
                   <td class="num">{number(client.queries)}</td>
                   <td class="num">{percent(client.blocked, client.queries)}</td>
                   <td class="num">
-                    <button
-                      type="button"
-                      onClick={() => addDevice([client.mac ?? client.address], client.address)}
-                    >
+                    <button type="button" onClick={() => add([client.mac ?? client.address], client.address)}>
                       Configure
                     </button>
                   </td>

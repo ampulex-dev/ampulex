@@ -11,6 +11,7 @@ import {
   startSession,
 } from './api.ts';
 import { Icon, type IconName } from './icons.tsx';
+import { leadTo, showField, showSetting, showWanted } from './lead.ts';
 import { Devices } from './pages/devices.tsx';
 import { Dns } from './pages/dns.tsx';
 import { Filters } from './pages/filters.tsx';
@@ -91,6 +92,7 @@ export function App() {
     if (!isReady) return;
     if (shown.current !== path) heading.current?.focus();
     shown.current = path;
+    if (showWanted()) return;
     const section = document.getElementById(location.hash.slice(1));
     if (section !== heading.current) section?.scrollIntoView();
   }, [path, isReady]);
@@ -160,31 +162,64 @@ export function SaveBar() {
   const issues = useStore((s) => s.issues);
   const moved = useStore((s) => s.moved);
   const warnings = useStore((s) => s.warnings);
-  const visible = dirty || !!error || warnings.length > 0 || moved !== null;
-  const save = () => {
+  const [isDone, setDone] = useState(false);
+  const isPending = dirty || !!error || warnings.length > 0 || moved !== null;
+  const visible = isPending || isDone;
+  const save = async () => {
     // Its value is not in the draft, so saving would send another one.
     const invalid = document.querySelector<HTMLElement>('main [aria-invalid="true"]');
-    if (!invalid) return void store.save();
-    for (let at = invalid.closest('details'); at; at = at.parentElement?.closest('details') ?? null)
-      at.open = true;
-    invalid.focus();
+    if (invalid) return void showField(invalid);
+    if (await store.save()) return setDone(true);
+    // On another page, the link in the bar leads there.
+    const first = store.issues.find((issue) => issue.path);
+    if (first) showSetting(first.path);
   };
+  useEffect(() => {
+    if (!isDone) return;
+    // The next change is not saved, also once it is discarded.
+    if (dirty) return setDone(false);
+    const timer = setTimeout(() => setDone(false), 3000);
+    return () => clearTimeout(timer);
+  }, [isDone, dirty]);
+  useEffect(() => {
+    const press = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() !== 's' || !(event.ctrlKey || event.metaKey) || event.altKey) return;
+      // A page of the panel is nothing to keep as a file.
+      event.preventDefault();
+      // As a press on "Save" does: some fields finish an edit when they are left.
+      const field = document.activeElement as HTMLElement | null;
+      field?.blur();
+      field?.focus({ preventScroll: true });
+      if (store.dirty && !store.saving) void save();
+    };
+    addEventListener('keydown', press);
+    return () => removeEventListener('keydown', press);
+  }, []);
   const reload = () => {
     if (window.confirm('Load the configuration file again? Unsaved changes are lost.')) void store.reload();
   };
   // The region is there before its text, or screen readers miss the first one.
   return (
-    <div class={visible ? 'savebar' : undefined} role="status">
+    <div class={visible ? `savebar${isPending ? '' : ' done'}` : undefined} role="status">
       {visible && (
         <>
           {/* biome-ignore lint/a11y/noNoninteractiveTabindex: it scrolls, also with the keyboard. */}
           <div class="said" tabIndex={0}>
-            {error ? <span class="issue">{error}</span> : dirty && 'You have unsaved changes.'}
+            {error ? (
+              <span class="issue">{error}</span>
+            ) : dirty ? (
+              'You have unsaved changes.'
+            ) : (
+              isDone && !isPending && 'Saved.'
+            )}
             {issues
               .filter((issue) => issue.path)
               .map((issue) => (
                 <p key={issue.path} class="issue">
-                  {issue.path}: {issue.message}
+                  <button type="button" class="link" onClick={() => leadTo(issue.path)}>
+                    {issue.path}
+                  </button>
+                  : {issue.message}
                 </p>
               ))}
             {!dirty &&
@@ -213,9 +248,11 @@ export function SaveBar() {
               </button>
             </>
           ) : (
-            <button type="button" onClick={() => store.dismiss()}>
-              Dismiss
-            </button>
+            isPending && (
+              <button type="button" onClick={() => store.dismiss()}>
+                Dismiss
+              </button>
+            )
           )}
         </>
       )}

@@ -858,8 +858,15 @@ i.blocked {
   overflow: auto;
   overflow-wrap: anywhere;
 }
+.savebar.done {
+  width: max-content;
+}
+.savebar .issue .link {
+  color: inherit;
+  text-decoration: underline;
+}
 /* The end of the page can be scrolled above the bar. */
-main:has(~ .savebar) {
+main:has(~ .savebar:not(.done)) {
   padding-bottom: calc(min(40vh, 16rem) + 4rem);
 }
 .gate {

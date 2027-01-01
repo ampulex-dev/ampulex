@@ -3,6 +3,7 @@ import type { DeviceConfig, ListConfig, ListStatus, PolicyConfig } from '../api.
 import { post } from '../api.ts';
 import { Lines, Num, Select, Text, Toggle } from '../fields.tsx';
 import { bytes, number } from '../format.ts';
+import { useAdding } from '../lead.ts';
 import { BLOCK_MODES, LOG_MODES } from '../options.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Action, Ago, Badge, Card, Chip, Empty } from '../ui.tsx';
@@ -317,6 +318,7 @@ function ListItem({ index, statuses }: { index: number; statuses: ListStatus[] |
 
 function Policies() {
   const count = useStore((s) => s.value<PolicyConfig[]>('policy').length);
+  const [list, adding] = useAdding<HTMLUListElement>(count);
   const add = () => {
     const policies = currentPolicies();
     store.append('policy', {
@@ -335,13 +337,13 @@ function Policies() {
       title="Policies"
       help="A policy decides what a device may reach. Devices without one use “default”, which applies every list until you change it here."
       actions={
-        <button type="button" onClick={add}>
+        <button type="button" onClick={() => adding(add)}>
           Add policy
         </button>
       }
     >
       {count === 0 && <Empty>Every device uses all lists.</Empty>}
-      <ul class="items">
+      <ul class="items" ref={list}>
         {Array.from({ length: count }, (_, index) => (
           <Policy key={index} index={index} />
         ))}
@@ -400,7 +402,7 @@ function Policy({ index }: { index: number }) {
         <div class="grid">
           <Text path={`${path}.name`} label="Name" onCommit={rename} />
           <Toggle path={`${path}.blocking`} label="Block" help="Off lets everything through." />
-          <fieldset class="field wide" data-path="policy.*.lists">
+          <fieldset class="field wide" data-path={`${path}.lists`}>
             <legend>Lists</legend>
             <div class="chips">
               <Chip on={!policy.lists} onClick={() => store.set(`${path}.lists`, null)}>

@@ -16,6 +16,7 @@ import {
   percent,
   queries,
 } from '../src/format.ts';
+import { pageOf } from '../src/lead.ts';
 import { fromDetail, toDetail } from '../src/pages/dns.tsx';
 import { uniqueId } from '../src/pages/filters.tsx';
 import {
@@ -47,29 +48,34 @@ function settings(): string[] {
   return walk('Config', '');
 }
 
-function sources(): string {
-  const directory = join(root, 'ui/src');
-  return readdirSync(directory, { recursive: true, encoding: 'utf8' })
-    .filter((file) => file.endsWith('.tsx'))
-    .map((file) => readFileSync(join(directory, file), 'utf8'))
-    .join('\n');
+/** The source of each page by its name. */
+function pages(): [name: string, code: string][] {
+  const directory = join(root, 'ui/src/pages');
+  return readdirSync(directory).map((file) => [
+    file.replace('.tsx', ''),
+    readFileSync(join(directory, file), 'utf8'),
+  ]);
 }
 
-test('the panel has a control for every setting', () => {
+/** The settings that a page has a control for. */
+function controls(code: string): Set<string> {
   // `path` constants inside a component stand for one list entry.
-  const code = sources();
   const found = new Set<string>();
   for (const [, , text] of code.matchAll(/(?:data-)?path=\{?(["'`])([^"'`]+)\1/g)) found.add(text ?? '');
   const bases = [...code.matchAll(/const path = `([^`]+)`/g)].map(([, base]) => base ?? '');
-  const covered = new Set(
+  return new Set(
     [...found].flatMap((path) =>
       (path.startsWith('${path}') ? bases.map((base) => base + path.slice('${path}'.length)) : [path]).map(
         (full) => full.replace(/\$\{[^}]+\}/g, '*'),
       ),
     ),
   );
+}
+
+test('the panel has a control for every setting, where an error about it leads', () => {
+  const covered = new Map(pages().map(([name, code]) => [name, controls(code)]));
   expect(settings().length).toBeGreaterThan(70);
-  expect(settings().filter((path) => !covered.has(path))).toEqual([]);
+  expect(settings().filter((path) => !covered.get(pageOf(path))?.has(path))).toEqual([]);
 });
 
 describe('settings paths', () => {

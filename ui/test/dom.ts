@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeEach, jest } from 'bun:test';
 import { Window } from 'happy-dom';
 import { type ComponentChild, render } from 'preact';
 import { act } from 'preact/test-utils';
+import type { ConfigIssue } from '../src/api.gen.ts';
 
 type Handler = (body: unknown) => unknown;
 
@@ -12,6 +13,7 @@ export class Refusal {
   constructor(
     readonly status: number,
     readonly error: string,
+    readonly issues?: ConfigIssue[],
   ) {}
 }
 
@@ -41,7 +43,11 @@ export class FakeDaemon {
     const content = await handler(init?.body === undefined ? path : JSON.parse(String(init.body)));
     if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
     if (content instanceof Refusal)
-      return { ok: false, status: content.status, json: async () => ({ error: content.error }) };
+      return {
+        ok: false,
+        status: content.status,
+        json: async () => ({ error: content.error, issues: content.issues }),
+      };
     return { ok: true, status: 200, json: async () => content };
   };
 }

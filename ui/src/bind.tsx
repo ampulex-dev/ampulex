@@ -89,6 +89,7 @@ export function Bind(props: { path: string; label: string }) {
   return (
     <fieldset
       class={`field wide bind${issue ? ' invalid' : ''}`}
+      data-path={props.path}
       aria-describedby={describedBy(!!issue && `${id}-issue`, `${id}-help`)}
     >
       <legend>{props.label}</legend>

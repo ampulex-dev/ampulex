@@ -43,7 +43,7 @@ function Field(props: Common & { id: string; wide?: boolean; children: Component
     return initial !== undefined && !same(s.value(props.path), initial);
   });
   return (
-    <div class={`field${props.wide ? ' wide' : ''}${issue ? ' invalid' : ''}`}>
+    <div class={`field${props.wide ? ' wide' : ''}${issue ? ' invalid' : ''}`} data-path={props.path}>
       <div class="field-label">
         <label for={props.id}>{props.label}</label>
         {changed && (
@@ -223,7 +223,7 @@ export function Toggle(props: Common & { disabled?: boolean }) {
   const value = useStore((s) => s.value<boolean>(props.path));
   const { id, issue, below } = useControl(props);
   return (
-    <div class="field toggle">
+    <div class="field toggle" data-path={props.path}>
       <input
         id={id}
         type="checkbox"
