@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Interface, ListConfig, QueryEntry } from '../src/api.gen.ts';
 import { messageOf, whileVisible } from '../src/api.ts';
 import { resolveBind } from '../src/bind.tsx';
-import { ticks } from '../src/chart.tsx';
+import { roundTimes, ticks } from '../src/chart.tsx';
 import {
   ago,
   bytes,
@@ -27,7 +27,7 @@ import {
   withArrivals,
   withRule,
 } from '../src/pages/queries.tsx';
-import { sourceName } from '../src/sources.tsx';
+import { sourceName, sourceTitle } from '../src/sources.tsx';
 import { getPath, setPath } from '../src/store.ts';
 
 const root = join(import.meta.dir, '../..');
@@ -133,6 +133,19 @@ test('chart ticks are round and cover the maximum', () => {
   }
 });
 
+test('the chart has round times of the local day', () => {
+  const hour = 3600;
+  expect(roundTimes(9 * hour + 120, 10 * hour + 120, 4, 0).map((time) => time / 60)).toEqual([
+    555, 570, 585, 600,
+  ]);
+  const times = (start: number, end: number, offset = 0) =>
+    roundTimes(start, end, 8, offset).map((time) => (time + offset) / hour);
+  expect(times(0, 24 * hour)).toEqual([0, 3, 6, 9, 12, 15, 18, 21]);
+  // India is five and a half hours ahead.
+  expect(times(0, 6 * hour, 5.5 * hour)).toEqual([6, 7, 8, 9, 10, 11]);
+  expect(roundTimes(0, 0, 8, 0)).toEqual([]);
+});
+
 test('bind preview follows the daemon', () => {
   const interfaces: Interface[] = [
     { name: 'lo', addresses: ['127.0.0.1/8', '::1/128'], loopback: true, up: true },
@@ -166,6 +179,10 @@ test('what decided has a name that people know', () => {
     'policy “kids”',
     'the URL rules of your lists',
   ]);
+  const titles = ['policy:kids', 'custom', 'oisd'].map((id) =>
+    sourceTitle(id, [{ id: 'oisd', name: 'oisd big' }] as ListConfig[]),
+  );
+  expect(titles).toEqual(['Policy “kids”', 'Your rules', 'oisd big']);
 });
 
 test('custom rules replace their opposite', () => {

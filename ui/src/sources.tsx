@@ -17,7 +17,12 @@ export function sourceName(id: string, lists: ListConfig[]): string {
 
 const currentLists = () => store.value<Config['filter']['list'] | undefined>('filter.list') ?? [];
 
-export const currentSourceName = (id: string) => sourceName(id, currentLists());
+/** {@link sourceName} where it stands alone. The name of a list stays as its user wrote it. */
+export function sourceTitle(id: string, lists = currentLists()): string {
+  const name = sourceName(id, lists);
+  const isList = !(id in SETTINGS || id.startsWith('policy:'));
+  return isList ? name : name.charAt(0).toUpperCase() + name.slice(1);
+}
 
 /** The rule that decided and where it is from. */
 export function Why({ reason: { rule, lists } }: { reason: Reason }) {
@@ -26,7 +31,7 @@ export function Why({ reason: { rule, lists } }: { reason: Reason }) {
     return <>{rule}</>;
   return (
     <>
-      <code>{rule}</code> from {lists.map(currentSourceName).join(', ')}
+      <code>{rule}</code> from {lists.map((id) => sourceName(id, currentLists())).join(', ')}
     </>
   );
 }

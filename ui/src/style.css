@@ -734,7 +734,7 @@ dd {
   bottom: 0.15rem;
   height: 3px;
   border-radius: 0 2px 2px 0;
-  background: var(--series-allowed);
+  background: var(--accent);
 }
 .meter {
   margin-bottom: 0.75rem;
@@ -779,6 +779,9 @@ progress.full::-moz-progress-bar {
 }
 
 /* Chart */
+.chart-space {
+  min-height: 245px;
+}
 .chart {
   position: relative;
 }
@@ -817,9 +820,11 @@ path.blocked {
   border-radius: 2px;
   margin-right: 0.2rem;
 }
+.ranking i.allowed,
 i.allowed {
   background: var(--series-allowed);
 }
+.ranking i.blocked,
 i.blocked {
   background: var(--series-blocked);
 }
