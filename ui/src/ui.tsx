@@ -33,6 +33,15 @@ export function sectionAt(tops: number[], height: number): number {
   );
 }
 
+/**
+ * The section at the end of a page, where the last ones are too short to reach
+ * the upper part: the one that a link led to if it can be seen, or the last one.
+ */
+export function sectionAtEnd(tops: number[], height: number, linked: number): number {
+  const top = tops[linked];
+  return top !== undefined && top >= 0 && top < height ? linked : tops.length - 1;
+}
+
 /** Links to the cards of a long page. */
 export function Sections({ items }: { items: [id: string, label: string][] }) {
   const [current, setCurrent] = useState(0);
@@ -40,13 +49,18 @@ export function Sections({ items }: { items: [id: string, label: string][] }) {
     const follow = () => {
       const tops = items.map(([id]) => document.getElementById(id)?.getBoundingClientRect().top ?? 0);
       const { scrollTop, clientHeight, scrollHeight } = document.documentElement;
-      // The last card may be too short to reach the upper part.
       const isAtEnd = scrollTop > 0 && scrollTop + clientHeight >= scrollHeight - 2;
-      setCurrent(isAtEnd ? items.length - 1 : sectionAt(tops, clientHeight));
+      const linked = items.findIndex(([id]) => location.hash === `#${id}`);
+      setCurrent(isAtEnd ? sectionAtEnd(tops, clientHeight, linked) : sectionAt(tops, clientHeight));
     };
     follow();
     addEventListener('scroll', follow, { passive: true });
-    return () => removeEventListener('scroll', follow);
+    // From one section at the end to another, nothing scrolls.
+    addEventListener('hashchange', follow);
+    return () => {
+      removeEventListener('scroll', follow);
+      removeEventListener('hashchange', follow);
+    };
   }, [items]);
   return (
     <nav class="sections" aria-label="Sections of this page">

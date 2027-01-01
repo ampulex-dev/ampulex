@@ -19,6 +19,10 @@ const isInside = (path: string, beginning: string) => `${path}.`.startsWith(`${b
 export const pageOf = (path: string) =>
   PAGES_OF_SETTINGS.find(([beginning]) => isInside(path, beginning))?.[1] ?? 'settings';
 
+/** Ctrl+S, or Cmd+S on a Mac. */
+export const isSaveShortcut = (event: KeyboardEvent) =>
+  event.key.toLowerCase() === 's' && (event.ctrlKey || event.metaKey) && !event.altKey;
+
 /** Shows an element in the middle of the window, opened, with the focus in its first field. */
 export function showField(element: Element) {
   const field = element.matches('input, select, textarea')
@@ -76,8 +80,13 @@ export function useAdding<T extends HTMLElement>(count: number) {
     const added = list.current?.lastElementChild;
     if (isAdding.current && added) {
       const field = showField(added);
-      // A name that stands for a better one is replaced by typing.
-      if (field && 'select' in field) (field as HTMLInputElement).select();
+      if (field && 'select' in field) {
+        const input = field as HTMLInputElement;
+        // A name that stands for a better one is replaced by typing, but not the
+        // beginning of an address: without it, the address means plain DNS.
+        if (input.value.endsWith('://')) input.setSelectionRange(input.value.length, input.value.length);
+        else input.select();
+      }
     }
     isAdding.current = false;
   }, [count]);
