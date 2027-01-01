@@ -15,7 +15,7 @@ import { dnsServer, Overview } from '../src/pages/overview.tsx';
 import { ProxyPage } from '../src/pages/proxy.tsx';
 import { Queries } from '../src/pages/queries.tsx';
 import { Settings } from '../src/pages/settings.tsx';
-import { panelAddress, store, usePolling } from '../src/store.ts';
+import { panelAddress, setPath, store, usePolling } from '../src/store.ts';
 import { Ago, Meter, sectionAt } from '../src/ui.tsx';
 import {
   browser,
@@ -1408,7 +1408,7 @@ describe('the query log', () => {
     expect(asked).toEqual([{ domain: 'd1.example', client: '10.0.0.2' }]);
     const note = () => find(page.root, 'tr.details [role="status"]').textContent;
     expect(note()).toBe(
-      'Saved, but d1.example is still allowed for this client: @@||example^ from policy:kids decides.',
+      'Saved, but d1.example is still allowed for this client: @@||example^ from policy “kids” decides.',
     );
     answer = { blocked: false, policy: 'guests' };
     await click(button(page.root, 'Always block'));
@@ -1431,6 +1431,66 @@ describe('the query log', () => {
       );
     });
   }
+
+  test('opens and closes an entry with a press anywhere on its row, but not while text is selected', async () => {
+    await showLog(entry(1));
+    const isOpen = () => page.root.querySelector('tr.details') !== null;
+    await click(find(page.root, 'tr.entry td.time'));
+    expect(isOpen()).toBe(true);
+    await click(button(page.root, 'd1.example'));
+    expect(isOpen()).toBe(false);
+    Object.assign(page.window, { getSelection: () => 'd1.example' });
+    const mouse = new page.window.MouseEvent('click', { bubbles: true, detail: 1 });
+    await act(() => void find(page.root, 'tr.entry td.time').dispatchEvent(mouse as never));
+    expect(isOpen()).toBe(false);
+    // The keyboard selects nothing.
+    await click(button(page.root, 'd1.example'));
+    expect(isOpen()).toBe(true);
+  });
+
+  test('leads from an entry to all entries of its client, and back to all', async () => {
+    await showLog(entry(1, { device: 'Kids & co' }));
+    await click(button(page.root, 'd1.example'));
+    const link = find<HTMLAnchorElement>(page.root, 'tr.details a');
+    expect(link.getAttribute('href')).toBe('#queries/client=Kids%20%26%20co');
+    location.hash = link.getAttribute('href') ?? '';
+    await act(() => void dispatchEvent(new Event('hashchange')));
+    await settle(200);
+    expect(page.daemon.requests.at(-1)).toContain('client=Kids+%26+co');
+    await click(button(page.root, 'Show all'));
+    await settle(200);
+    expect(page.daemon.requests.at(-1)).toContain('client=&');
+    expect(location.hash).toBe('#queries');
+  });
+
+  describe('that is empty says why', () => {
+    const said = () => page.root.querySelector('.empty')?.textContent;
+
+    test('once it has loaded', async () => {
+      page.daemon.on('GET /queries', never);
+      await show(page, <Queries />);
+      await settle(200);
+      expect(said()).toBeUndefined();
+    });
+
+    for (const [mode, text] of [
+      ['all', 'Nothing yet. Queries appear here as soon as a device uses this server for DNS.'],
+      ['blocked', 'as soon as a device uses this server for DNS and something is blocked.'],
+      ['off', 'The log is off. You can turn it on under Settings.'],
+    ] as const) {
+      test(`when it keeps ${mode}`, async () => {
+        store.saved = setPath(config(), 'log.queries', mode);
+        await showLog();
+        expect(said()).toContain(text);
+      });
+    }
+
+    test('when nothing matches', async () => {
+      location.hash = '#queries/domain=nowhere';
+      await showLog();
+      expect(said()).toBe('Nothing in the log matches.');
+    });
+  });
 
   test('offers no rule for a name that none can express', async () => {
     await showLog(entry(1, { domain: 'my printer.lan' }), entry(2, { domain: 'ads.example' }));
