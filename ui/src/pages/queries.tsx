@@ -516,7 +516,11 @@ function Check() {
         />
         <button type="submit">Check</button>
       </form>
-      {error && <p class="issue">{error}</p>}
+      {error && (
+        <p class="issue" role="alert">
+          {error}
+        </p>
+      )}
       {result && (
         <p role="status">
           <Badge kind={result.blocked ? 'bad' : 'good'}>{result.blocked ? 'Blocked' : 'Allowed'}</Badge>{' '}
@@ -527,7 +531,10 @@ function Check() {
           ) : (
             'because no rule matches'
           )}{' '}
-          <span class="muted">(policy {result.policy})</span>
+          {/* A rule of the policy names it already. */}
+          {!result.reason?.lists.includes(`policy:${result.policy}`) && (
+            <span class="muted">(policy {result.policy})</span>
+          )}
         </p>
       )}
     </Card>

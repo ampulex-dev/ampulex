@@ -275,6 +275,18 @@ html:has(.sections) {
   color: var(--bad);
   font-size: 0.87rem;
 }
+/* What went wrong is below the fields and buttons, and does not squeeze them. */
+.row:has(> .issue) {
+  flex-wrap: wrap;
+}
+:is(.row, .actions, .filters) > .issue {
+  order: 1;
+  flex-basis: 100%;
+}
+.issue.code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .empty {
   margin: 0.5rem 0;
 }
@@ -388,6 +400,9 @@ textarea {
 }
 .actions > select {
   width: auto;
+}
+textarea.code {
+  margin-bottom: 0.75rem;
 }
 /* Columns of one width on all cards, so that fields line up and stay short. */
 .grid,
@@ -1017,10 +1032,28 @@ main:has(~ .savebar:not(.done)) {
   textarea {
     font-size: 16px;
   }
+  /* Beside two buttons, the address of a server would be cut off. */
+  .row.address {
+    flex-wrap: wrap;
+  }
+  .row.address > input {
+    flex-basis: 100%;
+  }
   .savebar {
     left: 0;
     width: calc(100% - 1.5rem);
     bottom: 0.75rem;
+  }
+  /* Errors take the whole width, with the buttons below them. */
+  .savebar:has(.issue) {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .savebar:has(.issue) > .said {
+    flex-basis: 100%;
+  }
+  main:has(~ .savebar .issue) {
+    padding-bottom: calc(min(40vh, 16rem) + 8rem);
   }
   .items details > :not(summary) {
     margin-left: 0;

@@ -398,7 +398,7 @@ function Upstream(props: {
   const weightId = useId();
   // What the daemon was asked about. An answer belongs to that server only.
   const server = JSON.stringify([detail.url, detail.addresses ?? []]);
-  const [result, setResult] = useState({ server: '', text: '' });
+  const [result, setResult] = useState({ server: '', text: '', isGood: true });
   // Nothing is known about a server that was never asked.
   const unused = status?.state === 'healthy' && status.queries === 0 && status.latency_us === 0;
   const [label, kind] = unused ? (['Not used yet', 'plain'] as const) : STATES[status?.state ?? 'healthy'];
@@ -408,11 +408,11 @@ function Upstream(props: {
       addresses: detail.addresses ?? [],
     });
     const text = answer.ok ? `Answered in ${milliseconds(answer.latency_us)}` : `Failed: ${answer.error}`;
-    setResult({ server, text });
+    setResult({ server, text, isGood: answer.ok });
   };
   return (
     <li data-path={props.path}>
-      <div class="row">
+      <div class="row address">
         <input
           class="grow"
           aria-label="Server address"
@@ -437,7 +437,7 @@ function Upstream(props: {
           </span>
         )}
         {result.server === server && (
-          <span class="help" role="status">
+          <span class={result.isGood ? 'help' : 'issue'} role="status">
             {result.text}
           </span>
         )}

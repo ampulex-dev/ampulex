@@ -241,7 +241,17 @@ function Lists() {
                   <strong>{name}</strong>
                   <p class="help">{about}</p>
                 </div>
-                <button type="button" onClick={() => add(name, location, id)}>
+                <button
+                  type="button"
+                  aria-label={`Add ${name}`}
+                  onClick={(e) => {
+                    // This row goes away. The keyboard goes on with the one beside it.
+                    const row = e.currentTarget.closest('li');
+                    const beside = row?.nextElementSibling ?? row?.previousElementSibling;
+                    add(name, location, id);
+                    beside?.querySelector('button')?.focus();
+                  }}
+                >
                   Add
                 </button>
               </li>

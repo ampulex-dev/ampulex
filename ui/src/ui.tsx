@@ -103,7 +103,8 @@ export function Action(props: {
         {props.children}
       </button>
       {error && (
-        <span class="issue" role="alert">
+        // An error in the file points at its place with lines of their own.
+        <span class={`issue${error.includes('\n') ? ' code' : ''}`} role="alert">
           {error}
         </span>
       )}

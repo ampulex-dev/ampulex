@@ -16,7 +16,7 @@ import { ProxyPage } from '../src/pages/proxy.tsx';
 import { Queries } from '../src/pages/queries.tsx';
 import { Settings } from '../src/pages/settings.tsx';
 import { panelAddress, setPath, store, usePolling } from '../src/store.ts';
-import { Ago, Copy, Meter, sectionAt } from '../src/ui.tsx';
+import { Action, Ago, Copy, Meter, sectionAt } from '../src/ui.tsx';
 import {
   browser,
   button,
@@ -663,6 +663,18 @@ describe('a list', () => {
     expect(row().textContent).toContain('Not saved yetDownloaded once you save');
   });
 
+  test('that is well known is added without losing the place of the keyboard', async () => {
+    page.daemon.empty('/lists');
+    await show(page, <Filters />);
+    const known = () => [...page.root.querySelectorAll<HTMLElement>('button[aria-label^="Add "]')];
+    const [first, second] = known() as [HTMLElement, HTMLElement];
+    await act(() => first.focus());
+    await click(first);
+    expect(store.value<unknown[]>('filter.list')).toHaveLength(2);
+    expect(page.window.document.activeElement as unknown).toBe(second);
+    expect(known()[0]).toBe(second);
+  });
+
   test('names rules that DNS cannot use only when it has some', async () => {
     let skipped = 0;
     page.daemon.on('GET /lists', () => [
@@ -892,6 +904,12 @@ describe('the answer of a server test', () => {
     await click(button(page.root, 'Remove'));
     expect(address().value).toBe('udp://1.1.1.1');
     expect(page.root.textContent).not.toContain('Answered in');
+  });
+
+  test('looks like a problem when the server did not answer', async () => {
+    page.daemon.on('POST /upstreams/test', () => ({ ok: false, latency_us: 0, error: 'timed out' }));
+    await tested('udp://9.9.9.9');
+    expect(find(page.root, '.issue[role="status"]').textContent).toBe('Failed: timed out');
   });
 
   test('a failure of the request goes too', async () => {
@@ -1383,6 +1401,13 @@ describe('sessions', () => {
     expect(find(page.root, '[role="alert"]').textContent).toBe('wrong password or token');
   });
 
+  test('an error that points at a place in the file keeps its lines', async () => {
+    const lines = 'TOML parse error at line 5\n5 | port = "x"\n  |        ^^^';
+    await show(page, <Action run={() => Promise.reject(new Error(lines))}>Save file</Action>);
+    await click(button(page.root, 'Save file'));
+    expect(find(page.root, '.issue.code').textContent).toBe(lines);
+  });
+
   test('a session that ended while the password changes leads to the login', async () => {
     await settings();
     page.daemon.on('POST /password', () => new Refusal(401, 'login required'));
@@ -1536,6 +1561,26 @@ describe('the query log', () => {
     await click(button(page.root, 'd1.example'));
     await click(button(page.root, 'Always allow'));
     expect(page.root.textContent).toContain('Saved. Devices may remember the old answer for up to 10 s.');
+  });
+
+  test('a domain check names the policy once', async () => {
+    let answer: object = {
+      blocked: true,
+      policy: 'kids',
+      reason: { rule: '||a.example^', lists: ['policy:kids'] },
+    };
+    page.daemon.on('POST /check', () => answer);
+    await showLog();
+    const checked = async () => {
+      await type(find(page.root, '[aria-label="Domain to check"]'), 'a.example');
+      const submitted = new page.window.Event('submit', { bubbles: true, cancelable: true });
+      await act(() => void find(page.root, 'form').dispatchEvent(submitted as never));
+      await settle();
+      return find(page.root, 'p[role="status"]').textContent?.trim();
+    };
+    expect(await checked()).toBe('✕ Blocked by ||a.example^ from policy “kids”');
+    answer = { blocked: false, policy: 'kids' };
+    expect(await checked()).toContain('because no rule matches (policy kids)');
   });
 
   test('says what still decides when a rule changes nothing', async () => {
