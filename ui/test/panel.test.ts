@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Interface, QueryEntry } from '../src/api.gen.ts';
+import type { Interface, ListConfig, QueryEntry } from '../src/api.gen.ts';
 import { messageOf, whileVisible } from '../src/api.ts';
 import { resolveBind } from '../src/bind.tsx';
 import { ticks } from '../src/chart.tsx';
@@ -27,6 +27,7 @@ import {
   withArrivals,
   withRule,
 } from '../src/pages/queries.tsx';
+import { sourceName } from '../src/sources.tsx';
 import { getPath, setPath } from '../src/store.ts';
 
 const root = join(import.meta.dir, '../..');
@@ -152,6 +153,19 @@ test('bind preview follows the daemon', () => {
 test('upstreams stay plain URLs when possible', () => {
   expect(fromDetail(toDetail('tls://1.1.1.1'))).toBe('tls://1.1.1.1');
   expect(fromDetail({ url: 'tls://a.b', weight: 2, addresses: [] })).toEqual({ url: 'tls://a.b', weight: 2 });
+});
+
+test('what decided has a name that people know', () => {
+  const lists = [{ id: 'adguard-dns', name: 'AdGuard DNS filter' }, { id: 'nameless' }] as ListConfig[];
+  const names = ['adguard-dns', 'nameless', 'gone', 'custom', 'policy:kids', 'proxy.url_rules'];
+  expect(names.map((id) => sourceName(id, lists))).toEqual([
+    'AdGuard DNS filter',
+    'nameless',
+    'gone',
+    'your rules',
+    'policy “kids”',
+    'the URL rules of your lists',
+  ]);
 });
 
 test('custom rules replace their opposite', () => {

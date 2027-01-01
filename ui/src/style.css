@@ -537,6 +537,9 @@ input.chip-input {
   gap: 0.5rem;
   margin: 0.25rem 0 0.75rem;
 }
+.filters:last-child {
+  margin-bottom: 0;
+}
 .filters > input,
 .filters > select {
   flex: 1 1 180px;
@@ -658,9 +661,22 @@ td.domain {
 td.domain .link {
   color: var(--text);
 }
+tr.entry {
+  cursor: pointer;
+}
+tr.entry:hover,
+tr.entry.open,
+tr.details {
+  background: color-mix(in srgb, var(--raised) 60%, transparent);
+}
+tr.entry.open td {
+  border-bottom-color: transparent;
+}
 tr.details td {
-  background: var(--raised);
-  padding: 0.75rem;
+  padding: 0.25rem 0.75rem 0.9rem;
+}
+.scroll + button {
+  margin-top: 1rem;
 }
 .details dl,
 .facts {
@@ -991,12 +1007,64 @@ main:has(~ .savebar:not(.done)) {
   .record > button {
     margin-top: 0;
   }
-  /* The column with the result is out of sight here. */
-  tr.blocked td.domain .link {
-    color: var(--bad);
+  /* An entry of the log takes two lines instead of six columns. */
+  .log,
+  .log tbody,
+  .log tr.details,
+  .log tr.details td {
+    display: block;
   }
-  tr.blocked td.domain .link::before {
-    content: "✕ " / "";
+  .log thead {
+    display: none;
+  }
+  .log tr.entry {
+    display: grid;
+    grid-template:
+      "domain domain result" auto
+      "time client kind" auto / auto minmax(0, 1fr) auto;
+    gap: 0.1rem 0.75rem;
+    padding: 0.5rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .log tr.entry.open {
+    border-bottom-color: transparent;
+  }
+  .log tr.entry td {
+    min-width: 0;
+    padding: 0;
+    border: 0;
+  }
+  .log .domain {
+    grid-area: domain;
+  }
+  .log .result {
+    grid-area: result;
+  }
+  .log :is(.time, .client, .kind) {
+    font-size: 0.82rem;
+    color: var(--muted);
+  }
+  .log .time {
+    grid-area: time;
+  }
+  .log .client {
+    grid-area: client;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .log .kind {
+    grid-area: kind;
+    text-align: right;
+  }
+  .log .took {
+    display: none;
+  }
+  .log tr.details td {
+    padding-inline: 0;
+  }
+  /* The rows reach the text of the card, so a background would have no margin. */
+  .log tr:is(.entry, .entry:hover, .entry.open, .details) {
+    background: none;
   }
 }
 @media (prefers-reduced-motion: reduce) {

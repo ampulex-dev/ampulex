@@ -3,19 +3,23 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CheckResult, Outcome, QueryEntry, QueryPage } from '../api.gen.ts';
 import { call, get, listen, messageOf, post, whileVisible } from '../api.ts';
 import { duration, milliseconds, moment } from '../format.ts';
-import { store } from '../store.ts';
+import { Why } from '../sources.tsx';
+import { store, useStore } from '../store.ts';
 import { Action, Badge, Card, Chip, Empty } from '../ui.tsx';
 
-const OUTCOMES: Record<Outcome, [label: string, kind: 'good' | 'warning' | 'bad' | 'plain']> = {
-  forwarded: ['Allowed', 'plain'],
-  cached: ['Cached', 'plain'],
-  stale: ['Stale', 'plain'],
-  local: ['Local', 'plain'],
-  blocked: ['Blocked', 'bad'],
-  failed: ['Failed', 'warning'],
-  refused: ['Refused', 'warning'],
-  passed: ['Passed', 'plain'],
-  inspected: ['Inspected', 'plain'],
+const OUTCOMES: Record<
+  Outcome,
+  [label: string, kind: 'good' | 'warning' | 'bad' | 'plain', meaning: string]
+> = {
+  forwarded: ['Allowed', 'plain', 'An upstream server answered.'],
+  cached: ['Cached', 'plain', 'Allowed, and answered from the cache.'],
+  stale: ['Stale', 'plain', 'Allowed, and answered from the cache with an answer that had expired.'],
+  local: ['Local', 'plain', 'This server answered by itself, from a record or a built-in name.'],
+  blocked: ['Blocked', 'bad', 'The device did not get the address.'],
+  failed: ['Failed', 'warning', 'Nothing was blocked, but there was no usable answer or connection.'],
+  refused: ['Refused', 'warning', 'More queries were waiting for an answer than the limit allows.'],
+  passed: ['Passed', 'plain', 'The proxy connected the device without looking inside.'],
+  inspected: ['Inspected', 'plain', 'The proxy decrypted and filtered the connection.'],
 };
 const MAX_ROWS = 500;
 
@@ -98,6 +102,8 @@ export function Queries() {
   const [outcome, setOutcome] = useState('');
   const [live, setLive] = useState(true);
   const [entries, setEntries] = useState<QueryEntry[]>([]);
+  // Until the first answer, an empty log says nothing.
+  const [isLoaded, setLoaded] = useState(false);
   const [next, setNext] = useState<number | null>(null);
   const [open, setOpen] = useState<number | null>(null);
   // Counts the connections of the live stream. Each may follow a gap.
@@ -136,6 +142,7 @@ export function Queries() {
     if (turn !== reloads.current) return;
     setEntries((shown) => withArrivals(page.entries, shown.filter(matches), newestBefore));
     setNext(page.next ?? null);
+    setLoaded(true);
   };
 
   useEffect(() => {
@@ -187,6 +194,13 @@ export function Queries() {
 
   const today = new Date().toDateString();
   const toggle = (id: number) => setOpen((current) => (current === id ? null : id));
+  const isFiltered = !!(search || client || outcome);
+  const clearFilters = () => {
+    setText({ search: '', client: '' });
+    setOutcome('');
+    // Or the same link would do nothing when it is pressed again.
+    history.replaceState(null, '', '#queries');
+  };
 
   return (
     <>
@@ -206,7 +220,7 @@ export function Queries() {
                 await reload();
               }}
             >
-              Clear
+              Clear log
             </Action>
           </>
         }
@@ -234,9 +248,14 @@ export function Queries() {
               </option>
             ))}
           </select>
+          {isFiltered && (
+            <button type="button" onClick={clearFilters}>
+              Show all
+            </button>
+          )}
         </div>
         {entries.length === 0 ? (
-          <Empty>No queries match. If the log stays empty, check that devices use this server for DNS.</Empty>
+          isLoaded && <NoEntries isFiltered={isFiltered} />
         ) : (
           <div class="scroll">
             <table class="log">
@@ -287,6 +306,23 @@ export function Queries() {
   );
 }
 
+function NoEntries({ isFiltered }: { isFiltered: boolean }) {
+  const mode = useStore((s) => s.saved?.log.queries);
+  if (isFiltered) return <Empty>Nothing in the log matches.</Empty>;
+  if (mode === 'off')
+    return (
+      <Empty>
+        The log is off. You can turn it on under <a href="#settings/privacy">Settings</a>.
+      </Empty>
+    );
+  return (
+    <Empty>
+      Nothing yet. Queries appear here as soon as a device uses this server for DNS
+      {mode === 'blocked' && ' and something is blocked'}.
+    </Empty>
+  );
+}
+
 interface RowProps {
   entry: QueryEntry;
   open: boolean;
@@ -308,38 +344,45 @@ class UnchangedRow extends Component<RowProps> {
 }
 
 function Row({ entry, open, toggle }: RowProps) {
-  const [label, kind] = OUTCOMES[entry.outcome];
+  const [label, kind, meaning] = OUTCOMES[entry.outcome];
   const blocked = entry.outcome === 'blocked';
   // What "Always allow" or "Always block" saved, and what the daemon then says.
   const [saved, setSaved] = useState<{ allow: boolean; check: CheckResult | null } | null>(null);
   const hidden = isAnonymized(entry);
+  // Also for the button in the row, which the keyboard presses with a detail of
+  // 0. With the mouse, the end of selecting text is a click too.
+  const press = (event: MouseEvent) => {
+    if (event.detail === 0 || !window.getSelection()?.toString()) toggle(entry.id);
+  };
   return (
     <>
-      <tr class={blocked ? 'blocked' : ''}>
-        <td class="nowrap">{moment(entry.time)}</td>
-        <td class="nowrap" title={entry.client}>
+      <tr class={`entry${open ? ' open' : ''}`} onClick={press}>
+        <td class="time nowrap">{moment(entry.time)}</td>
+        <td class="client nowrap" title={entry.client}>
           {entry.device ?? entry.client}
         </td>
         <td class="domain">
-          <button type="button" class="link" aria-expanded={open} onClick={() => toggle(entry.id)}>
+          <button type="button" class="link" aria-expanded={open}>
             {entry.domain || '(root)'}
           </button>
         </td>
-        <td>{entry.kind}</td>
-        <td>
+        <td class="kind">{entry.kind}</td>
+        <td class="result">
           <Badge kind={kind}>{label}</Badge>
         </td>
-        <td class="num nowrap">{milliseconds(entry.duration_us)}</td>
+        <td class="took num nowrap">{milliseconds(entry.duration_us)}</td>
       </tr>
       {open && (
         <tr class="details">
           <td colSpan={6}>
             <dl>
+              <dt>{label}</dt>
+              <dd>{meaning}</dd>
               {entry.reason && (
                 <>
-                  <dt>Rule</dt>
+                  <dt>Reason</dt>
                   <dd>
-                    <code>{entry.reason.rule}</code> from {entry.reason.lists.join(', ')}
+                    <Why reason={entry.reason} />
                   </dd>
                 </>
               )}
@@ -362,7 +405,13 @@ function Row({ entry, open, toggle }: RowProps) {
                 </>
               )}
               <dt>Client</dt>
-              <dd>{entry.client}</dd>
+              <dd>
+                {entry.device && `${entry.device}, `}
+                {entry.client}{' '}
+                <a href={`#queries/client=${encodeURIComponent(entry.device ?? entry.client)}`}>
+                  Show only this client
+                </a>
+              </dd>
             </dl>
             {isBlockedUpstream(entry) ? (
               <p class="help">The upstream server probably blocked this name.</p>
@@ -421,7 +470,7 @@ function SavedNote(props: { domain: string; allow: boolean; check: CheckResult |
         Saved, but {domain} is still {check.blocked ? 'blocked' : 'allowed'} for this client:{' '}
         {check.reason ? (
           <>
-            <code>{check.reason.rule}</code> from {check.reason.lists.join(', ')} decides.
+            <Why reason={check.reason} /> decides.
           </>
         ) : (
           `filtering is off or paused, or policy ${check.policy} blocks nothing.`
@@ -473,7 +522,7 @@ function Check() {
           <Badge kind={result.blocked ? 'bad' : 'good'}>{result.blocked ? 'Blocked' : 'Allowed'}</Badge>{' '}
           {result.reason ? (
             <>
-              by <code>{result.reason.rule}</code> from {result.reason.lists.join(', ')}
+              by <Why reason={result.reason} />
             </>
           ) : (
             'because no rule matches'
