@@ -3,14 +3,14 @@ name: Release
 # A version tag builds everything that people download and drafts a release from
 # it. Nothing is public until a maintainer publishes the draft, and then the
 # images of that release go to the registry. Pull requests that change how this
-# works build the same without a draft.
+# works, or the version, build the same without a draft.
 on:
   push:
     tags: ["v*"]
   release:
     types: [published]
   pull_request:
-    paths: [.github/workflows/release.yml, "packaging/**"]
+    paths: [.github/workflows/release.yml, "packaging/**", Cargo.toml]
 
 permissions:
   contents: read

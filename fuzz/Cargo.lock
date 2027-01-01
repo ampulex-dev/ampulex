@@ -58,9 +58,10 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "ampulex-ca"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "ampulex-platform",
+ "ampulex-protocol",
  "aws-lc-rs",
  "rcgen",
  "rustls",
@@ -70,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "ampulex-dns"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "ampulex-filter",
  "ampulex-platform",
@@ -91,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "ampulex-filter"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "adblock",
  "base64",
@@ -116,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "ampulex-platform"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "ampulex-protocol",
  "if-addrs",
@@ -130,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "ampulex-policy"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "ampulex-filter",
  "ampulex-protocol",
@@ -138,14 +139,14 @@ dependencies = [
 
 [[package]]
 name = "ampulex-protocol"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ampulex-proxy"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "ampulex-ca",
  "ampulex-filter",
@@ -171,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "ampulex-rewrite"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "encoding_rs",
  "flate2",

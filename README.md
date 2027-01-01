@@ -36,6 +36,8 @@ docker run -d --name ampulex --restart unless-stopped \
 docker logs ampulex
 ```
 
+Until the first stable release, add the version of a candidate to the image, such as `:0.1.0-rc.1`.
+
 If port 53 is already in use, as on Ubuntu and Fedora, where systemd-resolved listens on 127.0.0.53, publish it on the
 address of the server only: `-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp`.
 
