@@ -9,12 +9,12 @@ use crate::{
 };
 use ampulex_dns::Resolver;
 use ampulex_platform::firewall::{DeviceRule, EXPIRY_SECONDS, Plan};
-use ampulex_platform::lock;
+use ampulex_platform::{lock, neighbors};
 use ampulex_policy::{Action as PolicyAction, Verdict};
 use ampulex_protocol::{
     api::{Outcome, PairCertified, PassthroughPair, PassthroughReason, ProxyStatus, Reason},
     config::{Config, Level},
-    net::{Cidr, InterfaceAddress, canonical, is_internal, is_private},
+    net::{Cidr, InterfaceAddress, canonical, format_mac, is_internal, is_private},
 };
 use ampulex_proxy::ipc::{
     self, Action, Bootstrap, Decision, Report, RuleSet, Selection, Settings, ToCore, ToProxy,
@@ -321,6 +321,8 @@ pub struct ProxyModule {
     wanted: watch::Sender<Option<Wanted>>,
     /// The proxy of the paired instance.
     other: Mutex<Option<OtherProxy>>,
+    /// Its machine, for the firewall.
+    other_machine: Mutex<Option<String>>,
     state: Mutex<State>,
     /// Held by the one question that waits for its answer.
     turn: tokio::sync::Mutex<()>,
@@ -520,6 +522,12 @@ fn is_special(ip: IpAddr, own: &HashSet<IpAddr>) -> bool {
     is_special || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || own.contains(&ip)
 }
 
+/// The machine at an address, for the firewall. Its MAC address also covers
+/// connections from its other addresses, such as those of IPv6.
+fn machine(address: IpAddr, neighbors: &neighbors::Table) -> String {
+    neighbors.get(&canonical(address)).map_or_else(|| canonical(address).to_string(), |mac| format_mac(*mac))
+}
+
 /// The devices to redirect, in the order in which devices are identified.
 fn redirect_plan(config: &Config, on_link: &[Cidr]) -> Option<Plan> {
     if !config.transparent.enabled {
@@ -549,6 +557,7 @@ fn redirect_plan(config: &Config, on_link: &[Cidr]) -> Option<Plan> {
     Some(Plan {
         interfaces,
         port: config.transparent.port,
+        other_proxy: None,
         rules: rules.into_iter().map(|(_, rule)| rule).collect(),
         others: config.proxy.default_level != Level::Dns,
         // The fixed rules of the firewall cover the private ones.
@@ -617,6 +626,7 @@ impl ProxyModule {
             journal,
             wanted: watch::Sender::new(None),
             other: Mutex::default(),
+            other_machine: Mutex::default(),
             state: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
             pairs: PassthroughFile::open(data.join("passthrough.json")),
@@ -650,7 +660,10 @@ impl ProxyModule {
     pub fn configure(&self, config: &Config, addresses: &[InterfaceAddress]) {
         self.learn(addresses);
         let other = lock(&self.other).clone();
-        let new = wanted(config, addresses, self.launcher.abilities().firewall, other);
+        let mut new = wanted(config, addresses, self.launcher.abilities().firewall, other);
+        if let Some(plan) = new.as_mut().and_then(|new| new.redirect.as_mut()) {
+            plan.other_proxy.clone_from(&lock(&self.other_machine));
+        }
         self.wanted.send_if_modified(|current| {
             let is_changed = *current != new;
             *current = new;
@@ -671,6 +684,9 @@ impl ProxyModule {
             current.settings.on_link = new.settings.on_link;
             current.settings.own_addresses = new.settings.own_addresses;
             current.redirect = new.redirect;
+            if let Some(plan) = &mut current.redirect {
+                plan.other_proxy.clone_from(&lock(&self.other_machine));
+            }
             current.redirected = new.redirected;
             *current != before
         });
@@ -678,12 +694,20 @@ impl ProxyModule {
 
     /// Names another proxy beside this one in the automatic proxy configuration.
     pub fn set_other(&self, other: Option<OtherProxy>) {
-        lock(&self.other).clone_from(&other);
+        let address = |other: &Option<OtherProxy>| other.as_ref().map(|other| other.address.ip());
+        let before = std::mem::replace(&mut *lock(&self.other), other.clone());
+        if address(&before) != address(&other) {
+            // It has just spoken with this machine, so the table has it.
+            *lock(&self.other_machine) = address(&other).map(|ip| machine(ip, &neighbors::table()));
+        }
         self.wanted.send_if_modified(|current| {
             let Some(current) = current else { return false };
-            let is_changed = current.settings.other != other;
+            let before = current.clone();
             current.settings.other = other;
-            is_changed
+            if let Some(plan) = &mut current.redirect {
+                plan.other_proxy.clone_from(&lock(&self.other_machine));
+            }
+            *current != before
         });
     }
 
@@ -2532,6 +2556,52 @@ mod tests {
         assert_eq!(known(), Some(other));
         module.set_other(None);
         assert_eq!(known(), None);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_machine_is_known_by_its_mac_address() {
+        let table = [("10.0.0.2".parse().unwrap(), [2, 0, 0, 0, 0, 9])].into();
+        for (address, expected) in [
+            ("10.0.0.2", "02:00:00:00:00:09"),
+            ("::ffff:10.0.0.2", "02:00:00:00:00:09"),
+            ("10.0.0.3", "10.0.0.3"),
+            ("fd00::3", "fd00::3"),
+        ] {
+            assert_eq!(machine(address.parse().unwrap(), &table), expected, "{address}");
+        }
+    }
+
+    /// It would get certificates that it does not trust, and filter twice.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn connections_of_the_other_proxy_are_not_redirected() {
+        let directory = std::env::temp_dir().join(format!("ampulexd-direct-{}", std::process::id()));
+        let mut module = Arc::into_inner(module_in(&directory)).unwrap();
+        module.launcher = Launcher::Supervised {
+            abilities: Abilities { firewall: true, ..Abilities::default() },
+            requests: mpsc::channel(4).0,
+            exit: Arc::default(),
+            redirect: Arc::default(),
+            shared: Arc::default(),
+        };
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        config.transparent.enabled = true;
+        config.transparent.interfaces = vec!["br-lan".into()];
+        // No machine of a real network has this address.
+        let other = OtherProxy { address: "192.0.2.2:8080".parse().unwrap(), is_preferred: true, share: 0 };
+        let exempt = || module.wanted.borrow().clone().unwrap().redirect.unwrap().other_proxy;
+        module.configure(&config, &[]);
+        assert_eq!(exempt(), None, "without another one");
+        module.set_other(Some(other));
+        assert_eq!(exempt().as_deref(), Some("192.0.2.2"), "as soon as it is known");
+        module.configure(&config, &[]);
+        assert_eq!(exempt().as_deref(), Some("192.0.2.2"), "after new settings");
+        module.configure_networks(&config, &[]);
+        assert_eq!(exempt().as_deref(), Some("192.0.2.2"), "after new addresses");
+        module.set_other(None);
+        assert_eq!(exempt(), None, "after it went away");
         let _ = std::fs::remove_dir_all(directory);
     }
 
