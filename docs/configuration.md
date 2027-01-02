@@ -638,6 +638,49 @@ says, so it needs the same `--data` as the daemon.
 
 A forgotten password: `echo 'new password' | sudo ampulexd set-password`, then restart.
 
+## Two instances
+
+While the machine with Ampulex restarts or fails, the network has no DNS. A second instance on another machine, for example
+one on the router and one on a small server, keeps it working. Pair them, so that both filter alike:
+
+1. On the instance where you want to change settings, choose **Settings → Pairing → Show a code**, or run `ampulex pair code`.
+2. On the other one, enter the code there, or run `ampulex pair <code>`. Its filters, policies, devices and DNS settings are
+   replaced. `before-pairing.toml` in its data directory has the configuration from before.
+3. In the DHCP settings of your router, give devices the addresses of both as DNS servers.
+
+Devices use either server as they like, and go to the other one when it does not answer. So do not enter a public server as
+the second one: devices would use it at any time, and nothing would be filtered then.
+
+The first instance has the settings for both. The second asks it every three seconds and keeps what it gets in its own
+configuration file, so it also starts and works while the first is away. The file is written only when a setting changed.
+
+| Same on both | Of each instance |
+|---|---|
+| `filter`, `policy`, `device`, `log` | `server`, `limits`, `panel`, `enroll`, `transparent` |
+| `dns`: pools, routes, records, blocking, cache times and everything that is not on the right | `dns`: `bind`, `port`, `allow`, `rate_limit`, `rate_limit_exempt`, `encrypted` |
+| `proxy`: `default_level`, `exclude`, `default_exclusions`, `cosmetics`, `scriptlets` | `proxy`: everything else, and the CA |
+| A pause of blocking | Query log, counters, password, API tokens |
+
+- On the second instance, the panel shows shared settings without letting you change them, and the API answers such a change
+  with status 403. A change in its file is undone. Blocking can be paused there only while the first does not answer.
+- Settings are taken completely or not at all. If the second cannot use them, for example because a list is a file that only
+  the first has, or because its version is older and does not know a setting, it keeps the previous ones and its panel says
+  why. It tries again every minute.
+- An upstream server on the first machine itself, such as `udp://127.0.0.1:54` for the dnsmasq of a router, is asked at the
+  address of that machine by the second. It has to accept queries from there. An instance without DNS over QUIC asks the same
+  server over TLS.
+- Each instance downloads its own lists, and each panel counts only its own queries.
+- The two have to reach each other on a private address: the panel of the first needs `lan` or its address in `panel.bind`,
+  and the address of the second in `panel.allow`. This also works with `panel.tls = "off"`, because the connection of a pair
+  is always encrypted.
+
+A code works once, for 10 minutes. It contains the fingerprint of the first instance's certificate for pairing, so the
+second sends nothing to another machine. What the second gets for it is a token that can read the shared settings and end
+the pairing, and nothing else. Lists with a password in their address are among these settings.
+
+**End the pairing** in either panel, or `ampulex unpair`, leaves both with the settings that they have. If the other one is
+gone for good, end the pairing on the one that is left.
+
 ## Metrics
 
 `GET /api/v1/metrics` has the counters in the text format of Prometheus, on the address of the panel and with its access

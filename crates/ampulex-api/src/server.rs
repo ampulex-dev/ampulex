@@ -170,6 +170,13 @@ fn host_without_port(host: &str) -> &str {
     }
 }
 
+/// The address in a `Host` header, if it has one and not a name.
+fn socket_address(host: &str, secure: bool) -> Option<SocketAddr> {
+    let usual_port = if secure { 443 } else { 80 };
+    let only_ip = || host.trim_matches(['[', ']']).parse().ok().map(|ip| SocketAddr::new(ip, usual_port));
+    host.parse().ok().or_else(only_ip)
+}
+
 /// Serves the panel on one address until the task is aborted.
 pub fn serve<B: Backend>(panel: Arc<Panel<B>>, address: SocketAddr) -> io::Result<JoinHandle<()>> {
     let listener = ReadyListener::open(address)?;
@@ -677,6 +684,18 @@ async fn api<B: Backend>(
             backend.flush_cache();
             empty()
         }
+        RouteId::Pair => ok(backend.pair_status()),
+        RouteId::PairCode => {
+            let host = text_header(request.headers(), "host").unwrap_or_default();
+            ok(backend.pair_code(socket_address(host, connection.secure)).await?)
+        }
+        RouteId::JoinPair => ok(backend.join_pair(read(request, body).await?).await?),
+        RouteId::LeavePair => {
+            backend.leave_pair().await?;
+            empty()
+        }
+        RouteId::AcceptPair => ok(backend.accept_pair(read(request, body).await?).await?),
+        RouteId::SyncPair => ok(backend.sync_pair(read(request, body).await?)),
         RouteId::Proxy => ok(backend.proxy()),
         RouteId::ProxyCa => {
             let mut response = Response::new(self::body(backend.proxy_ca()?));
@@ -699,6 +718,13 @@ async fn api<B: Backend>(
         RouteId::Tokens => ok(auth.tokens()),
         RouteId::CreateToken => {
             let new: NewToken = read(request, body).await?;
+            // The daemon takes each such token for a second instance.
+            if new.scope == TokenScope::Pair {
+                return Err(ApiFailure::new(
+                    422,
+                    "invalid scope: pair | expected: another one, as pairing makes its own token",
+                ));
+            }
             let created = off_thread(auth, move |auth| auth.create_token(&new.name, new.scope)).await?;
             ok(created.ok_or_else(|| ApiFailure::new(409, "too many API tokens; delete one first"))?)
         }
@@ -907,6 +933,24 @@ mod tests {
             Ok(())
         }
         fn flush_cache(&self) {}
+        fn pair_status(&self) -> PairStatus {
+            unimplemented!()
+        }
+        async fn pair_code(&self, _: Option<SocketAddr>) -> ApiResult<PairCode> {
+            unimplemented!()
+        }
+        async fn join_pair(&self, _: PairRequest) -> ApiResult<PairStatus> {
+            unimplemented!()
+        }
+        async fn leave_pair(&self) -> ApiResult<()> {
+            unimplemented!()
+        }
+        async fn accept_pair(&self, _: PairJoin) -> ApiResult<PairJoined> {
+            unimplemented!()
+        }
+        fn sync_pair(&self, _: PairSync) -> PairUpdate {
+            unimplemented!()
+        }
         fn proxy(&self) -> ProxyStatus {
             unimplemented!()
         }

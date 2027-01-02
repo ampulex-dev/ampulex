@@ -21,6 +21,8 @@ pub enum ConfigError {
     Io(io::Error),
     /// The file changed since the caller read it. Says who changed it.
     Conflict(&'static str),
+    /// The settings come from the paired instance with this name.
+    FromFirst(String),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -35,6 +37,9 @@ impl std::fmt::Display for ConfigError {
             }
             Self::Io(error) => write!(f, "cannot access the configuration file: {error}"),
             Self::Conflict(what) => f.write_str(what),
+            Self::FromFirst(name) => {
+                write!(f, "these settings come from the paired instance {name:?}; change them there")
+            }
         }
     }
 }

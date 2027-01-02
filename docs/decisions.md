@@ -29,6 +29,12 @@ minimal OpenWrt build, configurable limits, and an enrollment page served by Amp
   now. Names with a route, names that had no IPv4 address and records such as TXT always wait.
 - **Failures are remembered** for 5 seconds (RFC 9520), so that a name that cannot be resolved does not reach the upstreams
   with every retry. Only a name without an expired answer is affected, and not one that no upstream replied for.
+- **Paired instances** share settings in one direction. Changes on both sides would need rules for conflicts, which nobody
+  wants to think about at home. The second instance fetches, so the first needs no address of it, and one that was off
+  catches up. The API refuses a change of a shared setting on the second instead of passing it on, so it is always clear
+  where a setting lives. Defaults are left out of what is sent: two versions then agree until someone uses a new setting.
+  The connection has its own certificate, chosen by server name on the port of the panel. It never changes, while the one of
+  the panel is replaced or can be turned off. No other port has to be opened, and no CA key leaves its machine.
 - **A clock that is behind** does not stop encrypted upstreams or list downloads. Routers and small boards start with an old
   date after a power cut, and correcting it needs DNS. Authorities do not issue certificates for the future, so Ampulex checks
   a chain that is not valid yet at the time from which it is, and never at a time before this was written. Wrong names still

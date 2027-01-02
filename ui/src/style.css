@@ -613,6 +613,10 @@ input.chip-input {
 .switched.off strong {
   color: var(--muted);
 }
+/* Only for its "disabled": the layout is that of what is around it. */
+fieldset.shared {
+  display: contents;
+}
 .row {
   display: flex;
   align-items: center;

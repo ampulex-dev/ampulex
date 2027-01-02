@@ -5,7 +5,7 @@ import { Lines, Select, Text } from '../fields.tsx';
 import { duration, isLoopback, percent, queries, reverseName } from '../format.ts';
 import { useAdding } from '../lead.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
-import { Action, Ago, Badge, Card, Details, Empty, PauseButtons } from '../ui.tsx';
+import { Action, Ago, Badge, Card, Details, Empty, PauseButtons, Shared } from '../ui.tsx';
 import { DEFAULT_POLICY, uniqueId } from './filters.tsx';
 
 export const LEVELS: [Level, string][] = [
@@ -36,6 +36,7 @@ export function Devices({ capabilities }: PageProps) {
     <>
       <Card
         title="Your devices"
+        shared="all"
         help={`Match a device by its address${capabilities.mac_matching ? ' or MAC address' : ''}. Phones change their MAC address per network unless you turn that off.`}
         actions={
           <button type="button" onClick={() => add([], 'New device')}>
@@ -223,12 +224,14 @@ function OtherClients({
                   {percent(client.blocked, client.queries)} blocked{client.mac && `, ${client.mac}`}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => add([client.mac ?? client.address], client.name ?? client.address)}
-              >
-                Configure
-              </button>
+              <Shared>
+                <button
+                  type="button"
+                  onClick={() => add([client.mac ?? client.address], client.name ?? client.address)}
+                >
+                  Configure
+                </button>
+              </Shared>
             </li>
           ))}
         </ul>

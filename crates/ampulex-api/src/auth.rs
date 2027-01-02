@@ -400,6 +400,21 @@ impl Auth {
         state.stored.tokens.iter().find(|stored| same(stored.parts().1, &hash))?.scope()
     }
 
+    /// Whether there is a token with just this scope.
+    pub fn has_scope(&self, scope: TokenScope) -> bool {
+        self.state().stored.tokens.iter().any(|token| token.scope() == Some(scope))
+    }
+
+    /// Revokes all tokens with just this scope.
+    pub fn delete_scope(&self, scope: TokenScope) -> Result<(), AuthError> {
+        let remove = |stored: &mut Stored| {
+            let before = stored.tokens.len();
+            stored.tokens.retain(|token| token.scope() != Some(scope));
+            (stored.tokens.len() != before).then_some(())
+        };
+        self.update(remove, |_| {}).map(drop)
+    }
+
     pub fn tokens(&self) -> Vec<ApiToken> {
         let state = self.state();
         let tokens = state.stored.tokens.iter();
@@ -589,6 +604,21 @@ mod tests {
         downgraded.create_token("x", TokenScope::Full).unwrap();
         let file = fs::read_to_string(&test.path).unwrap();
         assert!(file.contains(&format!("pairing:{}", sha256(&limited))), "expected the token kept: {file}");
+    }
+
+    #[test]
+    fn all_tokens_of_one_scope_go_at_once() {
+        let test = TestAuth::ready("delete-scope");
+        let create = |scope| test.auth.create_token("x", scope).unwrap().unwrap().token;
+        let (full, metrics) = (create(TokenScope::Full), create(TokenScope::Metrics));
+        assert!(!test.auth.has_scope(TokenScope::Pair));
+        let pair = [create(TokenScope::Pair), create(TokenScope::Pair)];
+        assert!(test.auth.has_scope(TokenScope::Pair));
+        test.auth.delete_scope(TokenScope::Pair).unwrap();
+        assert!(!test.auth.has_scope(TokenScope::Pair));
+        assert_eq!(pair.map(|token| test.auth.token_scope(&token)), [None, None]);
+        let kept = [&full, &metrics].map(|token| test.auth.token_scope(token));
+        assert_eq!(kept, [Some(TokenScope::Full), Some(TokenScope::Metrics)]);
     }
 
     #[test]

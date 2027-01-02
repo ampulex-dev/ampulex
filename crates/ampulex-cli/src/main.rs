@@ -26,6 +26,10 @@ Commands:
   set <setting> <value>     Change a setting; lists use JSON, such as '[\"lan\"]'
   unset <setting>           Clear an optional setting, such as device.0.level
   reload                    Read the configuration file again
+  pair                      The instance that works together with this one
+  pair code                 Show a code, to let another instance follow this one
+  pair <code>               Take filters, policies and devices from the instance with that code
+  unpair                    End the pairing; both keep their settings
 ";
 
 fn main() -> ExitCode {
@@ -96,6 +100,10 @@ fn run(mut arguments: Vec<String>) -> Result<String, String> {
         ["upstreams"] => client.call("GET", "/upstreams", None)?,
         ["flush"] => client.call("POST", "/cache/flush", None)?,
         ["reload"] => client.call("POST", "/config/reload", None)?,
+        ["pair"] => client.call("GET", "/pair", None)?,
+        ["pair", "code"] => client.call("POST", "/pair/code", None)?,
+        ["pair", code] => client.call("POST", "/pair", Some(&json!({ "code": code })))?,
+        ["unpair"] => client.call("DELETE", "/pair", None)?,
         ["get"] => client.call("GET", "/config", None)?["config"].take(),
         ["get", path] => {
             let mut document = client.call("GET", "/config", None)?;
@@ -123,6 +131,7 @@ fn run(mut arguments: Vec<String>) -> Result<String, String> {
         "check" => show_check(&value),
         "lists" => show_lists(&value),
         "upstreams" => show_upstreams(&value),
+        "pair" => show_pair(&value),
         "get" => value.as_str().map_or_else(|| pretty(&value), |text| format!("{text}\n")),
         _ => value["warnings"].as_array().map_or_else(
             || "ok\n".into(),
@@ -132,6 +141,33 @@ fn run(mut arguments: Vec<String>) -> Result<String, String> {
             },
         ),
     })
+}
+
+fn show_pair(value: &Value) -> String {
+    if let Some(code) = value["code"].as_str() {
+        let minutes = value["seconds"].as_u64().unwrap_or_default() / 60;
+        return format!(
+            "{code}\n\nWithin {minutes} minutes, run this on the other machine: ampulex pair <code>\n"
+        );
+    }
+    let (peer, text) = (&value["peer"], |v: &Value| v.as_str().unwrap_or_default().to_owned());
+    let meaning = match value["role"].as_str() {
+        Some("first") => "takes its settings from this instance",
+        Some("second") => "has the settings for both",
+        _ => return "not paired\n".into(),
+    };
+    let state = if peer["reachable"] == true { "connected" } else { "no answer" };
+    let mut shown = format!("{} {meaning} ({state})\n", text(&peer["hello"]["name"]));
+    for (label, key) in [("panel", "panel"), ("dns", "dns")] {
+        let addresses: Vec<_> = peer["hello"][key].as_array().into_iter().flatten().map(text).collect();
+        if !addresses.is_empty() {
+            shown += &format!("{label:<6} {}\n", addresses.join(", "));
+        }
+    }
+    if let Some(problem) = peer["problem"].as_str() {
+        shown += &format!("warning: {problem}\n");
+    }
+    shown
 }
 
 fn number(text: &str) -> Result<u64, String> {
@@ -340,6 +376,26 @@ mod tests {
         assert_eq!(parse_value(&json!(53), "5353"), json!(5353));
         assert_eq!(parse_value(&json!("8MiB"), "4"), json!("4"));
         assert_eq!(parse_value(&json!(["lan"]), "[\"all\"]"), json!(["all"]));
+    }
+
+    #[test]
+    fn a_pairing_is_shown_with_what_to_do_next() {
+        let code = show_pair(&json!({ "code": "abc", "seconds": 600 }));
+        assert!(code.starts_with("abc\n") && code.contains("Within 10 minutes"), "{code}");
+        assert_eq!(show_pair(&json!({ "role": "alone" })), "not paired\n");
+        let hello = json!({ "name": "router", "panel": [], "dns": ["10.0.0.1:53", "[fd00::1]:53"] });
+        let peer = json!({ "hello": hello, "reachable": true, "problem": "too old" });
+        assert_eq!(
+            show_pair(&json!({ "role": "second", "peer": peer })),
+            "router has the settings for both (connected)\n\
+             dns    10.0.0.1:53, [fd00::1]:53\n\
+             warning: too old\n"
+        );
+        let peer = json!({ "hello": { "name": "mini", "panel": ["10.0.0.2:8053"] }, "reachable": false });
+        assert_eq!(
+            show_pair(&json!({ "role": "first", "peer": peer })),
+            "mini takes its settings from this instance (no answer)\npanel  10.0.0.2:8053\n"
+        );
     }
 
     #[test]

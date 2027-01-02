@@ -529,6 +529,13 @@
               }
             ]
           },
+          "first": {
+            "description": "Name of the paired instance that the shared settings come from. Only\nthere can they be changed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revision": {
             "description": "Changes with every edit; send it back to avoid overwriting someone else's.",
             "type": "string"
@@ -1383,6 +1390,206 @@
           "refuse"
         ],
         "type": "string"
+      },
+      "PairCode": {
+        "description": "What the first instance shows and the second one gets.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "seconds": {
+            "description": "How long it can be used.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code",
+          "seconds"
+        ],
+        "type": "object"
+      },
+      "PairHello": {
+        "description": "What paired instances tell each other about themselves.",
+        "properties": {
+          "dns": {
+            "description": "The same for DNS.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "panel": {
+            "description": "Where its panel listens, as address and port.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "version",
+          "panel",
+          "dns"
+        ],
+        "type": "object"
+      },
+      "PairJoin": {
+        "properties": {
+          "hello": {
+            "$ref": "#/components/schemas/PairHello"
+          },
+          "secret": {
+            "description": "From the code, in base64.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret",
+          "hello"
+        ],
+        "type": "object"
+      },
+      "PairJoined": {
+        "properties": {
+          "token": {
+            "description": "An API token with the scope `pair`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "type": "object"
+      },
+      "PairPeer": {
+        "description": "The other instance.",
+        "properties": {
+          "hello": {
+            "$ref": "#/components/schemas/PairHello"
+          },
+          "problem": {
+            "description": "Why the second instance does not have the settings of the first.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reachable": {
+            "description": "Whether it was there a moment ago.",
+            "type": "boolean"
+          },
+          "seen_seconds": {
+            "description": "Seconds since then. Absent if not since the start.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hello",
+          "reachable"
+        ],
+        "type": "object"
+      },
+      "PairRequest": {
+        "properties": {
+          "code": {
+            "description": "The code that the first instance shows.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "PairRole": {
+        "description": "Settings are changed on the first instance, and the second one takes them.",
+        "enum": [
+          "alone",
+          "first",
+          "second"
+        ],
+        "type": "string"
+      },
+      "PairStatus": {
+        "description": "Whether this instance works together with another one.",
+        "properties": {
+          "peer": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PairPeer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/PairRole"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "type": "object"
+      },
+      "PairSync": {
+        "properties": {
+          "hello": {
+            "$ref": "#/components/schemas/PairHello"
+          },
+          "revision": {
+            "description": "That of the shared settings in use, if they came from the first instance.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hello"
+        ],
+        "type": "object"
+      },
+      "PairUpdate": {
+        "properties": {
+          "hello": {
+            "$ref": "#/components/schemas/PairHello"
+          },
+          "pauses": {
+            "$ref": "#/components/schemas/Pauses"
+          },
+          "revision": {
+            "description": "Of the shared settings.",
+            "type": "string"
+          },
+          "settings": {
+            "description": "The configuration in TOML, if it has another revision. What belongs\nto the first instance alone is left at its defaults.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hello",
+          "revision",
+          "pauses"
+        ],
+        "type": "object"
       },
       "PanelConfig": {
         "additionalProperties": false,
@@ -2327,7 +2534,8 @@
         "description": "What an API token may do.",
         "enum": [
           "full",
-          "metrics"
+          "metrics",
+          "pair"
         ],
         "type": "string"
       },
@@ -3125,6 +3333,242 @@
           }
         ],
         "summary": "Counters and gauges in the text format of Prometheus"
+      }
+    },
+    "/api/v1/pair": {
+      "delete": {
+        "description": "Also for API tokens with the scope `pair`.",
+        "operationId": "LeavePair",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "End the pairing; both keep the settings that they have"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "End the pairing; both keep the settings that they have"
+      },
+      "get": {
+        "operationId": "Pair",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairStatus"
+                }
+              }
+            },
+            "description": "The instance that works together with this one"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "The instance that works together with this one"
+      },
+      "post": {
+        "operationId": "JoinPair",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairStatus"
+                }
+              }
+            },
+            "description": "Take the settings of the instance that made the code"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Take the settings of the instance that made the code"
+      }
+    },
+    "/api/v1/pair/code": {
+      "post": {
+        "operationId": "PairCode",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairCode"
+                }
+              }
+            },
+            "description": "Let another instance take its settings from this one"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Let another instance take its settings from this one"
+      }
+    },
+    "/api/v1/pair/join": {
+      "post": {
+        "operationId": "AcceptPair",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairJoin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairJoined"
+                }
+              }
+            },
+            "description": "For the second instance: use the code"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "For the second instance: use the code"
+      }
+    },
+    "/api/v1/pair/sync": {
+      "post": {
+        "description": "Also for API tokens with the scope `pair`.",
+        "operationId": "SyncPair",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairSync"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairUpdate"
+                }
+              }
+            },
+            "description": "For the second instance: shared settings and pauses"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "For the second instance: shared settings and pauses"
       }
     },
     "/api/v1/password": {

@@ -2,7 +2,7 @@ use ampulex_protocol::{
     api::*,
     config::{ConfigIssue, Profile},
 };
-use std::{future::Future, sync::Arc};
+use std::{future::Future, net::SocketAddr, sync::Arc};
 use tokio::sync::broadcast;
 
 /// An error with its HTTP status.
@@ -72,6 +72,14 @@ pub trait Backend: Send + Sync + 'static {
     fn pauses(&self) -> Pauses;
     fn pause(&self, request: PauseRequest) -> ApiResult<()>;
     fn flush_cache(&self);
+
+    fn pair_status(&self) -> PairStatus;
+    /// `host` is how the browser reached the panel, which others can perhaps, too.
+    fn pair_code(&self, host: Option<SocketAddr>) -> impl Future<Output = ApiResult<PairCode>> + Send;
+    fn join_pair(&self, request: PairRequest) -> impl Future<Output = ApiResult<PairStatus>> + Send;
+    fn leave_pair(&self) -> impl Future<Output = ApiResult<()>> + Send;
+    fn accept_pair(&self, join: PairJoin) -> impl Future<Output = ApiResult<PairJoined>> + Send;
+    fn sync_pair(&self, sync: PairSync) -> PairUpdate;
 
     fn proxy(&self) -> ProxyStatus;
     /// Root certificate in PEM format.

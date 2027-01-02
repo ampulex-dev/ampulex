@@ -713,6 +713,45 @@ impl Config {
     }
 }
 
+impl Config {
+    /// These settings with everything that belongs to one machine taken from
+    /// `local`: where it listens and for whom, what its memory and disk allow,
+    /// its panel and its files. The rest is the same for two paired instances.
+    pub fn with_local_part(self, local: &Self) -> Self {
+        let Self { server, dns, limits, panel, proxy, enroll, transparent, .. } = local.clone();
+        Self {
+            server,
+            dns: DnsConfig {
+                bind: dns.bind,
+                port: dns.port,
+                allow: dns.allow,
+                rate_limit: dns.rate_limit,
+                rate_limit_exempt: dns.rate_limit_exempt,
+                encrypted: dns.encrypted,
+                ..self.dns
+            },
+            limits,
+            panel,
+            proxy: ProxyConfig {
+                default_level: self.proxy.default_level,
+                exclude: self.proxy.exclude,
+                default_exclusions: self.proxy.default_exclusions,
+                cosmetics: self.proxy.cosmetics,
+                scriptlets: self.proxy.scriptlets,
+                ..proxy
+            },
+            enroll,
+            transparent,
+            ..self
+        }
+    }
+
+    /// What paired instances share; the rest has its default values.
+    pub fn shared_part(&self) -> Self {
+        self.clone().with_local_part(&Self::default())
+    }
+}
+
 /// One problem found by [`Config::validate`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -805,6 +844,17 @@ pub struct UpstreamUrl {
     pub port: u16,
     /// Path of DNS over HTTPS; empty otherwise.
     pub path: String,
+}
+
+impl std::fmt::Display for UpstreamUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { scheme, host, port, path } = self;
+        if host.contains(':') {
+            write!(f, "{scheme}://[{host}]:{port}{path}")
+        } else {
+            write!(f, "{scheme}://{host}:{port}{path}")
+        }
+    }
 }
 
 impl std::str::FromStr for UpstreamUrl {
@@ -1470,6 +1520,46 @@ mod tests {
     }
 
     #[test]
+    fn what_belongs_to_one_machine_stays_there() {
+        let mut first = Config::default();
+        first.server.name = "router".into();
+        first.dns.port = 5354;
+        first.dns.rate_limit_exempt = vec!["10.0.0.2".into()];
+        first.dns.allow = vec!["10.0.0.0/8".into()];
+        first.dns.encrypted.tls = true;
+        first.limits.dns_cache = ByteSize::mib(2);
+        first.panel.port = 8443;
+        first.proxy.enabled = true;
+        first.transparent.interfaces = vec!["br-lan".into()];
+        first.enroll.port = 1;
+        assert_eq!(first.shared_part(), Config::default(), "expected: nothing of this is shared");
+        let mut local = Config::default();
+        local.server.name = "mini".into();
+        assert_eq!(first.clone().with_local_part(&local), local);
+
+        first.dns.block_ipv6 = true;
+        first.dns.cache.stale = 1;
+        first.dns.record = vec![RecordConfig { name: "nas.lan".into(), value: "10.0.0.2".into(), ttl: 1 }];
+        first.filter.rules = vec!["||ads.example^".into()];
+        first.log.anonymize = true;
+        first.proxy.exclude = vec!["bank.example".into()];
+        first.policy = vec![PolicyConfig { name: "kids".into(), ..Default::default() }];
+        first.device = vec![DeviceConfig { id: "tablet".into(), ..Default::default() }];
+        let second = first.clone().with_local_part(&local);
+        assert_eq!(second.shared_part(), first.shared_part());
+        assert_eq!((second.server.name.as_str(), second.dns.port), ("mini", 53));
+        let mut expected = local.clone();
+        expected.dns.block_ipv6 = true;
+        expected.dns.cache.stale = 1;
+        expected.dns.record = first.dns.record.clone();
+        expected.filter = first.filter.clone();
+        expected.log = first.log.clone();
+        expected.proxy.exclude = first.proxy.exclude.clone();
+        (expected.policy, expected.device) = (first.policy.clone(), first.device.clone());
+        assert_eq!(second, expected);
+    }
+
+    #[test]
     fn upstream_urls() {
         let parse = |t: &str| t.parse::<UpstreamUrl>();
         let url = parse("https://dns.example/custom?a=1").unwrap();
@@ -1481,6 +1571,10 @@ mod tests {
         assert_eq!(parse("2620:fe::fe").unwrap().host, "2620:fe::fe");
         assert_eq!(parse("tls://[2620:fe::fe]:8853").unwrap().port, 8853);
         assert_eq!(parse("https://dns.quad9.net").unwrap().path, "/dns-query");
+        for text in ["tls://[2620:fe::fe]:8853", "https://dns.example/id", "9.9.9.9"] {
+            let url = parse(text).unwrap();
+            assert_eq!(parse(&url.to_string()), Ok(url), "{text}");
+        }
         for bad in [
             "",
             "ftp://x",

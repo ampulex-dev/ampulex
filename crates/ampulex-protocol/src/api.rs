@@ -198,6 +198,10 @@ api_types! {
         /// Built-in defaults, for reset controls.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub defaults: Option<Config>,
+        /// Name of the paired instance that the shared settings come from. Only
+        /// there can they be changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub first: Option<String>,
     }
 
     pub struct RawConfig {
@@ -406,7 +410,90 @@ api_types! {
     pub struct Empty {}
 }
 
+api_types! {
+    /// What the first instance shows and the second one gets.
+    pub struct PairCode {
+        pub code: String,
+        /// How long it can be used.
+        pub seconds: u64,
+    }
+
+    pub struct PairRequest {
+        /// The code that the first instance shows.
+        pub code: String,
+    }
+
+    /// What paired instances tell each other about themselves.
+    #[derive(Default)]
+    pub struct PairHello {
+        pub name: String,
+        pub version: String,
+        /// Where its panel listens, as address and port.
+        pub panel: Vec<String>,
+        /// The same for DNS.
+        pub dns: Vec<String>,
+    }
+
+    pub struct PairJoin {
+        /// From the code, in base64.
+        pub secret: String,
+        pub hello: PairHello,
+    }
+
+    pub struct PairJoined {
+        /// An API token with the scope `pair`.
+        pub token: String,
+    }
+
+    pub struct PairSync {
+        pub hello: PairHello,
+        /// That of the shared settings in use, if they came from the first instance.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub revision: Option<String>,
+    }
+
+    pub struct PairUpdate {
+        pub hello: PairHello,
+        /// Of the shared settings.
+        pub revision: String,
+        /// The configuration in TOML, if it has another revision. What belongs
+        /// to the first instance alone is left at its defaults.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub settings: Option<String>,
+        pub pauses: Pauses,
+    }
+
+    /// Whether this instance works together with another one.
+    #[derive(Default)]
+    pub struct PairStatus {
+        pub role: PairRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub peer: Option<PairPeer>,
+    }
+
+    /// The other instance.
+    pub struct PairPeer {
+        pub hello: PairHello,
+        /// Whether it was there a moment ago.
+        pub reachable: bool,
+        /// Seconds since then. Absent if not since the start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub seen_seconds: Option<u64>,
+        /// Why the second instance does not have the settings of the first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub problem: Option<String>,
+    }
+}
+
 api_enums! {
+    /// Settings are changed on the first instance, and the second one takes them.
+    pub enum PairRole {
+        #[default]
+        Alone,
+        First,
+        Second,
+    }
+
     /// What an API token may do.
     pub enum TokenScope {
         /// Everything that the panel can.
@@ -414,6 +501,8 @@ api_enums! {
         Full,
         /// Only read `/metrics`.
         Metrics,
+        /// Only what a paired instance needs. Pairing creates it.
+        Pair,
     }
 
     /// Why a pair is not inspected.
@@ -453,12 +542,13 @@ api_enums! {
 
 impl TokenScope {
     /// Every scope but `full`.
-    pub const LIMITED: [Self; 1] = [Self::Metrics];
+    pub const LIMITED: [Self; 2] = [Self::Metrics, Self::Pair];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Full => "full",
             Self::Metrics => "metrics",
+            Self::Pair => "pair",
         }
     }
 }
