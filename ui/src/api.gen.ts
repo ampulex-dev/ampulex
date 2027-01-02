@@ -46,6 +46,8 @@ export interface CaStatus {
   expires: number;
   /** SHA-256 of the root certificate. */
   fingerprint: string;
+  /** The CA is that of the paired instance, which holds the root key. */
+  joined?: boolean;
   /** The root key was exported and removed from this machine. */
   root_offline: boolean;
 }
@@ -96,6 +98,7 @@ export interface Config {
   filter: FilterConfig;
   limits: LimitsConfig;
   log: LogConfig;
+  pair: PairConfig;
   panel: PanelConfig;
   policy: PolicyConfig[];
   proxy: ProxyConfig;
@@ -336,6 +339,12 @@ export type Outcome = "forwarded" | "cached" | "stale" | "local" | "blocked" | "
 
 export type OverLimit = "passthrough" | "refuse";
 
+/** Lets the second instance inspect for devices that trust the root certificate of the first. Both in PEM format. */
+export interface PairCertified {
+  intermediate: string;
+  root: string;
+}
+
 /** What the first instance shows and the second one gets. */
 export interface PairCode {
   code: string;
@@ -343,13 +352,27 @@ export interface PairCode {
   seconds: number;
 }
 
+/** How two paired instances divide their work. */
+export interface PairConfig {
+  /** Percent of the sites that go through the other proxy all the same. */
+  other_share: number;
+  /** Which proxy devices use while both work. */
+  prefer: Preferred;
+}
+
 /** What paired instances tell each other about themselves. */
 export interface PairHello {
+  /** Fingerprint of the root certificate that its proxy uses. */
+  ca?: string | null;
   /** The same for DNS. */
   dns: string[];
+  /** Bytes of memory in the machine; 0 if unknown. */
+  memory?: number;
   name: string;
   /** Where its panel listens, as address and port. */
   panel: string[];
+  /** The same for the proxy, while it runs. */
+  proxy?: string[];
   version: string;
 }
 
@@ -362,6 +385,11 @@ export interface PairJoin {
 export interface PairJoined {
   /** An API token with the scope `pair`. */
   token: string;
+}
+
+export interface PairKey {
+  /** In PEM format. */
+  public_key: string;
 }
 
 /** The other instance. */
@@ -480,6 +508,8 @@ export interface PoolConfig {
   strategy: Strategy;
   upstreams: UpstreamConfig[];
 }
+
+export type Preferred = "auto" | "first" | "second";
 
 /** Starting points offered at first setup. They only choose initial values. */
 export type Profile = "minimal" | "standard" | "full";

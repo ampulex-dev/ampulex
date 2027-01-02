@@ -1400,6 +1400,90 @@ mod proxy {
         daemon.api("GET", "/proxy", None).json()
     }
 
+    /// Turns the proxy on and returns its port and that of the enrollment page.
+    fn enable_proxy(daemon: &mut Daemon) -> (u16, u16) {
+        let (port, enroll, test) = (free_port(), free_port(), free_port());
+        let reply = change_config(daemon, |c| {
+            for (section, ports) in
+                [("proxy", json!({ "port": port })), ("enroll", json!({ "port": enroll, "test_port": test }))]
+            {
+                c[section]["enabled"] = json!(true);
+                c[section]["bind"] = json!(["127.0.0.1"]);
+                c[section].as_object_mut().unwrap().extend(ports.as_object().unwrap().clone());
+            }
+        });
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        daemon.wait("the proxy", |d| proxy(d)["running"] == true);
+        (port, enroll)
+    }
+
+    #[test]
+    fn two_proxies_work_as_one() {
+        let upstream = FakeUpstream::start();
+        let (mut first, mut second) = (named(&upstream, "router", ""), named(&upstream, "mini", ""));
+        assert_eq!(pair(&first, &second).status, 200);
+        let (first_port, first_page) = enable_proxy(&mut first);
+        let fingerprint = |d: &Daemon| proxy(d)["ca"]["fingerprint"].clone();
+        let (second_port, second_page) = enable_proxy(&mut second);
+        second.wait("the CA of the first", |d| fingerprint(d) == fingerprint(&first));
+        assert_eq!(proxy(&second)["ca"]["joined"], true);
+        assert_eq!(first.api("GET", "/proxy/ca", None).body, second.api("GET", "/proxy/ca", None).body);
+
+        // Each script names both, and the same one first.
+        let choice = |port: u16| {
+            let script = http(port, "GET", "/proxy.pac", &[], None).body;
+            script.lines().next().unwrap_or_default().to_owned()
+        };
+        let [own, other] = [first_port, second_port].map(|port| format!("PROXY 127.0.0.1:{port}"));
+        let (first_then_second, second_then_first) =
+            (format!("{own}; {other}; DIRECT"), format!("{other}; {own}; DIRECT"));
+        let expected =
+            format!("var proxy = \"{first_then_second}\", other = \"{second_then_first}\", share = 0;");
+        for (daemon, page) in [(&mut first, first_page), (&mut second, second_page)] {
+            daemon.wait("both proxies in the script", |_| choice(page) == expected);
+        }
+        let prefer = |c: &mut Value| c["pair"] = json!({ "prefer": "second", "other_share": 20 });
+        assert_eq!(change_config(&first, prefer).status, 200);
+        let expected =
+            format!("var proxy = \"{second_then_first}\", other = \"{first_then_second}\", share = 20;");
+        for (daemon, page) in [(&mut first, first_page), (&mut second, second_page)] {
+            daemon.wait("the other preference", |_| choice(page) == expected);
+        }
+
+        // A new CA is made on the first one, and the second one follows.
+        let refused = second.api("POST", "/proxy/ca/rotate", None);
+        assert!(refused.status == 403 && refused.body.contains("router"), "{}", refused.body);
+        let before = fingerprint(&first);
+        assert_eq!(first.api("POST", "/proxy/ca/rotate", None).status, 200);
+        second.wait("the new CA", |d| fingerprint(d) != before && fingerprint(d) == fingerprint(&first));
+
+        // Alone again, the CA stays, because devices trust it.
+        assert_eq!(second.api("DELETE", "/pair", None).status, 200);
+        second.wait("a script without the other", |_| !choice(second_page).contains(&own));
+        assert_eq!(fingerprint(&second), fingerprint(&first));
+        assert_eq!(second.api("POST", "/proxy/ca/rotate", None).status, 200);
+        assert_eq!(proxy(&second)["ca"]["joined"], false);
+    }
+
+    #[test]
+    fn a_ca_that_devices_may_trust_is_replaced_only_when_asked_for() {
+        let upstream = FakeUpstream::start();
+        let (mut first, mut second) = (named(&upstream, "router", ""), named(&upstream, "mini", ""));
+        enable_proxy(&mut first);
+        enable_proxy(&mut second);
+        let fingerprint = |d: &Daemon| proxy(d)["ca"]["fingerprint"].clone();
+        let own = fingerprint(&second);
+        assert_eq!(second.api("POST", "/pair/ca", None).status, 409, "not paired yet");
+        assert_eq!(pair(&first, &second).status, 200);
+        let peer = second.api("GET", "/pair", None).json()["peer"]["hello"].clone();
+        assert_eq!(peer["ca"], fingerprint(&first));
+        assert_eq!(fingerprint(&second), own, "without being asked");
+        let reply = second.api("POST", "/pair/ca", None);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        second.wait("the CA of the first", |d| fingerprint(d) == fingerprint(&first));
+        assert!(second.directory.join("data/proxy/before-pairing").is_dir(), "the own CA is kept");
+    }
+
     /// The list downloads can take up to an hour, and the proxy must not wait
     /// for them.
     #[test]

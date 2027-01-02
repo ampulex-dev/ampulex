@@ -5,7 +5,7 @@ import { AccessHelp, Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, parseBytes } from '../format.ts';
 import { isSaveShortcut } from '../lead.ts';
-import { LOG_MODES, TOKEN_SCOPES } from '../options.ts';
+import { LOG_MODES, PREFERRED, TOKEN_SCOPES } from '../options.ts';
 import { Pairing } from '../pairing.tsx';
 import { store, usePolling, useStore } from '../store.ts';
 import { Action, Card, Copy, Empty, Sections } from '../ui.tsx';
@@ -139,7 +139,24 @@ export function Settings() {
 
       <Password />
       <Tokens />
-      <Pairing />
+      <Pairing>
+        <div class="grid">
+          <Select
+            path="pair.prefer"
+            label="Proxy that devices use"
+            options={PREFERRED}
+            help="With automatic proxy configuration. Devices go to the other one when it does not answer."
+          />
+          <Num
+            path="pair.other_share"
+            label="Sites over the other proxy"
+            unit="%"
+            min={0}
+            max={50}
+            help="More than 0 divides the work between both."
+          />
+        </div>
+      </Pairing>
       <Raw />
     </>
   );

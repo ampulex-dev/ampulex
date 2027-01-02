@@ -12,7 +12,7 @@ use ampulex_platform::firewall::{DeviceRule, EXPIRY_SECONDS, Plan};
 use ampulex_platform::lock;
 use ampulex_policy::{Action as PolicyAction, Verdict};
 use ampulex_protocol::{
-    api::{Outcome, PassthroughPair, PassthroughReason, ProxyStatus, Reason},
+    api::{Outcome, PairCertified, PassthroughPair, PassthroughReason, ProxyStatus, Reason},
     config::{Config, Level},
     net::{Cidr, InterfaceAddress, canonical, is_internal, is_private},
 };
@@ -33,9 +33,11 @@ use std::{
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     net::{TcpListener, tcp::OwnedReadHalf},
-    sync::{Notify, mpsc, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     time::{sleep, timeout},
 };
+
+pub use ampulex_proxy::ipc::OtherProxy;
 
 pub const IS_BUILT: bool = true;
 
@@ -47,6 +49,9 @@ const STALE: Duration = Duration::from_secs(EXPIRY_SECONDS as u64);
 const HUNG: Duration = Duration::from_secs(10);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(30);
+/// How long the proxy may take to make keys and certificates.
+const CA_TIMEOUT: Duration = Duration::from_secs(10);
+const UNEXPECTED: &str = "the proxy answered something else | expected: the answer about its CA";
 
 /// Failed handshakes before a host is no longer inspected for a device. One
 /// may be an accident, such as a page that was closed early.
@@ -254,6 +259,8 @@ struct State {
     earlier: Totals,
     outgoing: Option<mpsc::Sender<ToProxy>>,
     redirecting: bool,
+    /// Who waits for the answer to [`ProxyModule::ask`].
+    asking: Option<oneshot::Sender<ToCore>>,
 }
 
 /// Connections since the start of the daemon.
@@ -285,7 +292,11 @@ pub struct ProxyModule {
     resolver: Arc<Resolver>,
     journal: Arc<Journal>,
     wanted: watch::Sender<Option<Wanted>>,
+    /// The proxy of the paired instance.
+    other: Mutex<Option<OtherProxy>>,
     state: Mutex<State>,
+    /// Held by the one question that waits for its answer.
+    turn: tokio::sync::Mutex<()>,
     pairs: Arc<PassthroughFile>,
     local: RwLock<Local>,
     pub rules_changed: Notify,
@@ -518,7 +529,12 @@ fn redirect_plan(config: &Config, on_link: &[Cidr]) -> Option<Plan> {
     })
 }
 
-fn wanted(config: &Config, addresses: &[InterfaceAddress], can_redirect: bool) -> Option<Wanted> {
+fn wanted(
+    config: &Config,
+    addresses: &[InterfaceAddress],
+    can_redirect: bool,
+    other: Option<OtherProxy>,
+) -> Option<Wanted> {
     let proxy = &config.proxy;
     if !proxy.enabled {
         return None;
@@ -549,6 +565,7 @@ fn wanted(config: &Config, addresses: &[InterfaceAddress], can_redirect: bool) -
         full_urls: config.log.full_urls,
         local_names: config.dns.local_names.clone(),
         record_names: config.dns.record.iter().map(|record| record.name.clone()).collect(),
+        other,
     };
     let is_redirected =
         |a: &&InterfaceAddress| redirect.as_ref().is_some_and(|plan| plan.interfaces.contains(&a.interface));
@@ -572,7 +589,9 @@ impl ProxyModule {
             resolver,
             journal,
             wanted: watch::Sender::new(None),
+            other: Mutex::default(),
             state: Mutex::default(),
+            turn: tokio::sync::Mutex::default(),
             pairs: PassthroughFile::open(data.join("passthrough.json")),
             local: RwLock::default(),
             rules_changed: Notify::new(),
@@ -587,7 +606,8 @@ impl ProxyModule {
     /// Moves the proxy to a configuration; returns at once.
     pub fn configure(&self, config: &Config, addresses: &[InterfaceAddress]) {
         self.learn(addresses);
-        let new = wanted(config, addresses, self.launcher.abilities().firewall);
+        let other = lock(&self.other).clone();
+        let new = wanted(config, addresses, self.launcher.abilities().firewall, other);
         self.wanted.send_if_modified(|current| {
             let is_changed = *current != new;
             *current = new;
@@ -601,7 +621,7 @@ impl ProxyModule {
     /// ones may not be ready yet.
     pub fn configure_networks(&self, config: &Config, addresses: &[InterfaceAddress]) {
         self.learn(addresses);
-        let Some(new) = wanted(config, addresses, self.launcher.abilities().firewall) else { return };
+        let Some(new) = wanted(config, addresses, self.launcher.abilities().firewall, None) else { return };
         self.wanted.send_if_modified(|current| {
             let Some(current) = current else { return false };
             let before = current.clone();
@@ -611,6 +631,33 @@ impl ProxyModule {
             current.redirected = new.redirected;
             *current != before
         });
+    }
+
+    /// Names another proxy beside this one in the automatic proxy configuration.
+    pub fn set_other(&self, other: Option<OtherProxy>) {
+        lock(&self.other).clone_from(&other);
+        self.wanted.send_if_modified(|current| {
+            let Some(current) = current else { return false };
+            let is_changed = current.settings.other != other;
+            current.settings.other = other;
+            is_changed
+        });
+    }
+
+    /// Where the proxy answers, if it runs.
+    pub fn listening(&self) -> Vec<SocketAddr> {
+        if !lock(&self.state).connected {
+            return Vec::new();
+        }
+        self.wanted.borrow().as_ref().map(|wanted| wanted.settings.explicit.clone()).unwrap_or_default()
+    }
+
+    /// The fingerprint of the root certificate in use, and whether the paired
+    /// instance should certify a new key. `None` while the proxy does not run.
+    pub fn ca(&self) -> Option<(String, bool)> {
+        let state = lock(&self.state);
+        let ca = state.report.ca.as_ref().filter(|_| state.connected)?;
+        Some((ca.fingerprint.clone(), state.report.needs_certifying))
     }
 
     /// Notes this machine's addresses, for the decisions about destinations.
@@ -727,6 +774,47 @@ impl ProxyModule {
             sleep(Duration::from_millis(100)).await;
         }
         Err("the proxy did not confirm the new certificate in time".into())
+    }
+
+    /// Asks the proxy something about its CA and waits for the answer.
+    async fn ask(&self, question: ToProxy) -> Result<ToCore, String> {
+        let _turn = self.turn.lock().await;
+        let (answer, answered) = oneshot::channel();
+        let outgoing = {
+            let mut state = lock(&self.state);
+            state.asking = Some(answer);
+            state.outgoing.clone().ok_or("the proxy is not running")?
+        };
+        outgoing.send(question).await.map_err(|_| "the proxy is not running")?;
+        match timeout(CA_TIMEOUT, answered).await {
+            Ok(answer) => answer.map_err(|_| "the proxy ended before it answered".into()),
+            Err(_) => Err("the proxy did not answer in time".into()),
+        }
+    }
+
+    /// The public key that the paired instance is to certify.
+    pub async fn joining_key(&self) -> Result<String, String> {
+        match self.ask(ToProxy::AskJoiningKey).await? {
+            ToCore::JoiningKey(key) => key,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// Certifies the key of the paired instance, so that devices that trust the
+    /// root of this one accept it there, too.
+    pub async fn certify(&self, public_key: String, name: String) -> Result<PairCertified, String> {
+        match self.ask(ToProxy::Certify { public_key, name }).await? {
+            ToCore::Certified(certified) => certified,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// Takes the root of the paired instance in place of the own one.
+    pub async fn join_ca(&self, certified: PairCertified) -> Result<(), String> {
+        match self.ask(ToProxy::JoinCa(certified)).await? {
+            ToCore::CaJoined(joined) => joined,
+            _ => Err(UNEXPECTED.into()),
+        }
     }
 
     pub fn clear_passthrough(&self) {
@@ -956,6 +1044,11 @@ impl ProxyModule {
                 let error = format!("The CA was not replaced: {error}");
                 eprintln!("ampulexd: {error}");
                 lock(&self.state).ca_error = Some(error);
+            }
+            answer @ (ToCore::JoiningKey(_) | ToCore::Certified(_) | ToCore::CaJoined(_)) => {
+                if let Some(asking) = lock(&self.state).asking.take() {
+                    let _ = asking.send(answer);
+                }
             }
             ToCore::Blocked { client, host, rule, url } => {
                 let reason = Some(Reason { lists: vec!["proxy.url_rules".into()], rule });
@@ -1497,6 +1590,42 @@ mod tests {
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
+    async fn questions_about_the_ca_get_their_answer_or_an_error() {
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        let mut fake = fake_proxy("joining", config).await;
+        let next_question = async |stream: &mut tokio::net::TcpStream| loop {
+            let message = timeout(Duration::from_secs(5), ipc::read(stream, ipc::MAX_TO_PROXY)).await;
+            match message.expect("a question within 5 s").unwrap() {
+                ToProxy::Configure(_) | ToProxy::BeginRules { .. } => {}
+                question => return question,
+            }
+        };
+        let certified = PairCertified { root: "root".into(), intermediate: "intermediate".into() };
+        let module = fake.module.clone();
+        let asking = tokio::spawn(async move {
+            let key = module.joining_key().await;
+            (key, module.certify("key".into(), "Mini".into()).await, module.clone())
+        });
+        assert!(matches!(next_question(&mut fake.stream).await, ToProxy::AskJoiningKey));
+        ipc::write(&mut fake.stream, &ToCore::JoiningKey(Ok("key".into()))).await.unwrap();
+        let question = next_question(&mut fake.stream).await;
+        assert!(
+            matches!(&question, ToProxy::Certify { public_key, name } if public_key == "key" && name == "Mini")
+        );
+        ipc::write(&mut fake.stream, &ToCore::Certified(Ok(certified.clone()))).await.unwrap();
+        let (key, answer, module) = asking.await.unwrap();
+        assert_eq!((key, answer), (Ok("key".into()), Ok(certified.clone())));
+
+        let joining = tokio::spawn(async move { module.join_ca(certified).await });
+        assert!(matches!(next_question(&mut fake.stream).await, ToProxy::JoinCa(_)));
+        drop(fake.stream);
+        assert_eq!(joining.await.unwrap(), Err("the proxy ended before it answered".into()));
+        let _ = std::fs::remove_dir_all(&fake.directory);
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
     async fn each_sign_of_life_renews_the_redirection_until_the_proxy_hangs() {
         let mut config = Config::default();
         config.proxy.enabled = true;
@@ -1624,10 +1753,10 @@ mod tests {
         );
         assert!(!plan.others);
         config.proxy.enabled = true;
-        assert!(wanted(&config, &[], false).unwrap().settings.transparent.is_empty());
-        assert_eq!(wanted(&config, &[], true).unwrap().settings.transparent.len(), 2);
+        assert!(wanted(&config, &[], false, None).unwrap().settings.transparent.is_empty());
+        assert_eq!(wanted(&config, &[], true, None).unwrap().settings.transparent.len(), 2);
         config.proxy.enabled = false;
-        assert_eq!(wanted(&config, &[], true), None);
+        assert_eq!(wanted(&config, &[], true, None), None);
     }
 
     /// The firewall and the policy have to take the same device for a client.
@@ -1688,7 +1817,7 @@ mod tests {
             up: true,
         };
         let attached = |addresses: &[InterfaceAddress]| {
-            wanted(&config, addresses, true).unwrap().redirect.unwrap().attached
+            wanted(&config, addresses, true, None).unwrap().redirect.unwrap().attached
         };
         let mut addresses = vec![address("192.168.3.1", 24), address("2001:db8:0:1::1", 64)];
         assert_eq!(attached(&addresses), ["2001:db8:0:1::/64"], "private ones have fixed rules");
@@ -1709,7 +1838,7 @@ mod tests {
         let mut config = Config::default();
         config.proxy.enabled = true;
         let addresses = [address("192.0.2.77", 32), address("2001:db8::7", 128), address("192.0.2.77", 32)];
-        let own = wanted(&config, &addresses, false).unwrap().settings.own_addresses;
+        let own = wanted(&config, &addresses, false, None).unwrap().settings.own_addresses;
         let own: Vec<_> = own.iter().map(ToString::to_string).collect();
         assert_eq!(own, ["192.0.2.77", "2001:db8::7"], "expected: each once, also without a network");
     }
@@ -2235,6 +2364,26 @@ mod tests {
         assert_eq!(listening, ["[fd00::1]:8080"], "expected: only what was bound before");
         let resident = "fd00::9".parse().unwrap();
         assert!(!module.local.read().unwrap().is_reachable(resident, "2001:db8:2::9".parse().unwrap()));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn the_other_proxy_stays_known_when_the_configuration_changes() {
+        let directory = std::env::temp_dir().join(format!("ampulexd-other-{}", std::process::id()));
+        let module = module_in(&directory);
+        let other = OtherProxy { address: "10.0.0.2:8080".parse().unwrap(), is_preferred: true, share: 5 };
+        let known = || module.wanted.borrow().as_ref().and_then(|wanted| wanted.settings.other.clone());
+        let mut config = Config::default();
+        module.set_other(Some(other.clone()));
+        module.configure(&config, &[]);
+        assert_eq!(known(), None, "the proxy here is off");
+        config.proxy.enabled = true;
+        module.configure(&config, &[]);
+        assert_eq!(known(), Some(other.clone()));
+        module.configure_networks(&config, &[]);
+        assert_eq!(known(), Some(other));
+        module.set_other(None);
+        assert_eq!(known(), None);
         let _ = std::fs::remove_dir_all(directory);
     }
 

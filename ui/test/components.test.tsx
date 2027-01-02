@@ -15,7 +15,7 @@ import { dnsServer, Overview } from '../src/pages/overview.tsx';
 import { ProxyPage } from '../src/pages/proxy.tsx';
 import { Queries } from '../src/pages/queries.tsx';
 import { Settings } from '../src/pages/settings.tsx';
-import { hostOf, Pairing } from '../src/pairing.tsx';
+import { hostOf, Pairing, SameCa } from '../src/pairing.tsx';
 import { panelAddress, setPath, store, usePolling } from '../src/store.ts';
 import { Action, Ago, Copy, Meter, sectionAt, sectionAtEnd } from '../src/ui.tsx';
 import {
@@ -2399,6 +2399,29 @@ describe('pairing', () => {
       // What belongs to this machine can be changed.
       expect(isDisabled('Port')).toBe(false);
     }
+  });
+
+  test('the second instance can use the CA of the first', async () => {
+    page.daemon.on('GET /pair', () => ({
+      role: 'second',
+      peer: peer({ hello: { ...peer().hello, ca: 'AA' } }),
+    }));
+    let asked = 0;
+    page.daemon.on('POST /pair/ca', () => {
+      asked++;
+      return {};
+    });
+    let reloads = 0;
+    const reload = () => reloads++;
+    await show(page, <SameCa first="router" own="AA" reload={reload} />);
+    await settle();
+    expect(page.root.textContent).toBe('');
+    await show(page, <SameCa key="other" first="router" own="BB" reload={reload} />);
+    await settle();
+    confirms(page, true);
+    await click(button(page.root, 'Use the same CA'));
+    await settle();
+    expect([asked, reloads]).toEqual([1, 1]);
   });
 
   test('addresses are shown as routers want them', () => {

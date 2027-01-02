@@ -2,8 +2,13 @@
 
 use crate::{journal::Journal, lists::Lists};
 use ampulex_dns::Resolver;
-use ampulex_protocol::{api::ProxyStatus, config::Config, net::InterfaceAddress};
+use ampulex_protocol::{
+    api::{PairCertified, ProxyStatus},
+    config::Config,
+    net::InterfaceAddress,
+};
 use std::{
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -24,6 +29,14 @@ impl Launcher {
 pub struct Abilities {
     pub isolated_ca: bool,
     pub firewall: bool,
+}
+
+/// The proxy of the paired instance, which this build has no use for.
+#[expect(dead_code, reason = "only a proxy reads them")]
+pub struct OtherProxy {
+    pub address: SocketAddr,
+    pub is_preferred: bool,
+    pub share: u8,
 }
 
 pub struct ProxyModule {
@@ -56,5 +69,21 @@ impl ProxyModule {
         Err(MISSING.into())
     }
     pub fn clear_passthrough(&self) {}
+    pub fn set_other(&self, _: Option<OtherProxy>) {}
+    pub fn listening(&self) -> Vec<SocketAddr> {
+        Vec::new()
+    }
+    pub fn ca(&self) -> Option<(String, bool)> {
+        None
+    }
+    pub async fn joining_key(&self) -> Result<String, String> {
+        Err(MISSING.into())
+    }
+    pub async fn certify(&self, _: String, _: String) -> Result<PairCertified, String> {
+        Err(MISSING.into())
+    }
+    pub async fn join_ca(&self, _: PairCertified) -> Result<(), String> {
+        Err(MISSING.into())
+    }
     pub async fn run(self: Arc<Self>, _: Arc<Lists>, _: impl Fn() -> Arc<Config> + Send + Sync + 'static) {}
 }

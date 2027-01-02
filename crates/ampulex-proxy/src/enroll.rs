@@ -5,6 +5,7 @@
 use crate::{
     connection::server_config,
     exchange::{escape, full, message},
+    ipc::OtherProxy,
     origin::Body,
     state::{Shared, random_token},
 };
@@ -129,7 +130,8 @@ pub fn pac(shared: &Shared, host: &str) -> Response<Body> {
     } else {
         pac_names(&[], &[])
     };
-    let script = format!("var proxy = \"PROXY {host}:{port}; DIRECT\";\n{names}{PAC}");
+    let choice = pac_choice(&format!("{host}:{port}"), settings.other.as_ref());
+    let script = format!("{choice}{names}{PAC}");
     respond("application/x-ns-proxy-autoconfig", script)
 }
 
@@ -151,6 +153,20 @@ fn is_of_this_network(host: &str, local_names: &[String], record_names: &[String
             Some(parent) => is_below(parent),
             None => is_name(record, &name),
         })
+}
+
+/// The answers of `pac.js` and how many sites get the other one. A browser takes
+/// the next proxy of an answer when one does not respond.
+fn pac_choice(own: &str, other: Option<&OtherProxy>) -> String {
+    let Some(OtherProxy { address, is_preferred, share }) = other else {
+        return format!("var proxy = \"PROXY {own}; DIRECT\", other = proxy, share = 0;\n");
+    };
+    let address = address.to_string();
+    let (first, second) = if *is_preferred { (address.as_str(), own) } else { (own, address.as_str()) };
+    format!(
+        "var proxy = \"PROXY {first}; PROXY {second}; DIRECT\", \
+         other = \"PROXY {second}; PROXY {first}; DIRECT\", share = {share};\n"
+    )
 }
 
 /// The names of this network as the objects that `pac.js` reads. The proxy
@@ -427,6 +443,21 @@ mod tests {
             assert!(script.contains(present), "missing {present}");
         }
         assert!(!script.contains("host9999."), "a name beyond the limit");
+    }
+
+    #[test]
+    fn the_script_names_both_proxies_of_a_pair() {
+        let own = "192.168.1.1:8080";
+        let alone = pac_choice(own, None);
+        assert_eq!(alone, "var proxy = \"PROXY 192.168.1.1:8080; DIRECT\", other = proxy, share = 0;\n");
+        let pair = |is_preferred| {
+            let address = "[fd00::2]:3128".parse().unwrap();
+            pac_choice(own, Some(&OtherProxy { address, is_preferred, share: 20 }))
+        };
+        let own_first = "\"PROXY 192.168.1.1:8080; PROXY [fd00::2]:3128; DIRECT\"";
+        let other_first = "\"PROXY [fd00::2]:3128; PROXY 192.168.1.1:8080; DIRECT\"";
+        assert_eq!(pair(false), format!("var proxy = {own_first}, other = {other_first}, share = 20;\n"));
+        assert_eq!(pair(true), format!("var proxy = {other_first}, other = {own_first}, share = 20;\n"));
     }
 
     #[test]

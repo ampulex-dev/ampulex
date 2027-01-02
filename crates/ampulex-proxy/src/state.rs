@@ -197,7 +197,9 @@ impl Shared {
                 fingerprint: authority.fingerprint(),
                 expires: authority.root_expires().max(0) as u64,
                 root_offline: authority.root_is_offline(),
+                joined: authority.is_joined(),
             }),
+            needs_certifying: authority.needs_certifying(),
             ca_pem: authority.root_pem(),
             failures: self.failures.load().iter().cloned().chain(self.authority.problem()).collect(),
         }

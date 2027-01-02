@@ -4,6 +4,7 @@ import type { PageProps } from '../app.tsx';
 import { Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, isLoopback, number } from '../format.ts';
+import { SameCa } from '../pairing.tsx';
 import { usePolling, useStore } from '../store.ts';
 import { Action, Ago, Badge, Card, Empty, Sections, Shared } from '../ui.tsx';
 import { LEVELS } from './devices.tsx';
@@ -41,6 +42,7 @@ const SECTIONS: [id: string, label: string][] = [
 export function ProxyPage({ capabilities }: PageProps) {
   const saved = useStore((s) => s.saved?.proxy.enabled ?? false);
   const redirects = useStore((s) => s.value<boolean>('transparent.enabled'));
+  const first = useStore((s) => s.first);
   const { data, reload } = usePolling<ProxyStatus>('/proxy', 3);
   const then = (request: Promise<unknown>) => request.then(reload);
   const passedFor = (reason: PassthroughReason) =>
@@ -184,6 +186,12 @@ export function ProxyPage({ capabilities }: PageProps) {
                   : 'Protected by file permissions; the DNS process runs as the same user'}
               </dd>
             </dl>
+            {data.ca.joined && (
+              <p class="help">
+                From the paired instance, which has the root key. Both use it for your devices.
+              </p>
+            )}
+            {first !== null && <SameCa first={first} own={data.ca.fingerprint} reload={reload} />}
             <div class="actions">
               <a class="button" href="/api/v1/proxy/ca" download>
                 Download certificate

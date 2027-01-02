@@ -5,7 +5,7 @@
 //! length followed by JSON.
 
 use ampulex_protocol::{
-    api::CaStatus,
+    api::{CaStatus, PairCertified},
     config::{DownloadBuffer, OverLimit},
     net::{Cidr, Network},
 };
@@ -66,6 +66,18 @@ pub struct Settings {
     /// `dns.record`, of which `*.` ones stand for all below a name.
     pub local_names: Vec<String>,
     pub record_names: Vec<String>,
+    /// The proxy of the paired instance, which the automatic proxy
+    /// configuration names beside this one.
+    pub other: Option<OtherProxy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtherProxy {
+    pub address: SocketAddr,
+    /// Whether devices should use it while both work.
+    pub is_preferred: bool,
+    /// Percent of the sites for the one that is not preferred.
+    pub share: u8,
 }
 
 /// Ids of the lists that a policy chose, or `None` for all of them.
@@ -113,6 +125,15 @@ pub enum ToProxy {
         decision: Decision,
     },
     RotateCa,
+    /// Asks for the key that the paired instance is to certify.
+    AskJoiningKey,
+    /// Asks for an intermediate certificate for the key of the paired instance.
+    Certify {
+        public_key: String,
+        name: String,
+    },
+    /// Takes the root of the paired instance in place of the own one.
+    JoinCa(PairCertified),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -124,6 +145,10 @@ pub enum ToCore {
     Fatal(String),
     /// Why `RotateCa` failed. A new certificate shows in the report instead.
     CaNotReplaced(String),
+    /// The answers to `AskJoiningKey`, `Certify` and `JoinCa`, in their order.
+    JoiningKey(Result<String, String>),
+    Certified(Result<PairCertified, String>),
+    CaJoined(Result<(), String>),
     /// Asks what to do with a connection of `client` to `host`.
     Ask {
         id: u64,
@@ -201,6 +226,9 @@ pub struct Report {
     pub scriptlets: u32,
     pub ca: Option<CaStatus>,
     pub ca_pem: String,
+    /// The paired instance should certify a new key, because the intermediate
+    /// certificate that it made ends soon.
+    pub needs_certifying: bool,
     /// Addresses that could not be served.
     pub failures: Vec<String>,
 }

@@ -370,6 +370,9 @@ api_types! {
         pub expires: u64,
         /// The root key was exported and removed from this machine.
         pub root_offline: bool,
+        /// The CA is that of the paired instance, which holds the root key.
+        #[serde(default)]
+        pub joined: bool,
     }
 
     pub struct PassthroughPair {
@@ -432,6 +435,28 @@ api_types! {
         pub panel: Vec<String>,
         /// The same for DNS.
         pub dns: Vec<String>,
+        /// The same for the proxy, while it runs.
+        #[serde(default)]
+        pub proxy: Vec<String>,
+        /// Fingerprint of the root certificate that its proxy uses.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ca: Option<String>,
+        /// Bytes of memory in the machine; 0 if unknown.
+        #[serde(default)]
+        pub memory: u64,
+    }
+
+    pub struct PairKey {
+        /// In PEM format.
+        pub public_key: String,
+    }
+
+    /// Lets the second instance inspect for devices that trust the root
+    /// certificate of the first. Both in PEM format.
+    #[derive(Eq)]
+    pub struct PairCertified {
+        pub root: String,
+        pub intermediate: String,
     }
 
     pub struct PairJoin {

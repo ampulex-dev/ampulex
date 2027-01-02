@@ -12,7 +12,7 @@ use ampulex_protocol::config::is_host_name;
 use aws_lc_rs::digest;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SerialNumber,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SerialNumber, SubjectPublicKeyInfo as PublicKey,
 };
 use rustls::{
     crypto::aws_lc_rs::sign::any_ecdsa_type,
@@ -46,6 +46,12 @@ const INTERMEDIATE_KEY: &str = "intermediate-key.pem";
 const DRAFT: &str = "next.tmp";
 /// A complete new authority whose files are replacing the old ones.
 const NEXT: &str = "next";
+/// The key that the paired instance certifies. It never leaves this machine.
+const JOINING_KEY: &str = "joining-key.pem";
+/// Tells that the root is that of the paired instance.
+const JOINED: &str = "joined";
+/// The files of the own authority from before the pairing.
+const BEFORE_JOINING: &str = "before-pairing";
 
 pub type CaError = String;
 
@@ -182,6 +188,20 @@ fn ca_params(name: String, path_length: u8, lifetime: Duration) -> CertificatePa
     params
 }
 
+/// An intermediate certificate for `key`, in PEM format.
+fn sign_intermediate(
+    root: &CertificateDer<'_>,
+    root_key: KeyPair,
+    key: &impl PublicKeyData,
+    name: String,
+) -> Result<String, CaError> {
+    let issuer = Issuer::from_ca_cert_der(root, root_key).map_err(failed("the issuer"))?;
+    let mut params = ca_params(name, 0, INTERMEDIATE_LIFETIME);
+    params.use_authority_key_identifier_extension = true;
+    let certificate = params.signed_by(key, &issuer).map_err(failed("the intermediate certificate"))?;
+    Ok(certificate.pem())
+}
+
 impl Authority {
     /// Opens the authority in `directory`, creating a unique one on first use.
     /// `name` ends up in the certificate, so that people recognize it.
@@ -269,17 +289,101 @@ impl Authority {
                 "{ROOT_KEY} is not the key of {ROOT_CERT}. Put back the key that was exported from this CA"
             ));
         }
-        let issuer = Issuer::from_ca_cert_der(root, root_key).map_err(failed("the issuer"))?;
         let key = KeyPair::generate().map_err(failed("a key"))?;
-        let mut params = ca_params(format!("{name} intermediate CA"), 0, INTERMEDIATE_LIFETIME);
-        params.use_authority_key_identifier_extension = true;
-        let certificate = params.signed_by(&key, &issuer).map_err(failed("the intermediate certificate"))?;
+        let certificate = sign_intermediate(root, root_key, &key, format!("{name} intermediate CA"))?;
         // Together, so that a full disk cannot leave a key without its certificate.
         Self::replace_files(directory, |draft| {
             create_private_directory(draft).map_err(|e| format!("cannot create {DRAFT}: {e}"))?;
             write_pem(draft, INTERMEDIATE_KEY, &key.serialize_pem())?;
-            write_pem(draft, INTERMEDIATE_CERT, &certificate.pem())
+            write_pem(draft, INTERMEDIATE_CERT, &certificate)
         })
+    }
+
+    /// The public key for which the paired instance is to make an intermediate
+    /// certificate, for [`Self::join`]. The private key stays in `directory`.
+    pub fn joining_key(directory: &Path) -> Result<String, CaError> {
+        create_private_directory(directory)
+            .map_err(|e| format!("cannot create {}: {e}", directory.display()))?;
+        // The same one until it is used, so that an answer that comes late fits.
+        let saved = fs::read_to_string(directory.join(JOINING_KEY));
+        if let Some(key) = saved.ok().and_then(|pem| KeyPair::from_pem(&pem).ok()) {
+            return Ok(key.public_key_pem());
+        }
+        let key = KeyPair::generate().map_err(failed("a key"))?;
+        write_pem(directory, JOINING_KEY, &key.serialize_pem())?;
+        Ok(key.public_key_pem())
+    }
+
+    /// An intermediate certificate for the key of a paired instance, which
+    /// devices then trust as they trust this one. No private key is exchanged.
+    pub fn certify(&self, public_key: &str, name: &str) -> Result<String, CaError> {
+        let public_key = PublicKey::from_pem(public_key)
+            .map_err(|e| format!("invalid key: {e} | expected: a public key in PEM format"))?;
+        let root_key = fs::read_to_string(self.directory.join(ROOT_KEY)).map_err(|e| {
+            format!(
+                "cannot read {ROOT_KEY}: {e}. Put it back for a moment to let the paired instance inspect \
+                 with the same CA"
+            )
+        })?;
+        let root_key = KeyPair::from_pem(&root_key).map_err(failed("the issuer"))?;
+        if !certifies(&self.root, &root_key) {
+            return Err(format!("{ROOT_KEY} is not the key of {ROOT_CERT}"));
+        }
+        sign_intermediate(&self.root, root_key, &public_key, format!("{name} paired intermediate CA"))
+    }
+
+    /// Takes the root of the paired instance, with the intermediate certificate
+    /// that it made for [`Self::joining_key`]. Files of an own authority move to
+    /// a directory of their own, and the own root key is no longer used.
+    pub fn join(directory: &Path, root: &str, intermediate: &str) -> Result<Self, CaError> {
+        let invalid = |what: &str| format!("invalid {what} of the paired instance | expected: a certificate");
+        let read =
+            |pem: &str, what| CertificateDer::from_pem_slice(pem.as_bytes()).map_err(|_| invalid(what));
+        let (root_der, intermediate_der) = (read(root, "root")?, read(intermediate, "intermediate")?);
+        let key = fs::read_to_string(directory.join(JOINING_KEY))
+            .map_err(|e| format!("cannot read {JOINING_KEY}: {e}"))?;
+        let key = KeyPair::from_pem(&key).map_err(|e| format!("cannot read {JOINING_KEY}: {e}"))?;
+        if !certifies(&intermediate_der, &key) || !is_signed_by(&intermediate_der, &root_der) {
+            return Err("the intermediate certificate of the paired instance does not fit its root and the \
+                        key that was sent"
+                .into());
+        }
+        if directory.join(ROOT_KEY).is_file() {
+            Self::keep_own_files(directory)?;
+        }
+        Self::replace_files(directory, |draft| {
+            create_private_directory(draft).map_err(|e| format!("cannot create {DRAFT}: {e}"))?;
+            write_pem(draft, ROOT_CERT, root)?;
+            write_pem(draft, INTERMEDIATE_KEY, &key.serialize_pem())?;
+            write_pem(draft, INTERMEDIATE_CERT, intermediate)?;
+            write_pem(draft, JOINED, "")
+        })?;
+        let _ = fs::remove_file(directory.join(JOINING_KEY));
+        // With the root there, this creates nothing that needs a name.
+        Self::open(directory, "")
+    }
+
+    /// Copies the own authority, then removes its root key. Interrupted, this
+    /// leaves an authority that works and begins again at the next attempt.
+    fn keep_own_files(directory: &Path) -> Result<(), CaError> {
+        let kept = directory.join(BEFORE_JOINING);
+        create_private_directory(&kept).map_err(|e| format!("cannot create {BEFORE_JOINING}: {e}"))?;
+        for file in [ROOT_KEY, ROOT_CERT, INTERMEDIATE_KEY, INTERMEDIATE_CERT] {
+            if let Ok(text) = fs::read_to_string(directory.join(file)) {
+                write_pem(&kept, file, &text)?;
+            }
+        }
+        fs::remove_file(directory.join(ROOT_KEY)).map_err(|e| format!("cannot move {ROOT_KEY}: {e}"))
+    }
+
+    /// Whether the root is that of the paired instance.
+    pub fn is_joined(&self) -> bool {
+        self.root_is_offline() && self.directory.join(JOINED).is_file()
+    }
+
+    /// Whether the paired instance should make a new intermediate certificate.
+    pub fn needs_certifying(&self) -> bool {
+        self.is_joined() && self.is_outdated()
     }
 
     /// Replaces files of the authority by those that `write` puts into a new
@@ -305,6 +409,7 @@ impl Authority {
     /// this server until they install the new root.
     pub fn rotate(directory: &Path, name: &str) -> Result<Self, CaError> {
         Self::replace_files(directory, |draft| Self::open(draft, name).map(|_| ()))?;
+        let _ = fs::remove_file(directory.join(JOINED));
         Self::open(directory, name)
     }
 
@@ -317,7 +422,7 @@ impl Authority {
         if !next.is_dir() {
             return Ok(());
         }
-        for file in [ROOT_KEY, ROOT_CERT, INTERMEDIATE_KEY, INTERMEDIATE_CERT] {
+        for file in [ROOT_KEY, ROOT_CERT, INTERMEDIATE_KEY, INTERMEDIATE_CERT, JOINED] {
             match fs::rename(next.join(file), directory.join(file)) {
                 // It was moved before the interruption, or stays as it is.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -363,6 +468,11 @@ impl Authority {
         let now = OffsetDateTime::now_utc();
         let replace = "If the clock of this server is right, replace the CA and install the new \
                        certificate on your devices";
+        let renew = if self.is_joined() {
+            "The paired instance has to be reachable to make a new one".to_owned()
+        } else {
+            format!("Put {ROOT_KEY} back to create a new one")
+        };
         if self.root_starts > now {
             let date = self.root_starts.date();
             Some(format!("The root certificate of the CA is valid only from {date}. {replace}"))
@@ -371,17 +481,11 @@ impl Authority {
             Some(format!("The root certificate of the CA expired on {date}. {replace}"))
         } else if self.intermediate_starts > now && self.root_is_offline() {
             let date = self.intermediate_starts.date();
-            Some(format!(
-                "The intermediate certificate of the CA is valid only from {date}. Put {ROOT_KEY} \
-                 back to create a new one"
-            ))
+            Some(format!("The intermediate certificate of the CA is valid only from {date}. {renew}"))
         } else if self.intermediate_expires - now <= RENEW_BEFORE && self.root_is_offline() {
             let date = self.intermediate_expires.date();
             let ends = if self.intermediate_expires < now { "ended" } else { "ends" };
-            Some(format!(
-                "The intermediate certificate of the CA {ends} on {date}. Put {ROOT_KEY} back to create a \
-                 new one"
-            ))
+            Some(format!("The intermediate certificate of the CA {ends} on {date}. {renew}"))
         } else {
             // With a clock that is right again, a new one may not be due at all.
             self.renewal_error.as_ref().filter(|_| self.is_outdated()).map(|error| {
@@ -514,6 +618,61 @@ mod tests {
         assert!(verify(authority.root_der(), &leaf, "192.168.1.3").is_err());
         assert!(Arc::ptr_eq(&leaf, &authority.address_leaf(&addresses).unwrap()), "cached");
         assert!(!Arc::ptr_eq(&leaf, &authority.address_leaf(&addresses[..2]).unwrap()), "other addresses");
+    }
+
+    /// Two instances, of which the second takes the root of the first.
+    #[test]
+    fn a_paired_instance_serves_devices_that_trust_the_first() {
+        let (first, second) = (TestDirectory::new("first"), TestDirectory::new("second"));
+        let authority = Authority::open(&first.0, "Home").unwrap();
+        let own = Authority::open(&second.0, "Mini").unwrap();
+        let key = Authority::joining_key(&second.0).unwrap();
+        assert_eq!(Authority::joining_key(&second.0).unwrap(), key, "the same one until it is used");
+        assert!(key.starts_with("-----BEGIN PUBLIC KEY"), "sent: {key} | expected: no private key");
+        let intermediate = authority.certify(&key, "Mini").unwrap();
+        let joined = Authority::join(&second.0, &authority.root_pem(), &intermediate).unwrap();
+        assert!(joined.is_joined() && joined.root_is_offline() && !joined.needs_certifying());
+        assert_eq!((joined.fingerprint(), joined.problem()), (authority.fingerprint(), None));
+        for authority in [&authority, &joined] {
+            let leaf = authority.leaf("shop.example").unwrap();
+            verify(joined.root_der(), &leaf, "shop.example").unwrap();
+        }
+        let kept = Authority::open(&second.0.join(BEFORE_JOINING), "Mini").unwrap();
+        assert_eq!(kept.fingerprint(), own.fingerprint(), "the own authority is not lost");
+        assert!(Authority::open(&second.0, "Mini").unwrap().is_joined(), "after a restart");
+        // A later root of the first instance takes the place of this one.
+        let rotated = Authority::rotate(&first.0, "Home").unwrap();
+        let intermediate = rotated.certify(&Authority::joining_key(&second.0).unwrap(), "Mini").unwrap();
+        let joined = Authority::join(&second.0, &rotated.root_pem(), &intermediate).unwrap();
+        assert_eq!(joined.fingerprint(), rotated.fingerprint());
+        let independent = Authority::rotate(&second.0, "Mini").unwrap();
+        assert!(!independent.is_joined() && !independent.root_is_offline(), "a CA of its own again");
+    }
+
+    #[test]
+    fn an_intermediate_that_does_not_fit_changes_nothing() {
+        let (first, second) = (TestDirectory::new("giver"), TestDirectory::new("taker"));
+        let authority = Authority::open(&first.0, "Home").unwrap();
+        let before = Authority::open(&second.0, "Mini").unwrap().fingerprint();
+        let other_key = KeyPair::generate().unwrap().public_key_pem();
+        let for_another = authority.certify(&other_key, "Mini").unwrap();
+        let key = Authority::joining_key(&second.0).unwrap();
+        let fitting = authority.certify(&key, "Mini").unwrap();
+        let other_root = Authority::open(&second.0, "Mini").unwrap().root_pem();
+        let root = authority.root_pem();
+        for (root, intermediate) in [
+            (root.as_str(), for_another.as_str()),
+            (&other_root, &fitting),
+            ("no PEM", &fitting),
+            (&root, ""),
+        ] {
+            assert!(Authority::join(&second.0, root, intermediate).is_err());
+            let now = Authority::open(&second.0, "Mini").unwrap();
+            assert!(now.fingerprint() == before && !now.root_is_offline() && !now.is_joined());
+        }
+        assert!(authority.certify("no PEM", "Mini").is_err_and(|e| e.contains("invalid key")));
+        fs::remove_file(first.0.join(ROOT_KEY)).unwrap();
+        assert!(authority.certify(&key, "Mini").is_err_and(|e| e.contains("Put it back")), "root is offline");
     }
 
     #[test]

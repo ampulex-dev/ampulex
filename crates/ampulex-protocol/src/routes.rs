@@ -108,6 +108,8 @@ routes! {
     LeavePair Delete "/pair" private [Pair] ("") -> ("Empty") [] "End the pairing; both keep the settings that they have";
     AcceptPair Post "/pair/join" public ("PairJoin") -> ("PairJoined") [] "For the second instance: use the code";
     SyncPair Post "/pair/sync" private [Pair] ("PairSync") -> ("PairUpdate") [] "For the second instance: shared settings and pauses";
+    CertifyPair Post "/pair/certify" private [Pair] ("PairKey") -> ("PairCertified") [] "For the second instance: a certificate for its proxy";
+    SharePairCa Post "/pair/ca" private ("") -> ("Empty") [] "On the second instance: use the CA of the first";
     Tokens Get "/tokens" private ("") -> ("ApiToken[]") [] "API tokens";
     CreateToken Post "/tokens" private ("NewToken") -> ("CreatedToken") [] "Create an API token";
     DeleteToken Delete "/tokens/{id}" private ("") -> ("Empty") [] "Revoke an API token";
@@ -168,7 +170,7 @@ mod tests {
         let private = || ROUTES.iter().filter(|route| !route.public);
         let admitted = |scope| private().filter(|r| r.admits(scope)).map(|r| r.id).collect::<Vec<_>>();
         assert_eq!(admitted(TokenScope::Metrics), [RouteId::Metrics]);
-        assert_eq!(admitted(TokenScope::Pair), [RouteId::LeavePair, RouteId::SyncPair]);
+        assert_eq!(admitted(TokenScope::Pair), [RouteId::LeavePair, RouteId::SyncPair, RouteId::CertifyPair]);
         assert!(private().all(|route| route.admits(TokenScope::Full)), "a full token reaches every route");
     }
 }

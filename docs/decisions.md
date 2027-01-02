@@ -34,7 +34,11 @@ minimal OpenWrt build, configurable limits, and an enrollment page served by Amp
   catches up. The API refuses a change of a shared setting on the second instead of passing it on, so it is always clear
   where a setting lives. Defaults are left out of what is sent: two versions then agree until someone uses a new setting.
   The connection has its own certificate, chosen by server name on the port of the panel. It never changes, while the one of
-  the panel is replaced or can be turned off. No other port has to be opened, and no CA key leaves its machine.
+  the panel is replaced or can be turned off. No other port has to be opened, and no CA key leaves its machine: the first
+  instance signs an intermediate certificate for a key that the second made.
+- **Two proxies** are divided by the automatic proxy configuration, because browsers already go on to the next proxy in it.
+  A balancer in front would be one more machine that can fail. Sites are divided by name and not by connection, so that a
+  login does not change its address in the middle.
 - **A clock that is behind** does not stop encrypted upstreams or list downloads. Routers and small boards start with an old
   date after a power cut, and correcting it needs DNS. Authorities do not issue certificates for the future, so Ampulex checks
   a chain that is not valid yet at the time from which it is, and never at a time before this was written. Wrong names still

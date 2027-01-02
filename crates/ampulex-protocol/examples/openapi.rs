@@ -52,6 +52,8 @@ fn main() {
         PairJoined,
         PairSync,
         PairUpdate,
+        PairKey,
+        PairCertified,
         ApiToken,
         NewToken,
         CreatedToken,

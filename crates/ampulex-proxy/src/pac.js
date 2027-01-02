@@ -1,5 +1,6 @@
 // The automatic proxy configuration. Ahead of it the proxy defines `proxy`, the
-// answer for everything else, and the names of this network as keys of three
+// answer for everything else, `other`, the one for `share` percent of the sites
+// when two instances divide them, and the names of this network as keys of three
 // objects: `domains` (a name and all below it), `names` (that name alone) and
 // `parents` (all below a name, from `*.` records).
 function FindProxyForURL(url, host) {
@@ -23,5 +24,8 @@ function FindProxyForURL(url, host) {
     var parent = name.slice(dot + 1);
     if (has.call(domains, parent) || has.call(parents, parent)) return 'DIRECT';
   }
-  return proxy;
+  // A site always gets the same one, so that its connections stay together.
+  var hash = 0;
+  for (var at = 0; at < name.length; at++) hash = (hash * 31 + name.charCodeAt(at)) % 1000003;
+  return hash % 100 < share ? other : proxy;
 }

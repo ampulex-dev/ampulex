@@ -320,6 +320,10 @@ impl App {
         read(&self.document).config.clone()
     }
 
+    pub fn proxy(&self) -> &ProxyModule {
+        &self.proxy
+    }
+
     pub fn document(&self) -> Arc<Document> {
         read(&self.document)
     }
@@ -1213,6 +1217,15 @@ impl Backend for App {
         self.update_second(sync, self.pauses())
     }
 
+    async fn certify_pair(&self, key: PairKey) -> ApiResult<PairCertified> {
+        self.certify_second(key).await
+    }
+
+    async fn share_pair_ca(&self) -> ApiResult<()> {
+        let app = self.shared()?;
+        to_the_end(async move { app.use_ca_of_first().await }).await
+    }
+
     fn proxy(&self) -> ProxyStatus {
         self.proxy.status()
     }
@@ -1222,6 +1235,7 @@ impl Backend for App {
     }
 
     async fn rotate_ca(&self) -> ApiResult<()> {
+        self.check_rotation()?;
         self.proxy.rotate_ca().await.map_err(|e| ApiFailure::new(503, e))
     }
 
