@@ -31,7 +31,7 @@ The pictures are from 2027-01-01 and show a demo network. Replace those that a c
 | Devices | Who is on the network, and which policy applies? | |
 | DNS | Where does it listen, and whom does it ask? | Eight, from listening to names |
 | Proxy | Which connections are filtered or inspected? | Five. Hidden in builds without the proxy |
-| Settings | Who may open the panel, how much memory is used, what is kept? | Eight, from the panel to the file |
+| Settings | Who may open the panel, how much memory is used, what is kept? | Nine, from the panel to the file |
 
 - The order follows use: first what is looked at every day, last what is set once. Devices comes after Filters, because
   its policies are what devices use.
@@ -172,6 +172,11 @@ into effect is in the bar after the save.
 - A device says what its filtering level still needs, such as the proxy that is off or the certificate to install.
 - A name that the network knows for a client is in `--muted` beside its address, and never in its place: a device can
   claim any name. In the log, the open entry says "now called", because the address may have had another device then.
+
+### Two instances
+
+- On the second of two paired instances, cards with shared settings say where they are changed, with a link to the pairing.
+  Their fields are disabled but stay readable. Settings of the machine itself can be changed as always.
 
 ### Live data
 

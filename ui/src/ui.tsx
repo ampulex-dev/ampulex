@@ -2,9 +2,36 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { messageOf, whileVisible } from './api.ts';
 import { ago } from './format.ts';
+import { useStore } from './store.ts';
+
+/**
+ * Settings that two paired instances share. On the second one they are shown,
+ * and changed on the first.
+ */
+export function Shared({ children }: { children: ComponentChildren }) {
+  const first = useStore((s) => s.first);
+  return (
+    <fieldset class="shared" disabled={first !== null}>
+      {children}
+    </fieldset>
+  );
+}
+
+/** Says where settings are changed that are disabled here. */
+function SharedNote() {
+  const first = useStore((s) => s.first);
+  if (first === null) return null;
+  return (
+    <p class="help">
+      Changed on “{first}”, see <a href="#settings/pairing">Pairing</a>.
+    </p>
+  );
+}
 
 export function Card(props: {
   title: string;
+  /** What paired instances share: the content, or the actions too. */
+  shared?: 'content' | 'all';
   help?: ComponentChildren;
   actions?: ComponentChildren;
   /** The page and a name, such as `dns/routes`, which a link then leads to. */
@@ -17,10 +44,15 @@ export function Card(props: {
         <div>
           <h2>{props.title}</h2>
           {props.help && <p class="help">{props.help}</p>}
+          {props.shared && <SharedNote />}
         </div>
-        {props.actions && <div class="actions">{props.actions}</div>}
+        {props.actions && (
+          <div class="actions">
+            {props.shared === 'all' ? <Shared>{props.actions}</Shared> : props.actions}
+          </div>
+        )}
       </header>
-      {props.children}
+      {props.shared ? <Shared>{props.children}</Shared> : props.children}
     </section>
   );
 }

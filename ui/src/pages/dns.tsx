@@ -135,6 +135,7 @@ export function Dns() {
       <Card
         title="Cache"
         id="dns/cache"
+        shared="content"
         help={
           <>
             Its size is under <a href="#settings/limits">Settings</a>.
@@ -167,7 +168,7 @@ export function Dns() {
         <Toggle path="dns.cache.prefetch" label="Refresh popular names before they expire" />
       </Card>
 
-      <Card title="Names" id="dns/names">
+      <Card title="Names" id="dns/names" shared="all">
         <Toggle
           path="dns.keep_browsers_local"
           label="Keep Firefox on this server"
@@ -209,6 +210,7 @@ function Upstreams() {
     <Card
       title="Upstream servers"
       id="dns/upstreams"
+      shared="all"
       help="The first pool answers everything that no route covers. When a pool fails, its fallback takes over."
       actions={
         <button
@@ -273,7 +275,7 @@ function BlockedAnswers() {
       s.value<PolicyConfig[]>('policy').some((p) => p.block_mode === 'address'),
   );
   return (
-    <Card title="Blocked answers" id="dns/blocked">
+    <Card title="Blocked answers" id="dns/blocked" shared="all">
       <div class="grid">
         <Select path="dns.block.mode" label="Answer blocked names with" options={BLOCK_MODES} />
         <Num path="dns.block.ttl" label="Devices remember it for" unit="s" />
@@ -487,6 +489,7 @@ function Routes() {
     <Card
       title="Routes"
       id="dns/routes"
+      shared="all"
       help="Send some domains to another pool, for example names of your router or company."
       actions={
         <button
@@ -541,6 +544,7 @@ function Records() {
     <Card
       title="Local records"
       id="dns/records"
+      shared="all"
       help="Names of your own machines. *.apps.lan covers all subdomains. The value is an address or another name."
       actions={
         <button

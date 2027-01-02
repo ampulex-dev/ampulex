@@ -219,6 +219,7 @@ dependencies = [
  "ampulex-policy",
  "ampulex-protocol",
  "ampulex-proxy",
+ "aws-lc-rs",
  "base64",
  "bytes",
  "flate2",

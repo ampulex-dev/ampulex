@@ -39,6 +39,8 @@ class Store {
   saved: Config | null = null;
   draft: Config | null = null;
   defaults: Config | null = null;
+  /** The name of the paired instance that the shared settings come from. */
+  first: string | null = null;
   issues: ConfigIssue[] = [];
   error = '';
   /** The daemon refused the draft because the configuration moved on. */
@@ -81,6 +83,7 @@ class Store {
       this.resets++;
     }
     this.defaults = document.defaults ?? null;
+    this.first = document.first ?? null;
     this.revision = document.revision;
     this.issues = [];
     this.error = '';

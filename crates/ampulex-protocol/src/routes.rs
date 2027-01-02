@@ -102,6 +102,12 @@ routes! {
     ProxyCa Get "/proxy/ca" private ("") -> ("") [] "Root certificate in PEM format";
     RotateCa Post "/proxy/ca/rotate" private ("") -> ("Empty") [] "Replace the CA; devices must enroll again";
     ClearPassthrough Delete "/proxy/passthrough" private ("") -> ("Empty") [] "Try to inspect all hosts again";
+    Pair Get "/pair" private ("") -> ("PairStatus") [] "The instance that works together with this one";
+    PairCode Post "/pair/code" private ("") -> ("PairCode") [] "Let another instance take its settings from this one";
+    JoinPair Post "/pair" private ("PairRequest") -> ("PairStatus") [] "Take the settings of the instance that made the code";
+    LeavePair Delete "/pair" private [Pair] ("") -> ("Empty") [] "End the pairing; both keep the settings that they have";
+    AcceptPair Post "/pair/join" public ("PairJoin") -> ("PairJoined") [] "For the second instance: use the code";
+    SyncPair Post "/pair/sync" private [Pair] ("PairSync") -> ("PairUpdate") [] "For the second instance: shared settings and pauses";
     Tokens Get "/tokens" private ("") -> ("ApiToken[]") [] "API tokens";
     CreateToken Post "/tokens" private ("NewToken") -> ("CreatedToken") [] "Create an API token";
     DeleteToken Delete "/tokens/{id}" private ("") -> ("Empty") [] "Revoke an API token";
@@ -152,16 +158,17 @@ mod tests {
     }
 
     #[test]
-    fn only_login_routes_are_public() {
+    fn only_routes_with_a_proof_of_their_own_are_public() {
         let public: Vec<_> = ROUTES.iter().filter(|r| r.public).map(|r| r.path).collect();
-        assert_eq!(public, ["/info", "/setup", "/login"]);
+        assert_eq!(public, ["/info", "/setup", "/login", "/pair/join"]);
     }
 
     #[test]
-    fn a_metrics_token_reaches_one_private_route() {
+    fn limited_tokens_reach_only_their_private_routes() {
         let private = || ROUTES.iter().filter(|route| !route.public);
-        let admitted: Vec<_> = private().filter(|r| r.admits(TokenScope::Metrics)).map(|r| r.id).collect();
-        assert_eq!(admitted, [RouteId::Metrics]);
+        let admitted = |scope| private().filter(|r| r.admits(scope)).map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(admitted(TokenScope::Metrics), [RouteId::Metrics]);
+        assert_eq!(admitted(TokenScope::Pair), [RouteId::LeavePair, RouteId::SyncPair]);
         assert!(private().all(|route| route.admits(TokenScope::Full)), "a full token reaches every route");
     }
 }

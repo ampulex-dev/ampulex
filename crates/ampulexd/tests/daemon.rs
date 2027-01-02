@@ -1216,6 +1216,163 @@ fn starting_without_a_usable_dns_address_fails() {
     assert!(!output.status.success() && error.contains(&address.to_string()), "{error}");
 }
 
+/// A daemon with a name, so that messages can be told apart.
+fn named(upstream: &FakeUpstream, name: &str, extra: &str) -> Daemon {
+    Daemon::start(upstream, &format!("{extra}\n[server]\nname = \"{name}\"\n"))
+}
+
+/// Lets `second` take its settings from `first`.
+fn pair(first: &Daemon, second: &Daemon) -> Reply {
+    let code = first.api("POST", "/pair/code", None);
+    assert_eq!(code.status, 200, "{}", code.body);
+    second.api("POST", "/pair", Some(&json!({ "code": code.json()["code"] })))
+}
+
+fn change_config(daemon: &Daemon, change: impl Fn(&mut Value)) -> Reply {
+    let mut document = daemon.api("GET", "/config", None).json();
+    change(&mut document["config"]);
+    daemon.api("PUT", "/config", Some(&document))
+}
+
+#[test]
+fn a_second_instance_follows_the_first_and_works_without_it() {
+    let upstream = FakeUpstream::start();
+    let mut first = named(&upstream, "router", "");
+    let mut second = named(&upstream, "mini", "[limits]\ninflight = 777\n");
+    let own_rule = |c: &mut Value| c["filter"]["rules"] = json!(["||own.example^"]);
+    assert_eq!(change_config(&first, own_rule).status, 200);
+    let paired = pair(&first, &second);
+    assert_eq!(paired.status, 200, "{}", paired.body);
+    let paired = paired.json();
+    assert_eq!((&paired["role"], &paired["peer"]["hello"]["name"]), (&json!("second"), &json!("router")));
+    assert_eq!(paired["peer"].get("problem"), None, "{paired}");
+    assert_eq!(second.resolve("own.example"), "0.0.0.0", "settings arrive with the pairing");
+    let status = first.api("GET", "/pair", None).json();
+    assert_eq!((&status["role"], &status["peer"]["hello"]["name"]), (&json!("first"), &json!("mini")));
+
+    // What belongs to the machine stays, and only that can be changed there.
+    let document = second.api("GET", "/config", None).json();
+    assert_eq!(document["first"], "router");
+    assert_eq!(first.api("GET", "/config", None).json().get("first"), None);
+    let config = &document["config"];
+    assert_eq!((&config["server"]["name"], &config["limits"]["inflight"]), (&json!("mini"), &json!(777)));
+    assert!(second.config_text().contains("# keep this comment"), "{}", second.config_text());
+    let refused = change_config(&second, |c| c["filter"]["rules"] = json!([]));
+    assert!(refused.status == 403 && refused.body.contains("router"), "{}: {}", refused.status, refused.body);
+    let raw = second.api("GET", "/config/raw", None).json();
+    let text = raw["toml"].as_str().unwrap().replace("||own.example^", "||other.example^");
+    let edited = json!({ "revision": raw["revision"], "toml": text });
+    assert_eq!(second.api("PUT", "/config/raw", Some(&edited)).status, 403);
+    assert_eq!(change_config(&second, |c| c["limits"]["inflight"] = json!(778)).status, 200);
+
+    // Later changes and pauses follow within seconds.
+    let rules = |c: &mut Value| c["filter"]["rules"] = json!(["||later.example^"]);
+    assert_eq!(change_config(&first, rules).status, 200);
+    second.wait("a later change", |d| d.resolve("later.example") == "0.0.0.0");
+    let pause = |seconds: u64| json!({ "seconds": seconds });
+    let refused = second.api("POST", "/pause", Some(&pause(60)));
+    assert!(refused.status == 403 && refused.body.contains("router"), "{}", refused.body);
+    first.api("POST", "/pause", Some(&pause(60)));
+    second.wait("the pause", |d| d.resolve("later.example") == "192.0.2.1");
+    first.api("POST", "/pause", Some(&pause(0)));
+    second.wait("the end of the pause", |d| d.resolve("later.example") == "0.0.0.0");
+
+    // Somebody edits the file of the second. The first one corrects that.
+    let text = second.config_text().replace("||later.example^", "||edited.example^");
+    fs::write(second.directory.join("ampulex.toml"), text).unwrap();
+    assert_eq!(second.api("POST", "/config/reload", None).status, 200);
+    second.wait("the correction", |d| d.resolve("later.example") == "0.0.0.0");
+
+    // The second one starts and works while the first one is away.
+    first.kill();
+    second.kill();
+    let written = second.config_text();
+    second.start_again();
+    assert_eq!(second.resolve("later.example"), "0.0.0.0");
+    assert_eq!(second.api("POST", "/pause", Some(&pause(60))).status, 200, "nobody else decides now");
+    let has_warning = |d: &Daemon| {
+        let warnings = d.api("GET", "/status", None).json()["warnings"].to_string();
+        warnings.contains("router") && warnings.contains("does not answer")
+    };
+    second.wait("a warning about the first", has_warning);
+    first.start_again();
+    second
+        .wait("the first to come back", |d| d.api("GET", "/pair", None).json()["peer"]["reachable"] == true);
+    assert!(!has_warning(&second));
+    second.wait("the pause to end as on the first", |d| d.resolve("later.example") == "0.0.0.0");
+    assert_eq!(second.config_text(), written, "nothing changed, so nothing is written");
+
+    // Independent again, with the settings that it has.
+    assert_eq!(second.api("DELETE", "/pair", None).status, 200);
+    first.wait("the first to hear of it", |d| d.api("GET", "/pair", None).json()["role"] == "alone");
+    assert_eq!(second.api("GET", "/pair", None).json()["role"], "alone");
+    assert_eq!(second.resolve("later.example"), "0.0.0.0");
+    assert_eq!(change_config(&second, |c| c["filter"]["rules"] = json!([])).status, 200);
+}
+
+#[test]
+fn a_code_pairs_two_instances_once() {
+    let upstream = FakeUpstream::start();
+    let first = named(&upstream, "router", "");
+    let (mut second, third) = (named(&upstream, "mini", ""), named(&upstream, "other", ""));
+    let own = pair(&first, &first);
+    assert!(own.status == 422 && own.body.contains("this instance made it"), "{}", own.body);
+    let wrong = second.api("POST", "/pair", Some(&json!({ "code": "abc" })));
+    assert!(wrong.status == 422 && wrong.body.contains("invalid code"), "{}", wrong.body);
+
+    let code = first.api("POST", "/pair/code", None).json()["code"].clone();
+    let join = json!({ "code": code });
+    let hello = json!({ "name": "stranger", "version": "1", "panel": [], "dns": [] });
+    let guess = json!({ "secret": "AAAAAAAAAAAAAAAAAAAAAA==", "hello": hello });
+    assert_eq!(first.api("POST", "/pair/join", Some(&guess)).status, 403);
+    assert_eq!(second.api("POST", "/pair", Some(&join)).status, 200);
+    let used = third.api("POST", "/pair", Some(&join));
+    assert_eq!(used.status, 409, "{}", used.body);
+    for daemon in [&first, &second] {
+        let refused = daemon.api("POST", "/pair/code", None);
+        assert!(refused.status == 409 && refused.body.contains("paired with"), "{}", refused.body);
+    }
+    assert_eq!(first.api("GET", "/tokens", None).json()[0]["scope"], "pair");
+    let token = json!({ "name": "x", "scope": "pair" });
+    assert_eq!(first.api("POST", "/tokens", Some(&token)).status, 422);
+
+    // Ended on the first, the second one says so until somebody decides.
+    assert_eq!(first.api("DELETE", "/pair", None).status, 200);
+    second.wait("the refusal", |d| {
+        let problem = d.api("GET", "/pair", None).json()["peer"]["problem"].to_string();
+        problem.contains("does not know this instance")
+    });
+    assert_eq!(second.api("DELETE", "/pair", None).status, 200);
+    let used = third.api("POST", "/pair", Some(&join));
+    assert!(used.status == 403 && used.body.contains("invalid code"), "{}", used.body);
+}
+
+#[test]
+fn settings_that_do_not_work_on_the_second_instance_change_nothing_there() {
+    let upstream = FakeUpstream::start();
+    let first = named(&upstream, "router", "");
+    let mut second = named(&upstream, "mini", "");
+    assert_eq!(pair(&first, &second).status, 200);
+    let list = first.directory.join("only-here.txt");
+    fs::write(&list, "||only.example^\n").unwrap();
+    let changed = change_config(&first, |c| {
+        let list = json!({ "id": "only", "url": list, "enabled": true, "kind": "block" });
+        c["filter"]["list"].as_array_mut().unwrap().push(list);
+        c["filter"]["rules"] = json!(["||new.example^"]);
+    });
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    // On one machine, the file is missing for both.
+    fs::remove_file(&list).unwrap();
+    second.wait("the reason", |d| {
+        let pair = d.api("GET", "/pair", None).json();
+        pair["peer"]["problem"].as_str().is_some_and(|p| p.contains("only-here.txt"))
+            || d.resolve("new.example") == "0.0.0.0" && panic!("the file was still there: {pair}")
+    });
+    assert_eq!(second.resolve("new.example"), "192.0.2.1", "all settings or none");
+    let warnings = second.api("GET", "/status", None).json()["warnings"].to_string();
+    assert!(warnings.contains("does not have the current settings"), "{warnings}");
+}
+
 #[cfg(feature = "proxy")]
 mod proxy {
     use super::*;

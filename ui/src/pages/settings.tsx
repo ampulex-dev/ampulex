@@ -6,6 +6,7 @@ import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, parseBytes } from '../format.ts';
 import { isSaveShortcut } from '../lead.ts';
 import { LOG_MODES, TOKEN_SCOPES } from '../options.ts';
+import { Pairing } from '../pairing.tsx';
 import { store, usePolling, useStore } from '../store.ts';
 import { Action, Card, Copy, Empty, Sections } from '../ui.tsx';
 
@@ -17,6 +18,7 @@ const SECTIONS: [id: string, label: string][] = [
   ['settings/authorities', 'Authorities'],
   ['settings/password', 'Password'],
   ['settings/tokens', 'API tokens'],
+  ['settings/pairing', 'Pairing'],
   ['settings/file', 'File'],
 ];
 
@@ -64,7 +66,7 @@ export function Settings() {
 
       <Limits />
 
-      <Card title="Privacy" id="settings/privacy">
+      <Card title="Privacy" id="settings/privacy" shared="all">
         <div class="grid">
           <Select
             path="log.queries"
@@ -102,6 +104,7 @@ export function Settings() {
       <Card
         title="DNS rebinding"
         id="settings/rebinding"
+        shared="all"
         help="A web page can use a public name that leads to a private address to reach your router and other devices."
       >
         <Toggle
@@ -136,6 +139,7 @@ export function Settings() {
 
       <Password />
       <Tokens />
+      <Pairing />
       <Raw />
     </>
   );

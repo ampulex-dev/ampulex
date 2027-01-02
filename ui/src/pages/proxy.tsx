@@ -5,7 +5,7 @@ import { Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, isLoopback, number } from '../format.ts';
 import { usePolling, useStore } from '../store.ts';
-import { Action, Ago, Badge, Card, Empty, Sections } from '../ui.tsx';
+import { Action, Ago, Badge, Card, Empty, Sections, Shared } from '../ui.tsx';
 import { LEVELS } from './devices.tsx';
 
 /** As other devices reach it, when this browser has such an address too. */
@@ -68,12 +68,14 @@ export function ProxyPage({ capabilities }: PageProps) {
         <Bind path="proxy.bind" label="Accept proxy connections on" />
         <div class="grid">
           <Num path="proxy.port" label="Port" min={1} max={65535} />
-          <Select
-            path="proxy.default_level"
-            label="Devices without their own level"
-            options={LEVELS.slice(0, 2)}
-            help="Inspection is chosen for each device under Devices."
-          />
+          <Shared>
+            <Select
+              path="proxy.default_level"
+              label="Devices without their own level"
+              options={LEVELS.slice(0, 2)}
+              help="Inspection is chosen for each device under Devices."
+            />
+          </Shared>
           <Num path="proxy.max_connections" label="Most connections at once" min={16} />
           <Select
             path="proxy.over_limit"
@@ -91,23 +93,25 @@ export function ProxyPage({ capabilities }: PageProps) {
         id="proxy/inspection"
         help="Only for devices with the level “Inspect HTTPS” that trust this server’s CA."
       >
-        <Toggle
-          path="proxy.cosmetics"
-          label="Hide page elements"
-          help="Applies the cosmetic rules of your lists."
-        />
-        <Toggle
-          path="proxy.scriptlets"
-          label="Run scriptlets"
-          help={`Small scripts that rules add to pages. ${data?.running ? `${data.scriptlets} are available.` : ''}`}
-        />
-        <Toggle
-          path="proxy.default_exclusions"
-          label="Never inspect banks, health, government and update services"
-        />
-        <div class="halves">
-          <Lines path="proxy.exclude" label="Never inspect" placeholder="intranet.example.com" />
-        </div>
+        <Shared>
+          <Toggle
+            path="proxy.cosmetics"
+            label="Hide page elements"
+            help="Applies the cosmetic rules of your lists."
+          />
+          <Toggle
+            path="proxy.scriptlets"
+            label="Run scriptlets"
+            help={`Small scripts that rules add to pages. ${data?.running ? `${data.scriptlets} are available.` : ''}`}
+          />
+          <Toggle
+            path="proxy.default_exclusions"
+            label="Never inspect banks, health, government and update services"
+          />
+          <div class="halves">
+            <Lines path="proxy.exclude" label="Never inspect" placeholder="intranet.example.com" />
+          </div>
+        </Shared>
         <div class="grid">
           <Size
             path="proxy.body_buffer"

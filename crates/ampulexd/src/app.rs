@@ -9,6 +9,7 @@ use crate::{
     lists::Lists,
     metrics::{self, Snapshot},
     names::{self, Names},
+    pair::Pairing,
     proxy::{self, Launcher, ProxyModule},
     services::{self, Services, Unbound},
 };
@@ -111,6 +112,7 @@ pub struct App {
     names: Arc<Names>,
     proxy: Arc<ProxyModule>,
     pub auth: Arc<Auth>,
+    pub pairing: Pairing,
     panel: OnceLock<Arc<Panel<App>>>,
     slots: Arc<TcpSlots>,
     /// Wakes the periodic work that rests while its feature is off.
@@ -227,6 +229,7 @@ impl From<ConfigError> for ApiFailure {
             ConfigError::Parse(error) => Self::new(422, error),
             ConfigError::Invalid(issues) => Self::invalid_config(issues),
             ConfigError::Conflict(_) => Self::new(409, error.to_string()),
+            ConfigError::FromFirst(_) => Self::new(403, error.to_string()),
             ConfigError::Io(_) => Self::new(500, error.to_string()),
         }
     }
@@ -280,6 +283,7 @@ impl App {
             names: Arc::default(),
             proxy,
             auth: Arc::new(auth),
+            pairing: Pairing::open(&paths.data),
             panel: OnceLock::new(),
             slots: Arc::default(),
             configured: Notify::new(),
@@ -316,6 +320,16 @@ impl App {
         read(&self.document).config.clone()
     }
 
+    pub fn document(&self) -> Arc<Document> {
+        read(&self.document)
+    }
+
+    /// The services that listen, with their addresses.
+    pub fn listening(&self) -> Vec<(String, SocketAddr)> {
+        let listeners = read(&self.listeners).into_iter().filter(|listener| listener.error.is_none());
+        listeners.filter_map(|listener| Some((listener.service, listener.address.parse().ok()?))).collect()
+    }
+
     /// Like [`access`](Self::access), but a certificate that cannot be used
     /// does not keep DNS from starting.
     fn access_or_fallback(&self, config: &Config) -> Result<(Access, Certificate), String> {
@@ -330,6 +344,16 @@ impl App {
         })
     }
 
+    /// [`access`], where a paired instance gets the certificate that it knows.
+    fn access_rules(
+        &self,
+        config: &Config,
+        acceptor: Option<TlsAcceptor>,
+        addresses: &[InterfaceAddress],
+    ) -> Access {
+        access(config, self.pairing.identity.acceptor(acceptor), addresses)
+    }
+
     fn access(&self, config: &Config) -> Result<(Access, Certificate), String> {
         let panel = &config.panel;
         let (acceptor, written) = match panel.tls {
@@ -341,7 +365,7 @@ impl App {
             }
         };
         let addresses = interfaces::addresses().unwrap_or_default();
-        Ok((access(config, acceptor.clone(), &addresses), Certificate { acceptor, written }))
+        Ok((self.access_rules(config, acceptor.clone(), &addresses), Certificate { acceptor, written }))
     }
 
     /// Like [`access`](Self::access), but while the settings name the same
@@ -360,7 +384,7 @@ impl App {
                 return Err(error);
             }
             let addresses = interfaces::addresses().unwrap_or_default();
-            Ok((access(config, kept.acceptor.clone(), &addresses), kept, Some(error)))
+            Ok((self.access_rules(config, kept.acceptor.clone(), &addresses), kept, Some(error)))
         })
     }
 
@@ -485,7 +509,7 @@ impl App {
     /// Applies a document to the running modules. On failure, the previous
     /// configuration is running again when this returns. A client that closes
     /// its connection meanwhile does not leave half of the change behind.
-    async fn apply(
+    pub async fn apply(
         self: &Arc<Self>,
         change: impl FnOnce(&Document) -> Result<Document, ConfigError> + Send + 'static,
         save: bool,
@@ -695,7 +719,8 @@ impl App {
                     && let Some(panel) = app.panel.get()
                     && let Ok(addresses) = interfaces::addresses()
                 {
-                    panel.set_access(access(&config, read(&app.certificate).acceptor, &addresses));
+                    let acceptor = read(&app.certificate).acceptor;
+                    panel.set_access(app.access_rules(&config, acceptor, &addresses));
                 }
             }
         });
@@ -729,6 +754,7 @@ impl App {
             }
         });
 
+        tokio::spawn(self.clone().follow_first());
         tokio::spawn(self.journal.clone().write_disk_log(FLUSH_INTERVAL));
         // DNS answers meanwhile.
         let journal = self.journal.clone();
@@ -834,6 +860,7 @@ impl App {
         warnings.extend(self.proxy.warnings(config));
         warnings.extend(read(&self.ignored_rules).iter().cloned());
         warnings.extend(self.journal.disk_problem());
+        warnings.extend(self.pairing_warnings(self.started.elapsed()));
         let limits = &config.limits;
         let total = limits.dns_cache.bytes() + limits.lists.bytes() + limits.log_memory.bytes();
         // Part of the limits is already in use and counted as unavailable.
@@ -996,6 +1023,7 @@ impl Backend for App {
             revision: document.revision(),
             config: Config::clone(&document.config),
             defaults: Some(Config::default()),
+            first: self.pairing.first_name(),
         }
     }
 
@@ -1005,21 +1033,26 @@ impl Backend for App {
     }
 
     async fn put_config(&self, new: ConfigDocument) -> ApiResult<Applied> {
+        let first = self.pairing.first_name();
         let change = move |old: &Document| {
             if new.revision != old.revision() {
                 return Err(ConfigError::Conflict(config_file::STALE));
             }
+            Pairing::check_change(first.as_deref(), &old.config, &new.config)?;
             old.with_config(new.config)
         };
         self.shared()?.apply(change, true).await
     }
 
     async fn put_raw_config(&self, raw: RawConfig) -> ApiResult<Applied> {
+        let first = self.pairing.first_name();
         let change = move |old: &Document| {
             if raw.revision != old.revision() {
                 return Err(ConfigError::Conflict(config_file::STALE));
             }
-            Document::parse(raw.toml)
+            let new = Document::parse(raw.toml)?;
+            Pairing::check_change(first.as_deref(), &old.config, &new.config)?;
+            Ok(new)
         };
         self.shared()?.apply(change, true).await
     }
@@ -1136,6 +1169,7 @@ impl Backend for App {
     }
 
     fn pause(&self, PauseRequest { seconds, device }: PauseRequest) -> ApiResult<()> {
+        self.check_pause()?;
         let Some(id) = device else {
             self.resolver.pause(seconds);
             return Ok(());
@@ -1150,6 +1184,33 @@ impl Backend for App {
 
     fn flush_cache(&self) {
         self.resolver.flush_cache();
+    }
+
+    fn pair_status(&self) -> PairStatus {
+        self.pairing_status()
+    }
+
+    async fn pair_code(&self, host: Option<SocketAddr>) -> ApiResult<PairCode> {
+        self.make_pair_code(host).await
+    }
+
+    async fn join_pair(&self, request: PairRequest) -> ApiResult<PairStatus> {
+        let app = self.shared()?;
+        to_the_end(async move { app.join_first(request).await }).await
+    }
+
+    async fn leave_pair(&self) -> ApiResult<()> {
+        let app = self.shared()?;
+        to_the_end(async move { app.end_pairing().await }).await
+    }
+
+    async fn accept_pair(&self, join: PairJoin) -> ApiResult<PairJoined> {
+        let app = self.shared()?;
+        to_the_end(async move { app.accept_second(join).await }).await
+    }
+
+    fn sync_pair(&self, sync: PairSync) -> PairUpdate {
+        self.update_second(sync, self.pauses())
     }
 
     fn proxy(&self) -> ProxyStatus {

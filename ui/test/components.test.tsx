@@ -15,6 +15,7 @@ import { dnsServer, Overview } from '../src/pages/overview.tsx';
 import { ProxyPage } from '../src/pages/proxy.tsx';
 import { Queries } from '../src/pages/queries.tsx';
 import { Settings } from '../src/pages/settings.tsx';
+import { hostOf, Pairing } from '../src/pairing.tsx';
 import { panelAddress, setPath, store, usePolling } from '../src/store.ts';
 import { Action, Ago, Copy, Meter, sectionAt, sectionAtEnd } from '../src/ui.tsx';
 import {
@@ -90,6 +91,7 @@ beforeEach(() => {
     moved: null,
     file: null,
     last: null,
+    first: null,
   });
 });
 
@@ -2304,5 +2306,102 @@ describe('work that is not needed', () => {
     expect(page.root.textContent).toContain('Blocking is on');
     await settle(10_000);
     expect(page.daemon.requests.filter((r) => r.includes('/status'))).toHaveLength(1);
+  });
+});
+
+describe('pairing', () => {
+  const peer = (over = {}) => ({
+    hello: {
+      name: 'router',
+      version: '1.2.3',
+      panel: ['10.0.0.1:8053'],
+      dns: ['10.0.0.1:53', '[fd00::1]:53'],
+    },
+    reachable: true,
+    ...over,
+  });
+
+  test('a code is shown here or entered from the other instance', async () => {
+    page.daemon.on('GET /pair', () => ({ role: 'alone' }));
+    page.daemon.on('POST /pair/code', () => ({ code: 'the-code', seconds: 600 }));
+    const sent: unknown[] = [];
+    page.daemon.on('POST /pair', (body) => {
+      sent.push(body);
+      return { role: 'second', peer: peer() };
+    });
+    page.daemon.on('GET /config', () => ({ ...document_(config(), 'r2'), first: 'router' }));
+    await show(page, <Pairing />);
+    await click(button(page.root, 'Show a code'));
+    await settle();
+    expect(find(page.root, '[role=status]').textContent).toContain('the-code');
+    await type(input(), ' other-code ');
+    confirms(page, false);
+    await click(button(page.root, 'Pair'));
+    expect(sent).toEqual([]);
+    confirms(page, true);
+    await click(button(page.root, 'Pair'));
+    await settle();
+    expect(sent).toEqual([{ code: ' other-code ' }]);
+    expect(store.first).toBe('router');
+  });
+
+  test('the other instance is shown with its state, and the pairing can end', async () => {
+    let answer: object = { role: 'second', peer: peer() };
+    page.daemon.on('GET /pair', () => answer);
+    page.daemon.on('DELETE /pair', () => {
+      answer = { role: 'alone' };
+      return {};
+    });
+    page.daemon.on('GET /config', () => document_(config(), 'r2'));
+    store.first = 'router';
+    await show(page, <Pairing />);
+    await settle();
+    expect(find(page.root, '.badge').textContent).toContain('Connected');
+    expect(find(page.root, 'a').getAttribute('href')).toBe('http://10.0.0.1:8053/');
+    expect(page.root.textContent).toContain('10.0.0.1, fd00::1');
+    confirms(page, true);
+    await click(button(page.root, 'End the pairing'));
+    await settle();
+    expect(button(page.root, 'Show a code')).toBeDefined();
+    expect(store.first).toBeNull();
+  });
+
+  test('a problem and an absence are told apart', async () => {
+    for (const [over, badge, kind] of [
+      [{ problem: 'a list is missing' }, 'Connected', 'warning'],
+      [{ reachable: false, seen_seconds: 300 }, 'No answer', 'bad'],
+    ] as const) {
+      page.daemon.on('GET /pair', () => ({ role: 'first', peer: peer(over) }));
+      await show(page, <Pairing key={badge} />);
+      await settle();
+      expect(find(page.root, `.badge.${kind}`).textContent).toContain(badge);
+      expect(page.root.textContent?.includes('last answer')).toBe(kind === 'bad');
+    }
+  });
+
+  test('the second instance shows shared settings without letting anyone change them', async () => {
+    emptySettings();
+    page.daemon.empty('/lists', '/devices', '/pause', '/upstreams', '/pair');
+    const isDisabled = (label: string) =>
+      control(label).closest('fieldset.shared')?.hasAttribute('disabled') ?? false;
+    for (const [first, expected] of [
+      ['router', true],
+      [null, false],
+    ] as const) {
+      store.first = first;
+      await show(page, <Filters key={String(first)} />);
+      expect(isDisabled('Rules')).toBe(expected);
+      expect(page.root.textContent?.includes('Changed on “router”')).toBe(expected);
+      expect(button(page.root, 'Update all now').closest('fieldset')).toBe(null);
+      expect(button(page.root, 'Add policy').closest('fieldset')?.hasAttribute('disabled')).toBe(expected);
+      await show(page, <Dns key={String(first)} />);
+      expect(isDisabled('Names that never leave this network')).toBe(expected);
+      // What belongs to this machine can be changed.
+      expect(isDisabled('Port')).toBe(false);
+    }
+  });
+
+  test('addresses are shown as routers want them', () => {
+    expect(['10.0.0.1:53', '[fd00::1]:53'].map(hostOf)).toEqual(['10.0.0.1', 'fd00::1']);
   });
 });

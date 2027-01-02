@@ -1,0 +1,702 @@
+//! Two instances that work together. Settings are changed on the first one. The
+//! second one asks it every few seconds, takes them into its own configuration
+//! file and so works on without it.
+
+mod code;
+mod fit;
+mod identity;
+mod link;
+
+use crate::{
+    app::App,
+    config_file::{ConfigError, Document},
+};
+use ampulex_api::{ApiFailure, ApiResult, auth};
+use ampulex_platform::{files, interfaces, lock};
+use ampulex_protocol::{
+    Config,
+    api::{
+        DevicePause, Empty, PairCode, PairHello, PairJoin, PairJoined, PairPeer, PairRequest, PairRole,
+        PairStatus, PairSync, PairUpdate, Pauses, TokenScope,
+    },
+    net::{InterfaceAddress, is_private},
+};
+use base64::{Engine, prelude::BASE64_STANDARD};
+use code::Code;
+use hyper::Method;
+pub use identity::Identity;
+use link::{CallError, Caller, Link};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::Notify;
+
+const LINK: &str = "pair.json";
+/// The configuration of the second instance from before it was the second.
+const BEFORE: &str = "before-pairing.toml";
+/// How often the second instance asks the first. A pause takes this long to arrive.
+const INTERVAL: Duration = Duration::from_secs(3);
+/// After this long without a word, the other instance counts as away.
+const AWAY_AFTER: Duration = Duration::from_secs(12);
+/// How long a code can be used.
+const CODE_LIFETIME: Duration = Duration::from_secs(600);
+/// Settings that could not be used are tried again after this long.
+const RETRY: Duration = Duration::from_secs(60);
+/// The seconds by which a pause may differ on both instances.
+const PAUSE_TOLERANCE: u64 = 2;
+
+struct Offer {
+    secret: String,
+    expires: Instant,
+}
+
+impl Offer {
+    /// Nobody guesses 128 bits, so wrong ones need no count.
+    fn fits(&self, secret: &str, now: Instant) -> bool {
+        self.expires > now && auth::same(&self.secret, secret)
+    }
+}
+
+/// What the first instance knows of the second. That there is one is in the
+/// credentials, as a token with the scope `pair`.
+#[derive(Default)]
+struct FirstSide {
+    offer: Option<Offer>,
+    peer: Option<(PairHello, Instant)>,
+}
+
+/// What happened to the last settings of the first instance.
+#[derive(Clone)]
+struct Taken {
+    /// Their revision there.
+    revision: String,
+    /// The revision of the shared settings here after that. Once it is another
+    /// one, somebody has edited the file.
+    own: String,
+    /// When to try again, if they could not be used.
+    retry: Option<Instant>,
+}
+
+impl Taken {
+    /// Whether the first instance has to send its settings only if they changed.
+    fn is_current(&self, own: &str, now: Instant) -> bool {
+        self.own == own && self.retry.is_none_or(|retry| retry > now)
+    }
+}
+
+struct SecondSide {
+    link: Link,
+    hello: Option<PairHello>,
+    seen: Option<Instant>,
+    /// Why the first instance does not answer.
+    away: Option<String>,
+    /// Why its settings are not in use.
+    problem: Option<String>,
+    taken: Option<Taken>,
+}
+
+impl SecondSide {
+    fn new(link: Link) -> Self {
+        Self { link, hello: None, seen: None, away: None, problem: None, taken: None }
+    }
+}
+
+/// The settings that both instances share, as the first one sends them.
+struct Shared {
+    text: String,
+    revision: String,
+}
+
+pub struct Pairing {
+    data: PathBuf,
+    pub identity: Arc<Identity>,
+    first: Mutex<FirstSide>,
+    second: Mutex<Option<SecondSide>>,
+    caller: tokio::sync::Mutex<Caller>,
+    /// Wakes the second instance's loop after a pairing began or ended.
+    changed: Notify,
+    shared: Mutex<Option<(Arc<Document>, Arc<Shared>)>>,
+}
+
+fn is_recent(seen: Option<Instant>) -> bool {
+    seen.is_some_and(|seen| seen.elapsed() < AWAY_AFTER)
+}
+
+impl Pairing {
+    pub fn open(data: &Path) -> Self {
+        let path = data.join(LINK);
+        let link = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
+        let link = link.unwrap_or_else(|error| {
+            eprintln!("ampulexd: cannot read {}: {error}; pair the instances again", path.display());
+            None
+        });
+        Self {
+            data: data.to_owned(),
+            identity: Identity::open(data),
+            first: Mutex::default(),
+            second: Mutex::new(link.map(SecondSide::new)),
+            caller: tokio::sync::Mutex::default(),
+            changed: Notify::new(),
+            shared: Mutex::default(),
+        }
+    }
+
+    fn link(&self) -> Option<Link> {
+        lock(&self.second).as_ref().map(|side| side.link.clone())
+    }
+
+    /// The name of the first instance, if this is the second one.
+    pub fn first_name(&self) -> Option<String> {
+        lock(&self.second).as_ref().map(|side| side.link.name.clone())
+    }
+
+    /// Changes what is known of the first instance, unless the pairing that
+    /// `token` belongs to is over by now.
+    fn note<T>(&self, token: &str, change: impl FnOnce(&mut SecondSide) -> T) -> Option<T> {
+        lock(&self.second).as_mut().filter(|side| side.link.token == token).map(change)
+    }
+
+    fn save(&self, link: &Link) -> Result<(), String> {
+        let path = self.data.join(LINK);
+        let bytes = serde_json::to_vec(link).map_err(|e| e.to_string())?;
+        files::write_private(&path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    /// What both instances share in `document`, without the defaults: another
+    /// version may not know a setting, which matters only if someone uses it.
+    fn shared(&self, document: &Arc<Document>) -> Result<Arc<Shared>, ConfigError> {
+        let mut last = lock(&self.shared);
+        if let Some((of, shared)) = &*last
+            && Arc::ptr_eq(of, document)
+        {
+            return Ok(shared.clone());
+        }
+        let minimal = Document::parse(String::new())?.with_config(document.config.shared_part())?;
+        let shared = Arc::new(Shared { revision: minimal.revision(), text: minimal.text });
+        *last = Some((document.clone(), shared.clone()));
+        Ok(shared)
+    }
+
+    /// Refuses a change of shared settings on the second instance.
+    pub fn check_change(first: Option<&str>, old: &Config, new: &Config) -> Result<(), ConfigError> {
+        match first {
+            Some(first) if old.shared_part() != new.shared_part() => {
+                Err(ConfigError::FromFirst(first.to_owned()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Where another machine can reach these listeners, IPv4 first.
+fn reachable(listening: &[SocketAddr], own: &[InterfaceAddress]) -> Vec<SocketAddr> {
+    let mut found: Vec<SocketAddr> = Vec::new();
+    for listener in listening {
+        let is_same = |a: &&InterfaceAddress| a.up && a.address.is_ipv4() == listener.is_ipv4();
+        if listener.ip().is_unspecified() {
+            found.extend(own.iter().filter(is_same).map(|a| SocketAddr::new(a.address, listener.port())));
+        } else {
+            found.push(SocketAddr::new(listener.ip(), listener.port()));
+        }
+    }
+    let is_usable = |ip: IpAddr| {
+        let is_link_local = match ip {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        };
+        is_private(ip) && !is_link_local
+    };
+    found.retain(|address| is_usable(address.ip()));
+    // Both can be on one machine, but another one has no use for this.
+    if found.iter().any(|address| !address.ip().is_loopback()) {
+        found.retain(|address| !address.ip().is_loopback());
+    }
+    found.sort_by_key(SocketAddr::is_ipv6);
+    let mut known = std::collections::HashSet::new();
+    found.retain(|address| known.insert(*address));
+    found
+}
+
+/// Whether a pause with so many seconds left is not the same one. The answer
+/// with them was on its way for a moment.
+fn differs(here: u64, there: u64) -> bool {
+    (here == 0) != (there == 0) || here.abs_diff(there) > PAUSE_TOLERANCE
+}
+
+/// The devices whose pause has to change, with its new time.
+fn device_pauses<'a>(here: &'a [(String, u64)], there: &'a [DevicePause]) -> Vec<(&'a str, u64)> {
+    let is_over = |(id, _): &&(String, u64)| !there.iter().any(|pause| pause.device == *id);
+    let ended = here.iter().filter(is_over).map(|(id, _)| (id.as_str(), 0));
+    let seconds = |id: &str| here.iter().find(|(other, _)| other == id).map_or(0, |(_, seconds)| *seconds);
+    let changed = there.iter().filter(|pause| differs(seconds(&pause.device), pause.seconds));
+    ended.chain(changed.map(|pause| (pause.device.as_str(), pause.seconds))).collect()
+}
+
+fn random_secret() -> Result<[u8; 16], ApiFailure> {
+    let mut secret = [0; 16];
+    aws_lc_rs::rand::fill(&mut secret).map_err(|_| ApiFailure::new(500, "no random numbers available"))?;
+    Ok(secret)
+}
+
+/// Runs work that waits for the disk outside the async threads.
+async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| ApiFailure::new(500, e.to_string()))
+}
+
+fn failed(error: impl ToString) -> ApiFailure {
+    ApiFailure::new(500, error.to_string())
+}
+
+impl App {
+    fn hello(&self) -> PairHello {
+        let own = interfaces::addresses().unwrap_or_default();
+        let listeners = self.listening();
+        let of = |service: &str| {
+            let listening: Vec<_> =
+                listeners.iter().filter(|(name, _)| name == service).map(|(_, address)| *address).collect();
+            reachable(&listening, &own).iter().map(ToString::to_string).collect()
+        };
+        PairHello {
+            name: self.settings().server.name.clone(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            panel: of("Panel"),
+            dns: of("DNS (UDP)"),
+        }
+    }
+
+    fn is_first(&self) -> bool {
+        self.auth.has_scope(TokenScope::Pair)
+    }
+
+    fn must_be_alone(&self) -> ApiResult<()> {
+        let name = self.pairing.first_name().or_else(|| self.is_first().then(|| self.second_name()));
+        match name {
+            Some(name) => Err(ApiFailure::new(
+                409,
+                format!("this instance is paired with {name:?} already; end that pairing first"),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The name of the second instance, as it was when they were paired if it
+    /// has not asked since.
+    fn second_name(&self) -> String {
+        let known = lock(&self.pairing.first).peer.as_ref().map(|(hello, _)| hello.name.clone());
+        let token = || self.auth.tokens().into_iter().find(|token| token.scope == Some(TokenScope::Pair));
+        known.or_else(|| Some(token()?.name)).unwrap_or_default()
+    }
+
+    pub fn pairing_status(&self) -> PairStatus {
+        if let Some(side) = &*lock(&self.pairing.second) {
+            let named = || PairHello { name: side.link.name.clone(), ..PairHello::default() };
+            let reachable = is_recent(side.seen);
+            let away = side.away.clone().filter(|_| !reachable);
+            return PairStatus {
+                role: PairRole::Second,
+                peer: Some(PairPeer {
+                    hello: side.hello.clone().unwrap_or_else(named),
+                    reachable,
+                    seen_seconds: side.seen.map(|seen| seen.elapsed().as_secs()),
+                    problem: side.problem.clone().or(away),
+                }),
+            };
+        }
+        if !self.is_first() {
+            return PairStatus::default();
+        }
+        let (hello, seen) = match lock(&self.pairing.first).peer.clone() {
+            Some((hello, seen)) => (Some(hello), Some(seen)),
+            None => (None, None),
+        };
+        let hello = hello.unwrap_or_else(|| PairHello { name: self.second_name(), ..PairHello::default() });
+        let peer = PairPeer {
+            hello,
+            reachable: is_recent(seen),
+            seen_seconds: seen.map(|seen| seen.elapsed().as_secs()),
+            problem: None,
+        };
+        PairStatus { role: PairRole::First, peer: Some(peer) }
+    }
+
+    pub fn pairing_warnings(&self, uptime: Duration) -> Vec<String> {
+        let PairStatus { role, peer: Some(peer) } = self.pairing_status() else { return Vec::new() };
+        let name = &peer.hello.name;
+        let mut warnings = Vec::new();
+        if let Some(problem) = &peer.problem
+            && peer.reachable
+        {
+            warnings.push(format!("This instance does not have the current settings of {name:?}: {problem}"));
+        }
+        // The other one gets the time that a restart takes.
+        if !peer.reachable && uptime > AWAY_AFTER {
+            let meaning = match role {
+                PairRole::Second => "This one goes on with the last settings",
+                _ => "Only this one answers now",
+            };
+            warnings.push(format!("The paired instance {name:?} does not answer. {meaning}"));
+        }
+        warnings
+    }
+
+    pub async fn make_pair_code(&self, host: Option<SocketAddr>) -> ApiResult<PairCode> {
+        self.must_be_alone()?;
+        let mut addresses: Vec<SocketAddr> =
+            self.hello().panel.iter().filter_map(|address| address.parse().ok()).collect();
+        // In a container, only the browser knows an address that works.
+        if let Some(host) = host.filter(|host| !host.ip().is_loopback() && !addresses.contains(host)) {
+            addresses.insert(0, host);
+        }
+        if addresses.is_empty() {
+            let error = "the other instance cannot reach this one | expected: a panel that listens on an \
+                         address of the local network, see panel.bind";
+            return Err(ApiFailure::new(409, error));
+        }
+        addresses.truncate(code::MAX_ADDRESSES);
+        let identity = self.pairing.identity.clone();
+        let fingerprint = off_thread(move || identity.fingerprint()).await?.map_err(failed)?;
+        let secret = random_secret()?;
+        let offer = Offer { secret: BASE64_STANDARD.encode(secret), expires: Instant::now() + CODE_LIFETIME };
+        lock(&self.pairing.first).offer = Some(offer);
+        let code = Code { secret, fingerprint, addresses }.encode();
+        Ok(PairCode { code, seconds: CODE_LIFETIME.as_secs() })
+    }
+
+    /// On the first instance, when the second one has the code.
+    pub async fn accept_second(&self, join: PairJoin) -> ApiResult<PairJoined> {
+        self.must_be_alone()?;
+        {
+            let mut first = lock(&self.pairing.first);
+            if !first.offer.as_ref().is_some_and(|offer| offer.fits(&join.secret, Instant::now())) {
+                let error =
+                    "invalid code: it is used or too old | expected: the last code that this instance showed";
+                return Err(ApiFailure::new(403, error));
+            }
+            first.offer = None;
+        }
+        let (auth, name) = (self.auth.clone(), join.hello.name.clone());
+        let created = off_thread(move || auth.create_token(&name, TokenScope::Pair)).await?;
+        let created = created.map_err(failed)?;
+        let created = created.ok_or_else(|| ApiFailure::new(409, "too many API tokens; delete one first"))?;
+        lock(&self.pairing.first).peer = Some((join.hello, Instant::now()));
+        Ok(PairJoined { token: created.token })
+    }
+
+    /// On the first instance, every few seconds.
+    pub fn update_second(&self, sync: PairSync, pauses: Pauses) -> PairUpdate {
+        let shared = self.pairing.shared(&self.document());
+        lock(&self.pairing.first).peer = Some((sync.hello, Instant::now()));
+        let (revision, settings) = match shared {
+            Ok(shared) if sync.revision.as_ref() == Some(&shared.revision) => (shared.revision.clone(), None),
+            Ok(shared) => (shared.revision.clone(), Some(shared.text.clone())),
+            Err(error) => {
+                eprintln!("ampulexd: cannot send the settings to the paired instance: {error}");
+                (sync.revision.unwrap_or_default(), None)
+            }
+        };
+        PairUpdate { hello: self.hello(), revision, settings, pauses }
+    }
+
+    /// Makes this the second instance.
+    pub async fn join_first(self: &Arc<Self>, request: PairRequest) -> ApiResult<PairStatus> {
+        self.must_be_alone()?;
+        let code = Code::decode(&request.code).map_err(|e| ApiFailure::new(422, e))?;
+        let hello = self.hello();
+        let own = hello.panel.iter().filter_map(|address| address.parse().ok());
+        if own.into_iter().any(|address: SocketAddr| code.addresses.contains(&address)) {
+            let error = "invalid code: this instance made it | expected: the code of the other one";
+            return Err(ApiFailure::new(422, error));
+        }
+        let join = PairJoin { secret: BASE64_STANDARD.encode(code.secret), hello };
+        let mut caller = self.pairing.caller.lock().await;
+        let server = (&code.addresses[..], code.fingerprint);
+        let joined = caller.call::<PairJoined>(server, None, (Method::POST, "/pair/join"), &join).await;
+        let joined = joined.map_err(|error| match error {
+            CallError::Away(error) => {
+                let hint = "Both have to be on the same network, and panel.allow of the other one has to \
+                            admit this one";
+                ApiFailure::new(502, format!("cannot reach the other instance: {error}. {hint}"))
+            }
+            CallError::Refused(status, error) => {
+                ApiFailure::new(status, format!("the other instance refused: {error}"))
+            }
+        })?;
+        drop(caller);
+        let link = Link {
+            name: "the first instance".into(),
+            addresses: code.addresses,
+            fingerprint: code.fingerprint,
+            token: joined.token,
+        };
+        let (app, saved) = (self.clone(), link.clone());
+        let text = self.document().text.clone();
+        let written = off_thread(move || {
+            let before = app.pairing.data.join(BEFORE);
+            files::write_private(&before, text.as_bytes())
+                .map_err(|e| format!("cannot write {}: {e}", before.display()))?;
+            app.pairing.save(&saved)
+        });
+        written.await?.map_err(failed)?;
+        *lock(&self.pairing.second) = Some(SecondSide::new(link));
+        self.sync_with_first().await;
+        self.pairing.changed.notify_waiters();
+        Ok(self.pairing_status())
+    }
+
+    /// Ends the pairing on this instance, and on the first one if this is the
+    /// second. Settings stay as they are.
+    pub async fn end_pairing(self: &Arc<Self>) -> ApiResult<()> {
+        if let Some(link) = self.pairing.link() {
+            let path = self.pairing.data.join(LINK);
+            match off_thread(move || std::fs::remove_file(path)).await? {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
+                _ => {}
+            }
+            *lock(&self.pairing.second) = None;
+            self.pairing.changed.notify_waiters();
+            let app = self.clone();
+            // It may be away, which is a good reason to end the pairing.
+            tokio::spawn(async move {
+                let mut caller = app.pairing.caller.lock().await;
+                let server = (&link.addresses[..], link.fingerprint);
+                let call = (Method::DELETE, "/pair");
+                let _ = caller.call::<Empty>(server, Some(&link.token), call, &Empty {}).await;
+                *caller = Caller::default();
+            });
+            return Ok(());
+        }
+        let auth = self.auth.clone();
+        off_thread(move || auth.delete_scope(TokenScope::Pair)).await?.map_err(failed)?;
+        *lock(&self.pairing.first) = FirstSide::default();
+        Ok(())
+    }
+
+    /// Runs until the process ends, and rests while this is not the second instance.
+    pub async fn follow_first(self: Arc<Self>) {
+        loop {
+            // Before the look, so that no change in between is missed.
+            let changed = self.pairing.changed.notified();
+            if self.pairing.link().is_none() {
+                changed.await;
+                continue;
+            }
+            self.sync_with_first().await;
+            tokio::select! {
+                () = tokio::time::sleep(INTERVAL) => {}
+                () = changed => {}
+            }
+        }
+    }
+
+    async fn sync_with_first(self: &Arc<Self>) {
+        let mut caller = self.pairing.caller.lock().await;
+        let Some(link) = self.pairing.link() else { return };
+        let own = self.pairing.shared(&self.document()).map(|shared| shared.revision.clone());
+        let taken = self.pairing.note(&link.token, |side| side.taken.clone()).flatten();
+        let is_current = |taken: &Taken| own.as_ref().is_ok_and(|own| taken.is_current(own, Instant::now()));
+        let revision = taken.filter(is_current).map(|taken| taken.revision);
+        let sync = PairSync { hello: self.hello(), revision };
+        let server = (&link.addresses[..], link.fingerprint);
+        let call = (Method::POST, "/pair/sync");
+        let update = match caller.call::<PairUpdate>(server, Some(&link.token), call, &sync).await {
+            Ok(update) => update,
+            Err(error) => {
+                self.pairing.note(&link.token, |side| match error {
+                    CallError::Away(error) => side.away = Some(error),
+                    CallError::Refused(401, _) => {
+                        side.seen = Some(Instant::now());
+                        side.problem = Some(
+                            "it does not know this instance any more. Pair both again, or end the pairing \
+                             here"
+                                .into(),
+                        );
+                        side.taken = None;
+                    }
+                    CallError::Refused(_, error) => {
+                        side.seen = Some(Instant::now());
+                        side.problem = Some(error);
+                    }
+                });
+                return;
+            }
+        };
+        let first = caller.address().map(|address| address.ip());
+        drop(caller);
+        let PairUpdate { hello, revision, settings, pauses } = update;
+        let addresses: Vec<SocketAddr> = hello.panel.iter().filter_map(|a| a.parse().ok()).collect();
+        let result = match settings {
+            Some(text) => Some(self.take_settings(&text, first, &link.token).await),
+            None => None,
+        };
+        let own = self.pairing.shared(&self.document()).map(|shared| shared.revision.clone());
+        let changed = self.pairing.note(&link.token, |side| {
+            if let Some(result) = result {
+                let retry = result.is_err().then(|| Instant::now() + RETRY);
+                side.taken = own.ok().map(|own| Taken { revision, own, retry });
+                side.problem = result.err();
+            }
+            let is_changed = side.link.update(&hello.name, &addresses);
+            (side.hello, side.seen, side.away) = (Some(hello), Some(Instant::now()), None);
+            is_changed.then(|| side.link.clone())
+        });
+        let Some(changed) = changed else { return };
+        self.mirror(&pauses);
+        if let Some(link) = changed {
+            let app = self.clone();
+            let saved = tokio::task::spawn_blocking(move || app.pairing.save(&link)).await;
+            if let Ok(Err(error)) = saved {
+                eprintln!("ampulexd: {error}");
+            }
+        }
+    }
+
+    /// Uses the settings of the first instance, all of them or none.
+    async fn take_settings(
+        self: &Arc<Self>,
+        text: &str,
+        first: Option<IpAddr>,
+        token: &str,
+    ) -> Result<(), String> {
+        let shared: Config = toml::from_str(text).map_err(|e| {
+            format!("this version cannot read them: {}. Update the older of the two", e.message())
+        })?;
+        let shared = match first {
+            Some(first) => fit::fit(shared, first, cfg!(feature = "quic")),
+            None => shared,
+        };
+        for list in shared.filter.list.iter().filter(|list| list.enabled) {
+            let is_file = !list.url.starts_with("https://") && !list.url.starts_with("http://");
+            if is_file && !Path::new(&list.url).exists() {
+                return Err(format!("the list {:?} is a file that is missing here: {}", list.id, list.url));
+            }
+        }
+        let is_over = || self.pairing.note(token, |_| ()).is_none();
+        let current = self.settings();
+        if is_over() || shared.clone().with_local_part(&current) == *current {
+            return Ok(());
+        }
+        let change = move |old: &Document| old.with_config(shared.with_local_part(&old.config));
+        self.apply(change, true).await.map(drop).map_err(|error| {
+            let issues = error.body.issues.iter().map(|issue| format!("{}: {}", issue.path, issue.message));
+            let issues: Vec<_> = issues.collect();
+            if issues.is_empty() { error.body.error } else { issues.join("; ") }
+        })
+    }
+
+    /// Pauses blocking here as it is paused on the first instance.
+    fn mirror(&self, wanted: &Pauses) {
+        if differs(self.resolver.paused_seconds(), wanted.seconds) {
+            self.resolver.pause(wanted.seconds);
+        }
+        for (id, seconds) in device_pauses(&self.resolver.paused_devices(), &wanted.devices) {
+            self.resolver.pause_device(id, seconds);
+        }
+    }
+
+    /// Refuses a pause on the second instance, which the first one would end
+    /// seconds later. While that is away, this one decides.
+    pub fn check_pause(&self) -> ApiResult<()> {
+        match &*lock(&self.pairing.second) {
+            Some(side) if is_recent(side.seen) => {
+                Err(ApiFailure::new(403, format!("pause on {:?}, which decides for both", side.link.name)))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn own(address: &str, up: bool) -> InterfaceAddress {
+        InterfaceAddress {
+            interface: "eth0".into(),
+            address: address.parse().unwrap(),
+            prefix: 24,
+            index: 1,
+            up,
+        }
+    }
+
+    #[test]
+    fn others_get_only_addresses_that_they_can_reach() {
+        let all = [
+            own("127.0.0.1", true),
+            own("::1", true),
+            own("fd00::5", true),
+            own("fe80::5", true),
+            own("192.168.1.5", true),
+            own("10.0.0.5", false),
+            own("203.0.113.5", true),
+        ];
+        let found = |listening: &[&str]| {
+            let listening: Vec<SocketAddr> = listening.iter().map(|a| a.parse().unwrap()).collect();
+            reachable(&listening, &all).iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(found(&["[::]:8053", "0.0.0.0:8053"]), ["192.168.1.5:8053", "[fd00::5]:8053"]);
+        assert_eq!(found(&["127.0.0.1:53", "192.168.1.5:53", "192.168.1.5:53"]), ["192.168.1.5:53"]);
+        assert_eq!(found(&["[fe80::5]:53", "203.0.113.5:53"]), [""; 0]);
+        assert_eq!(found(&["127.0.0.1:53"]), ["127.0.0.1:53"], "two instances on one machine");
+    }
+
+    #[test]
+    fn a_pause_is_the_same_one_with_about_the_same_time_left() {
+        for (here, there, expected) in [
+            (0, 0, false),
+            (300, 300, false),
+            (298, 300, false),
+            (297, 300, true),
+            (0, 1, true),
+            (1, 0, true),
+        ] {
+            assert_eq!(differs(here, there), expected, "{here} s here, {there} s there");
+        }
+        let here = [("tv", 60), ("tablet", 300), ("phone", 60)].map(|(id, seconds)| (id.to_owned(), seconds));
+        let there = [("tablet", 299), ("phone", 600), ("desk", 30)]
+            .map(|(device, seconds)| DevicePause { device: device.into(), seconds });
+        assert_eq!(device_pauses(&here, &there), [("tv", 0), ("phone", 600), ("desk", 30)]);
+    }
+
+    #[test]
+    fn a_code_ends_and_refused_settings_are_tried_again() {
+        let (now, later) = (Instant::now(), Instant::now() + RETRY);
+        let offer = Offer { secret: "secret".into(), expires: later };
+        assert!(offer.fits("secret", now));
+        assert!(!offer.fits("another", now));
+        assert!(!offer.fits("secret", later), "a code that is too old");
+
+        let taken = |retry| Taken { revision: "r1".into(), own: "own".into(), retry };
+        assert!(taken(None).is_current("own", now));
+        assert!(!taken(None).is_current("edited", now), "after an edit of the file");
+        assert!(taken(Some(later)).is_current("own", now));
+        assert!(!taken(Some(now)).is_current("own", later), "after the time to try again");
+    }
+
+    #[test]
+    fn only_the_second_instance_refuses_changes_and_only_of_shared_settings() {
+        let old = Config::default();
+        let (mut shared, mut local) = (old.clone(), old.clone());
+        shared.filter.rules.push("||ads.example^".into());
+        local.panel.session_hours += 1;
+        for (first, new, is_refused) in [
+            (None, &shared, false),
+            (Some("router"), &local, false),
+            (Some("router"), &old, false),
+            (Some("router"), &shared, true),
+        ] {
+            let result = Pairing::check_change(first, &old, new);
+            assert_eq!(result.is_err(), is_refused, "{first:?}: {result:?}");
+            let error = result.err().map(|e| e.to_string()).unwrap_or_default();
+            assert_eq!(error.contains("router"), is_refused, "{error}");
+        }
+    }
+}

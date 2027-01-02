@@ -106,6 +106,8 @@ export interface Config {
 export interface ConfigDocument {
   config: Config;
   defaults?: Config | null;
+  /** Name of the paired instance that the shared settings come from. Only there can they be changed. */
+  first?: string | null;
   /** Changes with every edit; send it back to avoid overwriting someone else's. */
   revision: string;
 }
@@ -333,6 +335,74 @@ export interface NewToken {
 export type Outcome = "forwarded" | "cached" | "stale" | "local" | "blocked" | "failed" | "refused" | "passed" | "inspected";
 
 export type OverLimit = "passthrough" | "refuse";
+
+/** What the first instance shows and the second one gets. */
+export interface PairCode {
+  code: string;
+  /** How long it can be used. */
+  seconds: number;
+}
+
+/** What paired instances tell each other about themselves. */
+export interface PairHello {
+  /** The same for DNS. */
+  dns: string[];
+  name: string;
+  /** Where its panel listens, as address and port. */
+  panel: string[];
+  version: string;
+}
+
+export interface PairJoin {
+  hello: PairHello;
+  /** From the code, in base64. */
+  secret: string;
+}
+
+export interface PairJoined {
+  /** An API token with the scope `pair`. */
+  token: string;
+}
+
+/** The other instance. */
+export interface PairPeer {
+  hello: PairHello;
+  /** Why the second instance does not have the settings of the first. */
+  problem?: string | null;
+  /** Whether it was there a moment ago. */
+  reachable: boolean;
+  /** Seconds since then. Absent if not since the start. */
+  seen_seconds?: number | null;
+}
+
+export interface PairRequest {
+  /** The code that the first instance shows. */
+  code: string;
+}
+
+/** Settings are changed on the first instance, and the second one takes them. */
+export type PairRole = "alone" | "first" | "second";
+
+/** Whether this instance works together with another one. */
+export interface PairStatus {
+  peer?: PairPeer | null;
+  role: PairRole;
+}
+
+export interface PairSync {
+  hello: PairHello;
+  /** That of the shared settings in use, if they came from the first instance. */
+  revision?: string | null;
+}
+
+export interface PairUpdate {
+  hello: PairHello;
+  pauses: Pauses;
+  /** Of the shared settings. */
+  revision: string;
+  /** The configuration in TOML, if it has another revision. What belongs to the first instance alone is left at its defaults. */
+  settings?: string | null;
+}
 
 export interface PanelConfig {
   allow: string[];
@@ -587,7 +657,7 @@ export type Strategy = "hedged" | "strict" | "weighted" | "parallel" | "sticky";
 export type TlsMode = "auto" | "required" | "off";
 
 /** What an API token may do. */
-export type TokenScope = "full" | "metrics";
+export type TokenScope = "full" | "metrics" | "pair";
 
 export interface TransparentConfig {
   enabled: boolean;

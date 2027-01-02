@@ -142,6 +142,7 @@ export function Filters() {
       <Card
         title="Your rules"
         id="filters/rules"
+        shared="all"
         help={
           <>
             One per line. <code>example.com</code> or <code>||example.com^</code> blocks a domain and its
@@ -197,6 +198,7 @@ function Lists() {
     <Card
       title="Lists"
       id="filters/lists"
+      shared="content"
       help="Lists update in the background. A failed or damaged download never replaces a working version."
       actions={
         <Action
@@ -373,6 +375,7 @@ function Policies() {
     <Card
       title="Policies"
       id="filters/policies"
+      shared="all"
       help="A policy decides what a device may reach. Devices without one use “default”, which applies every list until you change it here."
       actions={
         <button type="button" onClick={() => adding(add)}>
