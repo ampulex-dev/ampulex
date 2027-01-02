@@ -139,6 +139,7 @@ port = 8443
 [pair]
 prefer = "auto"
 other_share = 0
+dhcp = true
 ```
 
 ## Where to listen
@@ -377,6 +378,14 @@ takes the port. For the same in Ampulex, set `rebind_protection = true` below `[
 
 A firmware upgrade with `sysupgrade` that keeps settings also keeps `/etc/ampulex`, with the password, API tokens and
 certificate. Lists and logs are not kept.
+
+With a [second instance](#two-instances) on another machine, the router uses both without more commands. Where dnsmasq sends
+its queries to Ampulex, it also gets the other one as a server. Where Ampulex has port 53, a `dhcp_option` with `6,0.0.0.0`
+becomes `6,0.0.0.0,` and the address of the other one, in networks that this address is in. Other entries stay as they
+are. The other instance has to answer DNS on port 53 of an IPv4 address. This changes `/etc/config/dhcp` and restarts
+dnsmasq when the address changes, and is undone at the end of the pairing, by `dhcp = false` below `[pair]`, and when the
+package is removed. While you have changes of these settings that are not saved, it waits. Devices learn of the second
+server when they renew their address.
 
 ### Going back
 
@@ -650,7 +659,8 @@ one on the router and one on a small server, keeps it working. Pair them, so tha
 1. On the instance where you want to change settings, choose **Settings → Pairing → Show a code**, or run `ampulex pair code`.
 2. On the other one, enter the code there, or run `ampulex pair <code>`. Its filters, policies, devices and DNS settings are
    replaced. `before-pairing.toml` in its data directory has the configuration from before.
-3. In the DHCP settings of your router, give devices the addresses of both as DNS servers.
+3. In the DHCP settings of your router, give devices the addresses of both as DNS servers. If one of the two is the
+   [OpenWrt package](#openwrt) on the router, it does this itself.
 
 Devices use either server as they like, and go to the other one when it does not answer. So do not enter a public server as
 the second one: devices would use it at any time, and nothing would be filtered then.

@@ -354,6 +354,8 @@ export interface PairCode {
 
 /** How two paired instances divide their work. */
 export interface PairConfig {
+  /** On OpenWrt, the DHCP server of the router names both DNS servers. */
+  dhcp: boolean;
   /** Percent of the sites that go through the other proxy all the same. */
   other_share: number;
   /** Which proxy devices use while both work. */

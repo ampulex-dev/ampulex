@@ -82,12 +82,20 @@ define Build/Compile
 endef
 
 define Package/ampulex/install
-	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/init.d $(1)/etc/ampulex $(1)/lib/upgrade/keep.d
+	$(INSTALL_DIR) $(1)/usr/bin $(1)/usr/lib/ampulex $(1)/etc/init.d $(1)/etc/ampulex $(1)/lib/upgrade/keep.d
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/ampulexd $(1)/usr/bin/
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/ampulex $(1)/usr/bin/
+	$(INSTALL_BIN) ./files/pair-dhcp $(1)/usr/lib/ampulex/pair-dhcp
 	$(INSTALL_BIN) ./files/ampulexd.init $(1)/etc/init.d/ampulexd
 	$(INSTALL_CONF) ./files/ampulex.toml $(1)/etc/ampulex/ampulex.toml
 	$(INSTALL_DATA) ./files/ampulex.keep $(1)/lib/upgrade/keep.d/ampulex
+endef
+
+# Without the package, nobody would take the paired instance out of DHCP.
+define Package/ampulex/prerm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || /usr/lib/ampulex/pair-dhcp undo
+exit 0
 endef
 
 define Package/ampulex-panel/install

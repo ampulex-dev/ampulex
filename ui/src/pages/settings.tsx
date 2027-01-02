@@ -156,6 +156,11 @@ export function Settings() {
             help="More than 0 divides the work between both."
           />
         </div>
+        <Toggle
+          path="pair.dhcp"
+          label="On an OpenWrt router, name both DNS servers over DHCP"
+          help="For the instance from the OpenWrt package. Other routers need both addresses by hand."
+        />
       </Pairing>
       <Raw />
     </>
