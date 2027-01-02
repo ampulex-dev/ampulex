@@ -123,28 +123,55 @@ pairs_with() { # <address, or nothing> <what dnsmasq is to be told>
     done
     dnsmasq_was_told
 }
-follow() { docker exec -d "$container" "$helper" /tmp/pair-dns; }
+follow() { docker exec -d -e PAIR_DHCP_TEST=1 "$container" "$helper" /tmp/pair-dns; }
 inside "$(commands 1)"
 check "dnsmasq sends its queries to Ampulex" "server=127.0.0.1#5354" \
     "$(dnsmasq_was_told | tr ' ' '\n' | grep '^server=')"
 follow
 check "dnsmasq also asks the paired instance" yes "$(pairs_with 192.168.1.20 server=192.168.1.20)"
-inside "killall pair-dhcp; $helper undo"
+# As in the guide, which does not stop the helper.
 inside "$(commands 3)"
+without_pair() { # Waits until the helper has taken back what it added.
+    for _ in $(seq 1 30); do
+        inside 'uci show dhcp | grep -q ampulex_pair' || return 0
+        sleep 1
+    done
+}
+without_pair
+inside 'killall pair-dhcp'
 check "going back restores dnsmasq" "$settings | $told" "$(inside 'uci show dhcp') | $(dnsmasq_was_told)"
 inside "$(commands 2)"
 check "on port 54, dnsmasq still names the router as DNS server" "dhcp-option=lan,6,0.0.0.0 port=54" \
     "$(dnsmasq_was_told | tr ' ' '\n' | grep -e '^port=' -e ',6,' | tr '\n' ' ' | sed 's/ $//')"
+before=$(inside 'uci show dhcp')
 follow
 check "DHCP names both instances" yes "$(pairs_with 192.168.1.20 dhcp-option=lan,6,0.0.0.0,192.168.1.20)"
 check "the address of the other one can change" yes \
     "$(pairs_with 192.168.1.21 dhcp-option=lan,6,0.0.0.0,192.168.1.21)"
 check "devices of another network do not get an address that they cannot reach" yes \
     "$(pairs_with 192.168.9.20 dhcp-option=lan,6,0.0.0.0)"
-inside 'echo "1.2.3.4;reboot" > /tmp/pair-dns; sleep 12'
-check "nothing but an address gets through" 192.168.9.20 "$(inside 'cat /etc/ampulex/pair-dhcp')"
 check "DHCP names both again" yes "$(pairs_with 192.168.1.20 dhcp-option=lan,6,0.0.0.0,192.168.1.20)"
+both=$(inside 'uci show dhcp')
+router=$(inside 'uci get network.lan.ipaddr | cut -d/ -f1')
+for wrong in '1.2.3.4;reboot' 999.999.999.999 192.168.1.256 192.168.1 192.168.1.20.1 127.0.0.1 8.8.8.8 "$router"; do
+    inside "echo '$wrong' > /tmp/pair-dns; sleep 3"
+    check "$wrong changes nothing" "$both" "$(inside 'uci show dhcp')"
+done
+inside 'uci set dhcp.lan.leasetime=1h; echo 192.168.1.21 > /tmp/pair-dns; sleep 3; uci revert dhcp
+    echo 192.168.1.20 > /tmp/pair-dns'
+check "it waits while somebody changes these settings" "$both" "$(inside 'uci show dhcp')"
 check "after the pairing, DHCP names the router alone" yes "$(pairs_with '' dhcp-option=lan,6,0.0.0.0)"
+check "and everything is as before" "$before" "$(inside 'uci show dhcp')"
+# Somebody has the other one as a server already.
+inside 'uci add_list dhcp.@dnsmasq[0].server=192.168.1.20; uci add_list dhcp.@dnsmasq[0].server=127.0.0.1#5354
+    uci commit dhcp'
+own=$(inside 'uci show dhcp')
+check "the address is there once more" yes "$(pairs_with 192.168.1.20 dhcp-option=lan,6,0.0.0.0,192.168.1.20)"
+check "and goes again" yes "$(pairs_with '' dhcp-option=lan,6,0.0.0.0)"
+check "what somebody entered themselves stays" "$own" "$(inside 'uci show dhcp')"
+inside 'uci del_list dhcp.@dnsmasq[0].server=192.168.1.20; uci del_list dhcp.@dnsmasq[0].server=127.0.0.1#5354
+    uci commit dhcp'
+check "DHCP names both before the end" yes "$(pairs_with 192.168.1.20 dhcp-option=lan,6,0.0.0.0,192.168.1.20)"
 inside 'killall pair-dhcp'
 inside "$(commands 4)"
 check "going back from port 53 restores dnsmasq" "$settings | $told" "$(inside 'uci show dhcp') | $(dnsmasq_was_told)"

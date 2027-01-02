@@ -21,6 +21,7 @@ start_service() {
 	# ampulexd is not.
 	procd_open_instance dhcp
 	procd_set_param command /usr/lib/ampulex/pair-dhcp /etc/ampulex/data/pair-dns
+	procd_set_param env AMPULEX_BUILD="$(md5sum < /usr/lib/ampulex/pair-dhcp)"
 	procd_set_param respawn 3600 5 0
 	procd_set_param stderr 1
 	procd_close_instance

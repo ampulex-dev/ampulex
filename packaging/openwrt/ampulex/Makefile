@@ -94,7 +94,7 @@ endef
 # Without the package, nobody would take the paired instance out of DHCP.
 define Package/ampulex/prerm
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || /usr/lib/ampulex/pair-dhcp undo
+[ -n "$${IPKG_INSTROOT}" ] || [ "$${PKG_UPGRADE}" = 1 ] || /usr/lib/ampulex/pair-dhcp undo
 exit 0
 endef
 
