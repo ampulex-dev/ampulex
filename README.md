@@ -97,7 +97,8 @@ The installers take the directory with the programs: `sudo packaging/systemd/ins
 
 `cargo build --release -p ampulexd --no-default-features` leaves out the proxy, the panel, QUIC and DNS over HTTPS.
 With `AWS_LC_SYS_NO_JITTER_ENTROPY=1` in the environment, as in the OpenWrt package, that build also starts with a tenth of
-the CPU time, see "Randomness" in the [design decisions](docs/decisions.md).
+the CPU time, see "Randomness" in the [design decisions](docs/decisions.md). `CARGO_PROFILE_RELEASE_OPT_LEVEL=z`, which
+OpenWrt sets for all packages, makes the program a third smaller.
 
 ## Documentation
 
