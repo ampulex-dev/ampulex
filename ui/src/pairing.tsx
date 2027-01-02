@@ -106,7 +106,7 @@ function Peer({ peer, isSecond, reload }: { peer: PairPeer; isSecond: boolean; r
       </p>
       {dns.length > 0 && (
         <p class="help">
-          Give devices both DNS servers, in the DHCP settings of your router: this one and{' '}
+          Devices need both DNS servers, from the DHCP settings of your router: this one and{' '}
           <code>{dns.join(', ')}</code>.
         </p>
       )}

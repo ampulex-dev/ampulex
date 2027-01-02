@@ -65,12 +65,13 @@ config_types! {
 
     /// How two paired instances divide their work.
     #[serde(default)]
-    #[derive(Default)]
     pub struct PairConfig {
         /// Which proxy devices use while both work.
         pub prefer: Preferred,
         /// Percent of the sites that go through the other proxy all the same.
         pub other_share: u8,
+        /// On OpenWrt, the DHCP server of the router names both DNS servers.
+        pub dhcp: bool,
     }
 
     #[serde(default)]
@@ -477,6 +478,12 @@ fn enabled() -> bool {
 }
 fn strings<const N: usize>(items: [&str; N]) -> Vec<String> {
     items.map(str::to_owned).to_vec()
+}
+
+impl Default for PairConfig {
+    fn default() -> Self {
+        Self { prefer: Preferred::Auto, other_share: 0, dhcp: true }
+    }
 }
 
 impl Default for ServerConfig {

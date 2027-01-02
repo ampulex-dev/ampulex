@@ -1,0 +1,85 @@
+#!/bin/sh
+# Tells devices of the DNS server of the paired instance, so that they have one
+# while this one restarts. Runs as root beside ampulexd, which has no right to
+# change the settings of dnsmasq and writes the address of the other instance
+# into a file.
+#
+#   pair-dhcp <file>   follow the file
+#   pair-dhcp undo     take back what this script added
+. /lib/functions.sh
+. /lib/functions/network.sh
+set -f
+
+OWN='127.0.0.1#5354'
+# The address that is in the settings of dnsmasq because of this script.
+STATE=/etc/ampulex/pair-dhcp
+
+# The file comes from a process without rights, so nothing else gets through.
+is_address() {
+	case $1 in
+		*[!0-9.]* | *.*.*.*.* | *..*) return 1 ;;
+		[1-9]*.*.*.*[0-9]) return 0 ;;
+	esac
+	return 1
+}
+
+# Devices of a guest network may not reach an address in another one.
+is_in_network() { # <address> <interface>
+	local subnet
+	network_get_subnet subnet "$2" || return 1
+	[ "$(ipcalc.sh "$subnet" | grep ^NETWORK=)" = "$(ipcalc.sh "$1/${subnet#*/}" | grep ^NETWORK=)" ]
+}
+
+replace() { # <section> <option> <old entry> <new entry>
+	[ -z "$3" ] || uci -q del_list "dhcp.$1.$2=$3"
+	[ -z "$4" ] || uci add_list "dhcp.$1.$2=$4"
+	CHANGED=1
+}
+
+# Where dnsmasq answers devices and asks Ampulex, it gets a second server to ask.
+change_server() { # <section> <old address> <new address>
+	local servers
+	config_get servers "$1" server
+	case " $servers " in *" $OWN "*) ;; *) return 0 ;; esac
+	[ -z "$2" ] || replace "$1" server "$2" ''
+	[ -z "$3" ] || replace "$1" server '' "$3"
+}
+
+# Where Ampulex answers devices, DHCP names a second server.
+change_option() { # <section> <old address> <new address>
+	local option options interface new='6,0.0.0.0'
+	config_get options "$1" dhcp_option
+	config_get interface "$1" interface
+	[ -z "$3" ] || ! is_in_network "$3" "$interface" || new="$new,$3"
+	for option in $options; do
+		case $option in
+			"$new") ;;
+			'6,0.0.0.0' | "6,0.0.0.0,$2") replace "$1" dhcp_option "$option" "$new" ;;
+		esac
+	done
+}
+
+change() { # <new address, or nothing>
+	local old=
+	[ ! -s "$STATE" ] || read -r old < "$STATE"
+	[ "$old" != "$1" ] || return 0
+	# Somebody is changing these settings, and a commit would include that.
+	[ -z "$(uci -q changes dhcp)" ] || return 1
+	CHANGED=
+	config_load dhcp
+	config_foreach change_server dnsmasq "$old" "$1"
+	config_foreach change_option dhcp "$old" "$1"
+	[ -z "$CHANGED" ] || uci commit dhcp
+	if [ -n "$1" ]; then echo "$1" > "$STATE"; else rm -f "$STATE"; fi
+	[ -z "$CHANGED" ] || /etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+[ "$1" != undo ] || { change ''; exit; }
+
+while :; do
+	address=
+	[ ! -s "$1" ] || read -r address < "$1"
+	# Without the file, the pairing is over.
+	if [ -z "$address" ] || is_address "$address"; then change "$address"; fi
+	sleep 10
+done

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the OpenWrt service in an OpenWrt container: boot, upgrade, new
-# settings, crash, stop, what a firmware upgrade keeps and the dnsmasq commands
-# of the guide. Needs Docker.
+# settings, crash, stop, what a firmware upgrade keeps, the dnsmasq commands of
+# the guide and the second DNS server of a pair. Needs Docker.
 #
 #   packaging/openwrt/test-service.sh <static ampulexd for this processor> <panel archive>
 set -eu
@@ -25,10 +25,12 @@ container=$(docker run -d --privileged "$system" sleep infinity)
 docker cp -q "$ampulexd" "$container:/usr/bin/ampulexd"
 docker cp -q "$files/ampulexd.init" "$container:/etc/init.d/ampulexd"
 docker cp -q "$files" "$container:/etc/ampulex"
+docker exec "$container" mkdir -p /usr/lib/ampulex
+docker cp -q "$files/pair-dhcp" "$container:/usr/lib/ampulex/pair-dhcp"
 docker cp -q "$files/ampulex.keep" "$container:/lib/upgrade/keep.d/ampulex"
 inside() { docker exec "$container" sh -c "$1"; }
 # What the package manager does at installation.
-inside 'chmod 755 /etc/init.d/ampulexd /usr/bin/ampulexd; chown -R root:root /etc/ampulex
+inside 'chmod 755 /etc/init.d/ampulexd /usr/bin/ampulexd /usr/lib/ampulex/pair-dhcp; chown -R root:root /etc/ampulex
 echo "ampulex:x:953:953:ampulex:/var/run/ampulex:/bin/false" >> /etc/passwd; echo "ampulex:x:953:" >> /etc/group
 mkdir -p /tmp/lock; /etc/init.d/ampulexd enable; rm -rf /tmp/*'
 # A boot needs init as the first process, so the prepared system starts again.
@@ -111,14 +113,39 @@ dnsmasq_was_told() {
 inside 'uci set dhcp.lan.force=1; uci commit dhcp'
 settings=$(inside 'uci show dhcp')
 told=$(dnsmasq_was_told)
+# The address of a paired instance, as ampulexd writes it, and what dnsmasq does then.
+helper=/usr/lib/ampulex/pair-dhcp
+pairs_with() { # <address, or nothing> <what dnsmasq is to be told>
+    if [ -n "$1" ]; then inside "echo '$1' > /tmp/pair-dns"; else inside 'rm -f /tmp/pair-dns'; fi
+    for _ in $(seq 1 60); do
+        case " $(dnsmasq_was_told)" in *" $2 "*) echo yes; return ;; esac
+        sleep 0.5
+    done
+    dnsmasq_was_told
+}
+follow() { docker exec -d "$container" "$helper" /tmp/pair-dns; }
 inside "$(commands 1)"
 check "dnsmasq sends its queries to Ampulex" "server=127.0.0.1#5354" \
     "$(dnsmasq_was_told | tr ' ' '\n' | grep '^server=')"
+follow
+check "dnsmasq also asks the paired instance" yes "$(pairs_with 192.168.1.20 server=192.168.1.20)"
+inside "killall pair-dhcp; $helper undo"
 inside "$(commands 3)"
 check "going back restores dnsmasq" "$settings | $told" "$(inside 'uci show dhcp') | $(dnsmasq_was_told)"
 inside "$(commands 2)"
 check "on port 54, dnsmasq still names the router as DNS server" "dhcp-option=lan,6,0.0.0.0 port=54" \
     "$(dnsmasq_was_told | tr ' ' '\n' | grep -e '^port=' -e ',6,' | tr '\n' ' ' | sed 's/ $//')"
+follow
+check "DHCP names both instances" yes "$(pairs_with 192.168.1.20 dhcp-option=lan,6,0.0.0.0,192.168.1.20)"
+check "the address of the other one can change" yes \
+    "$(pairs_with 192.168.1.21 dhcp-option=lan,6,0.0.0.0,192.168.1.21)"
+check "devices of another network do not get an address that they cannot reach" yes \
+    "$(pairs_with 192.168.9.20 dhcp-option=lan,6,0.0.0.0)"
+inside 'echo "1.2.3.4;reboot" > /tmp/pair-dns; sleep 12'
+check "nothing but an address gets through" 192.168.9.20 "$(inside 'cat /etc/ampulex/pair-dhcp')"
+check "DHCP names both again" yes "$(pairs_with 192.168.1.20 dhcp-option=lan,6,0.0.0.0,192.168.1.20)"
+check "after the pairing, DHCP names the router alone" yes "$(pairs_with '' dhcp-option=lan,6,0.0.0.0)"
+inside 'killall pair-dhcp'
 inside "$(commands 4)"
 check "going back from port 53 restores dnsmasq" "$settings | $told" "$(inside 'uci show dhcp') | $(dnsmasq_was_told)"
 if [ "$failures" -gt 0 ]; then

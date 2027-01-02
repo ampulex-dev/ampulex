@@ -40,6 +40,9 @@ use tokio::sync::Notify;
 const LINK: &str = "pair.json";
 /// The configuration of the second instance from before it was the second.
 const BEFORE: &str = "before-pairing.toml";
+/// The address of the other instance's DNS server. A script of the OpenWrt
+/// package, `pair-dhcp`, tells the DHCP server.
+const DNS: &str = "pair-dns";
 /// How often the second instance asks the first. A pause takes this long to arrive.
 const INTERVAL: Duration = Duration::from_secs(3);
 /// After this long without a word, the other instance counts as away.
@@ -125,6 +128,8 @@ pub struct Pairing {
     /// Wakes the second instance's loop after a pairing began or ended.
     changed: Notify,
     shared: Mutex<Option<(Arc<Document>, Arc<Shared>)>>,
+    /// What the file [`DNS`] has; empty without one.
+    dns: Mutex<String>,
 }
 
 fn is_recent(seen: Option<Instant>) -> bool {
@@ -151,6 +156,7 @@ impl Pairing {
             caller: tokio::sync::Mutex::default(),
             changed: Notify::new(),
             shared: Mutex::default(),
+            dns: Mutex::new(std::fs::read_to_string(data.join(DNS)).unwrap_or_default().trim().into()),
         }
     }
 
@@ -173,6 +179,26 @@ impl Pairing {
         let path = self.data.join(LINK);
         let bytes = serde_json::to_vec(link).map_err(|e| e.to_string())?;
         files::write_private(&path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    /// Keeps the address of the other instance's DNS server in a file. Nothing
+    /// is written unless it is another one.
+    fn name_dns(&self, address: &str) {
+        let mut written = lock(&self.dns);
+        if *written == address {
+            return;
+        }
+        let path = self.data.join(DNS);
+        let result = match address {
+            "" => std::fs::remove_file(&path),
+            _ => files::write_atomic(&path, format!("{address}\n").as_bytes()),
+        };
+        match result {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                eprintln!("ampulexd: cannot change {}: {error}", path.display());
+            }
+            _ => address.clone_into(&mut written),
+        }
     }
 
     /// What both instances share in `document`, without the defaults: another
@@ -228,6 +254,16 @@ fn reachable(listening: &[SocketAddr], own: &[InterfaceAddress]) -> Vec<SocketAd
     let mut known = std::collections::HashSet::new();
     found.retain(|address| known.insert(*address));
     found
+}
+
+/// The address at which devices can use the DNS server of the other instance.
+/// DHCP has no place for a port, and this option only for IPv4. `None` while it
+/// does not say one, as when it starts.
+fn dns_for_devices(listening: &[String]) -> Option<String> {
+    let all = listening.iter().filter_map(|address| address.parse::<SocketAddr>().ok());
+    let usable =
+        |address: &SocketAddr| address.port() == 53 && address.is_ipv4() && !address.ip().is_loopback();
+    all.into_iter().find(usable).map(|address| address.ip().to_string())
 }
 
 /// Whether devices should use the proxy of the other instance while both work.
@@ -494,6 +530,7 @@ impl App {
             }
             *lock(&self.pairing.second) = None;
             self.proxy().set_other(None);
+            self.pairing.name_dns("");
             self.pairing.changed.notify_waiters();
             let app = self.clone();
             // It may be away, which is a good reason to end the pairing.
@@ -510,6 +547,7 @@ impl App {
         off_thread(move || auth.delete_scope(TokenScope::Pair)).await?.map_err(failed)?;
         *lock(&self.pairing.first) = FirstSide::default();
         self.proxy().set_other(None);
+        self.pairing.name_dns("");
         Ok(())
     }
 
@@ -595,8 +633,13 @@ impl App {
         }
     }
 
-    /// Names the proxy of the other instance beside the one here.
+    /// Names the proxy and the DNS server of the other instance beside those here.
     fn divide(&self, other: &PairHello, is_first: bool) {
+        if !self.settings().pair.dhcp {
+            self.pairing.name_dns("");
+        } else if let Some(address) = dns_for_devices(&other.dns) {
+            self.pairing.name_dns(&address);
+        }
         let address = other.proxy.first().and_then(|address| address.parse().ok());
         let pair = &self.settings().pair;
         let own_memory = ampulex_platform::memory::total();
@@ -776,11 +819,48 @@ mod tests {
             (Preferred::First, small, large, "first"),
             (Preferred::Second, large, small, "second"),
         ] {
-            let pair = PairConfig { prefer, other_share: 0 };
+            let pair = PairConfig { prefer, ..PairConfig::default() };
             let on_first = if prefers_other(&pair, true, first, second) { "second" } else { "first" };
             let on_second = if prefers_other(&pair, false, second, first) { "first" } else { "second" };
             assert_eq!((on_first, on_second), (expected, expected), "{prefer:?}, {first} and {second} bytes");
         }
+    }
+
+    #[test]
+    fn dhcp_gets_an_address_that_devices_can_use() {
+        for (listening, expected) in [
+            (&["10.0.0.2:53", "[fd00::2]:53"][..], Some("10.0.0.2")),
+            (&["[fd00::2]:53", "10.0.0.2:5354", "10.0.0.3:53"], Some("10.0.0.3")),
+            (&["127.0.0.1:53"], None),
+            (&["10.0.0.2:5354"], None),
+            (&["nonsense"], None),
+            (&[], None),
+        ] {
+            let listening: Vec<_> = listening.iter().map(ToString::to_string).collect();
+            assert_eq!(dns_for_devices(&listening).as_deref(), expected, "{listening:?}");
+        }
+    }
+
+    #[test]
+    fn the_file_for_dhcp_changes_only_with_the_address() {
+        let data = std::env::temp_dir().join(format!("ampulexd-pair-dns-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join(DNS);
+        let pairing = Pairing::open(&data);
+        pairing.name_dns("10.0.0.2");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "10.0.0.2\n");
+        // Whoever changed it, nothing is written for the same address.
+        std::fs::write(&file, "marked").unwrap();
+        pairing.name_dns("10.0.0.2");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "marked");
+        pairing.name_dns("10.0.0.3");
+        Pairing::open(&data).name_dns("10.0.0.3");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "10.0.0.3\n");
+        // Also by a process that only found the file.
+        Pairing::open(&data).name_dns("");
+        assert!(!file.exists(), "expected: no file without a pairing");
+        pairing.name_dns("");
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]
