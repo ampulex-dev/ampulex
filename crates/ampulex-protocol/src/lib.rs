@@ -7,6 +7,7 @@ pub mod net;
 pub mod paths;
 pub mod routes;
 mod size;
+pub mod time_zone;
 
 pub use config::Config;
 pub use size::ByteSize;

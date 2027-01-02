@@ -28,7 +28,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
     task::JoinHandle,
@@ -329,6 +329,7 @@ impl FakeCore {
                                 addresses: vec![LOCALHOST],
                                 lists: choices.lock().unwrap().get(&host).cloned(),
                                 was_refused: host.starts_with("refused."),
+                                scheduled_policy: host.strip_suffix(".scheduled").map(str::to_owned),
                             };
                             answers.send(ToProxy::Decision { id, decision }).unwrap();
                         }
@@ -693,6 +694,37 @@ async fn one_client_cannot_use_all_connections() {
     let mut stream = TcpStream::connect(core.proxy).await.unwrap();
     let _ = stream.write_all(b"GET /proxy.pac HTTP/1.1\r\nhost: x\r\n\r\n").await;
     assert_eq!(stream.read(&mut [0; 16]).await.unwrap_or(0), 0, "connection 33 of one client");
+}
+
+/// Whether the proxy closes a connection on which nothing happens.
+async fn is_closed(stream: &mut (impl AsyncRead + Unpin)) -> bool {
+    timeout(Duration::from_millis(500), stream.read(&mut [0; 16])).await.is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_end_when_a_schedule_replaces_their_policy() {
+    let port = origin(Some(AUTHORITY.server("kids.scheduled", false, &[]))).await;
+    let core = FakeCore::start(&[("kids.scheduled", Action::Inspect)], |_| {}).await;
+    let roots = core.device_roots(true);
+    let mut inspected = core.tls(roots, "kids.scheduled", port, &[b"http/1.1"]).await.unwrap();
+    assert!(is_ours(&inspected), "expected: an inspected connection");
+    // Silent, so the proxy still waits for what it carries.
+    let (_, mut kids) = core.tunnel("kids.scheduled", port).await;
+    let (_, mut guests) = core.tunnel("guests.scheduled", port).await;
+    let (_, mut others) = core.tunnel("site.example", port).await;
+    let end = |policy: &str| {
+        let policies = vec!["nobody".into(), policy.into()];
+        core.to_proxy.send(ToProxy::EndConnections { policies }).unwrap();
+    };
+    end("nobody");
+    assert!(!is_closed(&mut kids).await, "a tunnel ended with the policy of others");
+    end("kids");
+    assert!(is_closed(&mut kids).await, "a tunnel goes on");
+    assert!(is_closed(&mut inspected).await, "an inspected connection goes on");
+    assert!(!is_closed(&mut guests).await, "a tunnel of another policy ended");
+    assert!(!is_closed(&mut others).await, "a tunnel of a device without a schedule ended");
+    let (_, mut next) = core.tunnel("kids.scheduled", port).await;
+    assert!(!is_closed(&mut next).await, "a tunnel from after the change ended");
 }
 
 #[tokio::test(flavor = "multi_thread")]

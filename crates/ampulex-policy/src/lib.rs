@@ -14,7 +14,15 @@ use ampulex_protocol::{
     net::{Cidr, canonical, parse_mac},
 };
 use services::BlockedServices;
-use std::{collections::HashMap, fmt, net::IpAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
 
 pub use services::{services, unknown_services};
 
@@ -28,6 +36,9 @@ pub const REBIND_PROTECTION: &str = "dns.rebind_protection";
 pub const DEVICE_PAUSE: &str = "pause:device";
 /// The same for [`Verdict::SafeSearch`].
 pub const SAFE_SEARCH: &str = "policy.safe_search";
+/// The rule in the reason of [`Verdict::NotAllowed`]. Those of policies are for
+/// domains and begin with `||` or `@@`.
+pub const BLOCK_ALL: &str = "block_all";
 
 /// Lowercases a host and drops the trailing dot.
 pub fn normalize_host(host: &str) -> String {
@@ -91,9 +102,26 @@ struct Policy {
     block: DomainSet,
     services: BlockedServices,
     allow: DomainSet,
+    /// Blocks what `allow` does not have.
+    block_all: bool,
     choices: Choices,
     /// Hosts whose certificate a device refuses are inspected all the same.
     blocks_refused: bool,
+    /// The policies that the windows of its schedule name.
+    schedule: Vec<usize>,
+    /// The one that counts now: itself, or that of the window that is open.
+    in_effect: AtomicUsize,
+    /// Until when, as [`Phase::until`].
+    until: AtomicU64,
+}
+
+/// What the clock says about the schedule of a policy. This crate reads none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Phase {
+    /// The window that is open, by its place in the schedule.
+    pub window: Option<usize>,
+    /// Unix time in seconds at which that changes; `u64::MAX` if it never does.
+    pub until: u64,
 }
 
 struct Device {
@@ -143,6 +171,8 @@ pub enum Verdict {
     Default,
     Allowed(Source, Hit),
     Blocked(Source, Hit),
+    /// The policy blocks every name that it does not allow.
+    NotAllowed(usize),
     /// A public name led to this address of the local network.
     Rebinding(IpAddr),
     /// Blocking is paused for the device that asks.
@@ -169,7 +199,7 @@ pub enum Source {
 
 impl Verdict {
     pub fn is_blocked(&self) -> bool {
-        matches!(self, Self::Blocked(..) | Self::Rebinding(_))
+        matches!(self, Self::Blocked(..) | Self::NotAllowed(_) | Self::Rebinding(_))
     }
 
     /// The same for a name that is answered with the addresses of `name`.
@@ -238,8 +268,13 @@ impl PolicyEngine {
                 block: suffix_set(p.block.iter().map(String::as_str)),
                 services,
                 allow: suffix_set(p.allow.iter().map(String::as_str)),
+                block_all: p.block_all,
                 choices: Choices::new(config, Some(p)),
                 blocks_refused: p.refused_certificate == RefusedCertificate::Block,
+                // Those below need the places of all policies.
+                schedule: Vec::new(),
+                in_effect: AtomicUsize::default(),
+                until: AtomicU64::new(u64::MAX),
             })
             .collect();
         // Index 0 is always the default policy, configured or not.
@@ -255,10 +290,26 @@ impl PolicyEngine {
                     block: DomainSet::default(),
                     services: BlockedServices::default(),
                     allow: DomainSet::default(),
+                    block_all: false,
                     choices: Choices::new(config, None),
                     blocks_refused: false,
+                    schedule: Vec::new(),
+                    in_effect: AtomicUsize::default(),
+                    until: AtomicU64::new(u64::MAX),
                 },
             ),
+        }
+        let index_of = |name: &str| policies.iter().position(|p| p.name == name).unwrap_or(0);
+        let schedules: Vec<Vec<usize>> = policies
+            .iter()
+            .map(|policy| {
+                let own = config.policy.iter().find(|p| p.name == policy.name);
+                own.map(|p| p.schedule.iter().map(|window| index_of(&window.policy)).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
+        for (index, (policy, schedule)) in policies.iter_mut().zip(schedules).enumerate() {
+            (policy.schedule, policy.in_effect) = (schedule, AtomicUsize::new(index));
         }
 
         let mut engine = Self {
@@ -306,6 +357,44 @@ impl PolicyEngine {
         !self.by_mac.is_empty()
     }
 
+    /// Notes which window of the schedule of `policy` is open. Devices with that
+    /// policy get the one of the window from their next query on.
+    pub fn set_phase(&self, policy: &str, phase: Phase) {
+        let Some(index) = self.policies.iter().position(|p| p.name == policy) else { return };
+        let Policy { schedule, in_effect, until, .. } = &self.policies[index];
+        let window = phase.window.and_then(|window| schedule.get(window));
+        in_effect.store(window.copied().unwrap_or(index), Ordering::Relaxed);
+        until.store(phase.until, Ordering::Relaxed);
+    }
+
+    /// The policy of a client by the configuration, if that one has a schedule.
+    fn scheduled(&self, client: Client) -> Option<&Policy> {
+        let own = client.device.map_or(0, |index| self.devices[index].policy);
+        Some(&self.policies[own]).filter(|policy| !policy.schedule.is_empty())
+    }
+
+    /// The name of that policy.
+    pub fn scheduled_policy(&self, client: Client) -> Option<&str> {
+        self.scheduled(client).map(|policy| policy.name.as_str())
+    }
+
+    /// Until when the policy that `client` has counts, as [`Phase::until`], if a
+    /// schedule decides about it. 0 if another one took its place meanwhile.
+    pub fn counts_until(&self, client: Client) -> Option<u64> {
+        self.scheduled(client).map(|policy| {
+            let is_current = policy.in_effect.load(Ordering::Relaxed) == client.policy;
+            if is_current { policy.until.load(Ordering::Relaxed) } else { 0 }
+        })
+    }
+
+    /// Every policy with a schedule, the one in its place now, and until when.
+    pub fn phases(&self) -> impl Iterator<Item = (&str, &str, u64)> {
+        self.policies.iter().filter(|policy| !policy.schedule.is_empty()).map(|policy| {
+            let in_effect = &self.policies[policy.in_effect.load(Ordering::Relaxed)];
+            (policy.name.as_str(), in_effect.name.as_str(), policy.until.load(Ordering::Relaxed))
+        })
+    }
+
     /// Addresses are hints: an exact one wins, then the MAC, then a network.
     pub fn identify(&self, ip: IpAddr, mac: Option<[u8; 6]>) -> Client {
         let ip = canonical(ip);
@@ -316,15 +405,21 @@ impl PolicyEngine {
         let configured = device.map(|index| &self.devices[index]);
         Client {
             device,
-            policy: configured.map_or(0, |d| d.policy),
+            policy: self.in_effect(configured.map_or(0, |d| d.policy)),
             level: configured.and_then(|d| d.level).unwrap_or(self.default_level),
         }
+    }
+
+    /// The policy that counts for devices with this one.
+    fn in_effect(&self, policy: usize) -> usize {
+        self.policies[policy].in_effect.load(Ordering::Relaxed)
     }
 
     /// The device with this id.
     pub fn client_of(&self, id: &str) -> Option<Client> {
         let index = self.devices.iter().position(|device| device.id == id)?;
         let Device { policy, level, .. } = self.devices[index];
+        let policy = self.in_effect(policy);
         Some(Client { device: Some(index), policy, level: level.unwrap_or(self.default_level) })
     }
 
@@ -350,12 +445,18 @@ impl PolicyEngine {
     }
 
     /// The different choices of lists among clients that the proxy inspects.
-    /// All lists come first, then the choices in the order of the devices.
+    /// All lists come first, then the choices in the order of the devices. Those
+    /// of policies that only a schedule uses are there before its window opens.
     pub fn inspected_url_lists(&self) -> Vec<&Option<Vec<String>>> {
         let devices = self.devices.iter().map(|d| (d.policy, d.level.unwrap_or(self.default_level)));
         let inspected =
             devices.chain([(0, self.default_level)]).filter(|(_, level)| *level == Level::Inspect);
-        let policies = inspected.map(|(policy, _)| &self.policies[policy]).filter(|p| p.blocking);
+        let with_schedule =
+            |policy: usize| std::iter::once(policy).chain(self.policies[policy].schedule.iter().copied());
+        let policies = inspected
+            .flat_map(|(policy, _)| with_schedule(policy))
+            .map(|policy| &self.policies[policy])
+            .filter(|p| p.blocking);
         let mut choices: Vec<_> = Vec::new();
         for policy in policies {
             if !choices.contains(&&policy.url_lists) {
@@ -398,6 +499,9 @@ impl PolicyEngine {
             hit.allow = true;
             return Verdict::Allowed(own, hit);
         }
+        if policy.block_all {
+            return Verdict::NotAllowed(client.policy);
+        }
         if let Some(hit) = policy.block.lookup(name, 1) {
             return Verdict::Blocked(own, hit);
         }
@@ -431,6 +535,10 @@ impl PolicyEngine {
     pub fn reason(&self, rules: &DomainRules, verdict: Verdict, name: &str) -> Option<Reason> {
         let (source, hit) = match verdict {
             Verdict::Default => return None,
+            Verdict::NotAllowed(policy) => {
+                let name = self.policies.get(policy).map_or("", |p| p.name.as_str());
+                return Some(Reason { lists: vec![format!("policy:{name}")], rule: BLOCK_ALL.into() });
+            }
             Verdict::Rebinding(address) => {
                 let rule = address.to_canonical().to_string();
                 return Some(Reason { lists: vec![REBIND_PROTECTION.into()], rule });
@@ -486,7 +594,7 @@ impl PolicyEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ampulex_protocol::config::{DeviceConfig, PolicyConfig};
+    use ampulex_protocol::config::{DeviceConfig, PolicyConfig, ScheduleConfig, Weekday};
 
     fn device(id: &str, matches: &str, policy: &str, level: Option<Level>) -> DeviceConfig {
         DeviceConfig {
@@ -688,6 +796,116 @@ mod tests {
         }
     }
 
+    /// `kids` is for the tablet and `night` only for the schedule of `kids`.
+    fn config_with_schedule() -> Config {
+        let mut config = config();
+        let window = |policy: &str| ScheduleConfig {
+            days: vec![Weekday::Mon],
+            from: "21:00".into(),
+            to: "07:00".into(),
+            policy: policy.into(),
+        };
+        config.policy[0].schedule = vec![window("night"), window(DEFAULT_POLICY)];
+        config.policy.push(PolicyConfig {
+            name: "night".into(),
+            block_all: true,
+            allow: vec!["school.example".into()],
+            lists: Some(vec!["ads".into()]),
+            log_queries: Some(LogMode::Off),
+            // A policy that stands in for another does not use its own schedule.
+            schedule: vec![window("work")],
+            ..Default::default()
+        });
+        config
+    }
+
+    #[test]
+    fn a_window_that_is_open_puts_another_policy_in_place() {
+        let engine = PolicyEngine::new(&config_with_schedule());
+        let rules = rules(&engine);
+        let tablet = || engine.client_of("tablet").unwrap();
+        let in_effect = || {
+            let by_address = engine.identify(ip("fd00::77"), parse_mac("aa:bb:cc:dd:ee:ff"));
+            assert_eq!(by_address, tablet(), "by its address and by its id");
+            (engine.policy_name(tablet()).to_owned(), engine.choices(tablet()).log_queries)
+        };
+        assert_eq!(in_effect(), ("kids".into(), LogMode::All), "before anything is known about the time");
+
+        let before = tablet();
+        engine.set_phase("night", Phase { window: Some(0), until: 50 });
+        engine.set_phase("kids", Phase { window: Some(0), until: 100 });
+        assert_eq!(in_effect(), ("night".into(), LogMode::Off));
+        assert_eq!(
+            (engine.counts_until(tablet()), engine.scheduled_policy(tablet())),
+            (Some(100), Some("kids"))
+        );
+        let phases: Vec<_> = engine.phases().collect();
+        assert_eq!(phases, [("kids", "night", 100), ("night", "work", 50)]);
+        assert_eq!(engine.policy_name(before), "kids", "a query that began before");
+        assert_eq!(engine.counts_until(before), Some(0), "its policy does not count any more");
+        for address in ["10.0.0.5", "192.168.0.2"] {
+            let other = engine.identify(ip(address), None);
+            assert_eq!(
+                (engine.counts_until(other), engine.scheduled_policy(other)),
+                (None, None),
+                "{address}"
+            );
+        }
+        let verdict = engine.decide(&rules, tablet(), b"news.example");
+        assert!(verdict.is_blocked(), "{verdict:?}");
+
+        engine.set_phase("kids", Phase { window: Some(1), until: 200 });
+        assert_eq!(in_effect(), (DEFAULT_POLICY.into(), LogMode::All), "the built-in policy");
+        engine.set_phase("kids", Phase { window: None, until: 300 });
+        assert_eq!((in_effect().0, engine.counts_until(tablet())), ("kids".into(), Some(300)));
+        // Settings that changed meanwhile: nothing that is not there.
+        engine.set_phase("kids", Phase { window: Some(2), until: 400 });
+        engine.set_phase("gone", Phase { window: Some(0), until: 400 });
+        assert_eq!(in_effect().0, "kids");
+    }
+
+    #[test]
+    fn the_default_policy_can_have_a_schedule() {
+        let mut config = config_with_schedule();
+        let schedule = std::mem::take(&mut config.policy[0].schedule);
+        config.policy.push(PolicyConfig { name: DEFAULT_POLICY.into(), schedule, ..Default::default() });
+        let engine = PolicyEngine::new(&config);
+        engine.set_phase(DEFAULT_POLICY, Phase { window: Some(0), until: 9 });
+        for (address, expected) in
+            [("192.168.0.2", "night"), ("fd00::8", "night"), ("10.0.0.6", "night"), ("10.0.0.5", "work")]
+        {
+            assert_eq!(engine.policy_name(engine.identify(ip(address), None)), expected, "{address}");
+        }
+        assert_eq!(PolicyEngine::new(&self::config()).phases().count(), 0, "without a schedule");
+    }
+
+    #[test]
+    fn a_policy_can_block_every_name_that_it_does_not_allow() {
+        let mut config = config();
+        config.filter.rules.push("@@||fine.example^".into());
+        config.policy[2].block_all = true;
+        let engine = PolicyEngine::new(&config);
+        let rules = rules(&engine);
+        let laptop = engine.client_of("laptop").unwrap();
+        for (name, is_blocked, rule) in [
+            ("x.ads.com", false, "@@||ads.com^"),
+            ("news.example", true, BLOCK_ALL),
+            ("fine.example", true, BLOCK_ALL),
+            ("social.com", true, BLOCK_ALL),
+        ] {
+            let verdict = engine.decide(&rules, laptop, name.as_bytes());
+            let reason = engine.reason(&rules, verdict, name).unwrap();
+            assert_eq!((verdict.is_blocked(), &*reason.rule), (is_blocked, rule), "{name}");
+            assert_eq!(reason.lists, ["policy:work"], "{name}");
+            let action = if is_blocked { Action::Block } else { Action::Inspect };
+            assert_eq!(engine.connection(laptop, verdict, name.as_bytes(), false), action, "{name}");
+        }
+        config.policy[2].blocking = false;
+        let engine = PolicyEngine::new(&config);
+        let verdict = engine.decide(&rules, engine.client_of("laptop").unwrap(), b"news.example");
+        assert_eq!(verdict, Verdict::Default, "without blocking");
+    }
+
     /// Every query has one on its way.
     #[test]
     fn a_verdict_stays_small() {
@@ -741,6 +959,21 @@ mod tests {
             config.policy[0].lists = Some(lists.map(str::to_owned).to_vec());
             assert_eq!(choices(&config), expected, "choices with {lists:?}");
         }
+        // Loading an engine takes long, so it must not begin when a window opens.
+        config.policy[0].lists = Some(vec!["social".into()]);
+        config.policy.push(PolicyConfig {
+            name: "night".into(),
+            lists: Some(Vec::new()),
+            ..Default::default()
+        });
+        config.policy[0].schedule = vec![ScheduleConfig {
+            days: vec![Weekday::Mon],
+            from: "21:00".into(),
+            to: "07:00".into(),
+            policy: "night".into(),
+        }];
+        assert_eq!(choices(&config), [None, choice(&["social"]), choice(&[])], "with a schedule");
+        config.policy[0].schedule.clear();
         config.policy[0].blocking = false;
         assert_eq!(choices(&config), [None], "nothing is inspected without blocking");
         config.proxy.enabled = false;

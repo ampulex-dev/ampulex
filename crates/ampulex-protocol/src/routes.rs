@@ -94,6 +94,7 @@ routes! {
     Services Get "/services" private ("") -> ("Service[]") [] "Well-known services that a policy can block";
     Check Post "/check" private ("CheckRequest") -> ("CheckResult") [] "Explain what happens to a domain";
     Devices Get "/devices" private ("") -> ("SeenDevice[]") [] "Clients seen recently";
+    Schedules Get "/schedules" private ("") -> ("PolicyInEffect[]") [] "Policies with a schedule and the ones that count in their place now";
     Interfaces Get "/interfaces" private ("") -> ("Interface[]") [] "Network interfaces that listeners can use";
     Pauses Get "/pause" private ("") -> ("Pauses") [] "How long blocking is still paused";
     Pause Post "/pause" private ("PauseRequest") -> ("Empty") [] "Pause or resume blocking, for the network or one device";

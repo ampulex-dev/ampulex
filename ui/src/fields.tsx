@@ -70,6 +70,9 @@ export function Text(
   props: Common & {
     placeholder?: string;
     wide?: boolean;
+    type?: 'time';
+    /** The id of a `datalist`. */
+    list?: string;
     /** Called when an edit is done, with the text from before it and after it. */
     onCommit?: (before: string, after: string) => void;
   },
@@ -81,6 +84,8 @@ export function Text(
     <Field {...props} id={id}>
       <input
         id={id}
+        type={props.type}
+        list={props.list}
         value={value}
         aria-describedby={below}
         placeholder={props.placeholder}

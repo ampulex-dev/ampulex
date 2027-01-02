@@ -17,6 +17,7 @@ import {
   percent,
   queries,
   reverseName,
+  upcoming,
 } from '../src/format.ts';
 import { pageOf } from '../src/lead.ts';
 import { fromDetail, toDetail } from '../src/pages/dns.tsx';
@@ -354,4 +355,11 @@ test('reverse names are those that the daemon asks for', () => {
     ['1:2:3:4:5:6:7:8', '8.0.0.0.7.0.0.0.6.0.0.0.5.0.0.0.4.0.0.0.3.0.0.0.2.0.0.0.1.0.0.0.ip6.arpa'],
   ] as const)
     expect(reverseName(address)).toBe(name);
+});
+
+test('a time to come has its weekday when it is more than a day away', () => {
+  const now = new Date(2027, 2, 1, 12, 0).getTime() / 1000; // a Monday
+  expect(upcoming(now + 86_399, now)).toBe(clock(now + 86_399));
+  const wednesday = new Intl.DateTimeFormat('en', { weekday: 'short' }).format((now + 2 * 86_400) * 1000);
+  expect(upcoming(now + 2 * 86_400, now)).toBe(`${wednesday} ${clock(now)}`);
 });

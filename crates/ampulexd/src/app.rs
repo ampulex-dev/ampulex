@@ -5,12 +5,13 @@ use crate::{
     certificate::{self, Encrypted},
     config_file::{self, ConfigError, ConfigFile, Document},
     fetch::{self, Lookup},
-    journal::{Journal, unix_micros},
+    journal::{Journal, unix_micros, unix_seconds},
     lists::Lists,
     metrics::{self, Snapshot},
     names::{self, Names},
     pair::Pairing,
     proxy::{self, Launcher, ProxyModule},
+    schedules,
     services::{self, Services, Unbound},
 };
 use ampulex_api::{Access, ApiFailure, ApiResult, Assets, Auth, Backend, Panel, QueryFilter};
@@ -177,6 +178,8 @@ fn resources(config: &Config, authorities: &Authorities) -> Resources {
 
 fn filter(config: &Config, compiled: Arc<DomainSet>) -> Filter {
     let policy = PolicyEngine::new(config);
+    // Before its first query, as a window may be open.
+    schedules::apply(config, &policy, unix_seconds());
     let rules = policy.domain_rules(compiled);
     Filter { policy, rules, enabled: config.filter.enabled }
 }
@@ -744,6 +747,19 @@ impl App {
         });
 
         let app = self.clone();
+        tokio::spawn(async move {
+            let mut before = schedules::InEffect::new();
+            loop {
+                // Before the look, so that no change in between is missed.
+                let changed = app.configured.notified();
+                match app.follow_schedules(&mut before).await {
+                    Some(wait) => drop(tokio::time::timeout(wait, changed).await),
+                    None => changed.await,
+                }
+            }
+        });
+
+        let app = self.clone();
         let (module, lists) = (self.proxy.clone(), self.lists.clone());
         tokio::spawn(module.run(lists, move || app.settings()));
 
@@ -785,6 +801,27 @@ impl App {
             };
             app.lists.keep_current(&lookup, || read(&app.trusted).tls, || app.settings(), compile).await;
         });
+    }
+
+    /// Puts the policies of the windows that are open in place, and ends the
+    /// connections of devices whose policy changed since `before`. Returns when
+    /// to look again, or `None` without any schedule.
+    async fn follow_schedules(&self, before: &mut schedules::InEffect) -> Option<Duration> {
+        // Filter and configuration belong together while it is held.
+        let services = self.services.lock().await;
+        let engine = self.resolver.filter();
+        schedules::apply(&self.settings(), &engine.policy, unix_seconds());
+        drop(services);
+        let now = schedules::in_effect(&engine.policy);
+        let changed = schedules::changed(before, &now);
+        *before = now;
+        if !changed.is_empty() {
+            self.proxy.end_connections(changed).await;
+        }
+        let until = engine.policy.phases().map(|(.., until)| until).min()?;
+        let left = Duration::from_micros(until.saturating_mul(1_000_000).saturating_sub(unix_micros()));
+        // Never at once again, whatever the clock does.
+        Some(left.clamp(Duration::from_millis(1), Duration::from_secs(schedules::LOOK_AGAIN)))
     }
 
     async fn compile_lists(self: &Arc<Self>, config: &Arc<Config>) {
@@ -878,6 +915,12 @@ impl App {
         }
         if !config.filter.enabled {
             warnings.push("Filtering is turned off".into());
+        }
+        if schedules::is_waiting(config, unix_seconds()) {
+            warnings.push(
+                "The clock of this machine is behind, so the schedules of policies wait until it is set"
+                    .into(),
+            );
         }
         warnings
     }
@@ -1146,6 +1189,19 @@ impl Backend for App {
             .collect()
     }
 
+    fn schedules(&self) -> Vec<PolicyInEffect> {
+        let filter = self.resolver.filter();
+        // No time is known while the clock is wrong.
+        let is_known =
+            |until: &u64| *until != u64::MAX && !schedules::is_waiting(&self.settings(), unix_seconds());
+        let phases = filter.policy.phases().map(|(policy, in_effect, until)| PolicyInEffect {
+            policy: policy.into(),
+            in_effect: in_effect.into(),
+            until: Some(until).filter(is_known),
+        });
+        phases.collect()
+    }
+
     fn interfaces(&self) -> ApiResult<Vec<Interface>> {
         let addresses = interfaces::addresses()
             .map_err(|e| ApiFailure::new(500, format!("cannot list interfaces: {e}")))?;
@@ -1271,6 +1327,21 @@ async fn to_the_end<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_settings_have_an_open_window_from_their_first_query() {
+        let mut config = Config::default();
+        config.server.time_zone = "UTC".into();
+        let schedule = serde_json::json!([{ "from": "08:00", "to": "08:00", "policy": "always" }]);
+        config.policy = serde_json::from_value(serde_json::json!([
+            { "name": "default", "schedule": schedule },
+            { "name": "always" },
+        ]))
+        .unwrap();
+        let filter = filter(&config, Arc::default());
+        let client = filter.policy.identify("192.168.1.2".parse().unwrap(), None);
+        assert_eq!(filter.policy.policy_name(client), "always");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_change_is_completed_without_its_client() {

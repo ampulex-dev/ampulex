@@ -6,7 +6,7 @@ use crate::{
     ipc::{Action, Decision, Selection, ToCore},
     origin::{self, Body, Origin, Target},
     relay::{Direct, relay},
-    state::{Held, Shared, Slot},
+    state::{DecidedBy, Held, Shared, Slot},
 };
 use ampulex_platform::activity::Watched;
 use ampulex_protocol::net::{Cidr, canonical, is_internal};
@@ -70,7 +70,23 @@ impl Context {
     }
 
     async fn ask(&self, host: &str, resolve: bool, secure: bool) -> Option<Decision> {
-        self.shared.link.ask(self.client, host, resolve, !self.unfiltered(), secure).await
+        let changes = &self.shared.policy_changes;
+        let mut is_repeated = false;
+        loop {
+            let after = changes.borrow().count();
+            let mut decision =
+                self.shared.link.ask(self.client, host, resolve, !self.unfiltered(), secure).await?;
+            let Some(policy) = decision.scheduled_policy.take() else { return Some(decision) };
+            let decided = DecidedBy { policy, after };
+            // Looking up addresses takes time, in which a schedule can replace the
+            // policy that decided.
+            if !is_repeated && changes.borrow().affect(&decided) {
+                is_repeated = true;
+                continue;
+            }
+            let _ = self.held.slot.decided.set(decided);
+            return Some(decision);
+        }
     }
 
     fn count(&self, action: Action) {
@@ -705,13 +721,69 @@ mod tests {
         assert_eq!((host.as_str(), secure), ("blocked.example", true));
         shared.link.answer(
             id,
-            Decision { action: Action::Block, addresses: Vec::new(), lists: None, was_refused: false },
+            Decision {
+                action: Action::Block,
+                addresses: Vec::new(),
+                lists: None,
+                was_refused: false,
+                scheduled_policy: None,
+            },
         );
         let mut alert = [0; 7];
         tokio::io::AsyncReadExt::read_exact(&mut client, &mut alert).await.unwrap();
         assert_eq!(alert, ACCESS_DENIED, "expected: access denied");
         drop(client);
         timeout(Duration::from_secs(5), served).await.expect("the connection ends").unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// The next question to the core.
+    async fn question(core: &mut TcpStream) -> u64 {
+        let question = async {
+            loop {
+                if let ToCore::Ask { id, .. } = read(core, MAX_TO_CORE).await.unwrap() {
+                    return id;
+                }
+            }
+        };
+        timeout(Duration::from_secs(5), question).await.expect("a question to the core")
+    }
+
+    /// The core can take seconds to look up addresses.
+    #[tokio::test]
+    async fn a_decision_from_before_a_change_of_the_policy_is_asked_for_again() {
+        let directory = std::env::temp_dir().join(format!("ampulex-proxy-again-{}", std::process::id()));
+        let (shared, mut core) = with_a_silent_core(&directory).await;
+        let (stream, _device) = pair().await;
+        let peer = stream.peer_addr().unwrap();
+        let slot = shared.take_slot(peer.ip()).unwrap();
+        let (context, _stream) = Context::new(shared.clone(), stream, peer, slot);
+        let decision = |action| Decision {
+            action,
+            addresses: Vec::new(),
+            lists: None,
+            was_refused: false,
+            scheduled_policy: Some("kids".into()),
+        };
+        let asking = tokio::spawn({
+            let context = context.clone();
+            async move { context.ask("site.example", true, true).await }
+        });
+        let first = question(&mut core).await;
+        shared.end_connections(vec!["kids".into()]);
+        shared.link.answer(first, decision(Action::Pass));
+        let second = question(&mut core).await;
+        shared.link.answer(second, decision(Action::Block));
+        let decided = asking.await.unwrap().map(|decision| decision.action);
+        assert_eq!(decided, Some(Action::Block), "the decision of the policy from before counts");
+
+        // The change from before does not end the connection, and the next one does.
+        let silent = || context.held.clone().run(Box::pin(std::future::pending()));
+        assert!(timeout(Duration::from_millis(100), silent()).await.is_err(), "ended by an earlier change");
+        shared.end_connections(vec!["guests".into()]);
+        assert!(timeout(Duration::from_millis(100), silent()).await.is_err(), "ended by another policy");
+        shared.end_connections(vec!["kids".into()]);
+        timeout(Duration::from_secs(5), silent()).await.expect("the connection ends");
         let _ = std::fs::remove_dir_all(directory);
     }
 

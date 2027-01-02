@@ -675,6 +675,7 @@ async fn api<B: Backend>(
         RouteId::Check => ok(backend.check(read(request, body).await?)?),
         RouteId::Devices => ok(backend.devices()),
         RouteId::Interfaces => ok(backend.interfaces()?),
+        RouteId::Schedules => ok(backend.schedules()),
         RouteId::Pauses => ok(backend.pauses()),
         RouteId::Pause => {
             backend.pause(read(request, body).await?)?;
@@ -930,6 +931,9 @@ mod tests {
         }
         fn interfaces(&self) -> ApiResult<Vec<Interface>> {
             unimplemented!()
+        }
+        fn schedules(&self) -> Vec<PolicyInEffect> {
+            Vec::new()
         }
         fn pauses(&self) -> Pauses {
             unimplemented!()

@@ -18,6 +18,7 @@ You only need to write what differs from the defaults.
 name = "Ampulex"
 workers = 0
 extra_authorities = []
+time_zone = ""                 # for the schedules of policies
 
 [dns]
 bind = ["loopback", "lan"]
@@ -439,6 +440,7 @@ rules = ["ads.example.com", "@@||shop.example.com^"]
 [[policy]]
 name = "kids"
 blocking = true
+block_all = false              # true: block every name that is not in `allow`
 lists = ["adguard-dns"]        # without this line: all lists; []: none
 block = ["video.example"]
 services = ["youtube", "tiktok"]
@@ -487,6 +489,11 @@ the addresses of that name instead of the usual ones, which works without a cert
 - Other search engines are not covered. Add their domains to `block` of the policy.
 - A VPN, or DNS over HTTPS in the browser, gets past both settings, as it does past all DNS filtering.
 
+**Only allowed names.** With `block_all = true`, a policy blocks every name except those in its `allow`, for DNS and for the
+proxy. The log gives the reason as `block_all`. Names of your own network still work: those with a `[[dns.record]]`, without
+a dot or below `dns.local_names`, and private addresses. A name that is only in a `[[dns.route]]` is blocked. `block_all` has no
+effect with `blocking = false` or during a pause.
+
 `refused_certificate` says what happens to a host once an inspected device refuses Ampulex's certificate for it, see
 [proxy.md](proxy.md#set-up-a-device).
 
@@ -500,6 +507,51 @@ A policy named `default` applies to every device without one. Networks are valid
 matched by MAC address is recognized on a new address within about a second of its first query there. Until then
 it counts as an unknown device, also in the log: with `log_queries = "off"` in its policy, a few names can still get there.
 If none may, match its addresses or the network that such devices are in.
+
+### Schedules
+
+A schedule puts another policy in the place of this one at certain times:
+
+```toml
+[server]
+time_zone = "Europe/Paris"
+
+[[policy]]
+name = "kids"
+
+[[policy.schedule]]
+days = ["sun", "mon", "tue", "wed", "thu"]  # without this line: every day
+from = "21:00"
+to = "07:00"                   # on the next day, as it is not later than `from`
+policy = "kids-night"
+
+[[policy]]
+name = "kids-night"
+block_all = true
+allow = ["school.example"]
+```
+
+- `days` are the days on which a time begins, so the one of Thursday above ends on Friday morning. The same `from` and
+  `to` make 24 hours.
+- Where several times overlap, the first one in the file counts. The policy that is put in place counts with all of its
+  settings except its own schedule.
+- Under **Devices**, the panel shows the policy that a device has now and until when. `POST /api/v1/check` uses that policy, and
+  `GET /api/v1/schedules` lists all policies with a schedule.
+- DNS answers for these devices expire at the next change, or after 10 seconds if that is later. Apps can keep addresses for
+  longer.
+- The proxy closes the connections of a device when its policy changes. Connections past the proxy go on.
+- Ampulex compares the clock with the schedules at each change and at least once a minute, so it notices within a minute when
+  someone sets the clock.
+- While the clock is earlier than the release of the time zone table, as on a router without a battery after it starts,
+  schedules wait and the status has a warning. Each policy counts with its own settings until then.
+
+`server.time_zone` is the name of a zone or a POSIX rule. The names are part of the program, with the rule that each zone has
+now, so a country that changes its clocks needs an update of Ampulex or a rule: `<-03>3` is 3 hours behind UTC, and
+`CET-1CEST,M3.5.0,M10.5.0/3` is the one of Paris. Gaza and Hebron change their clocks on other days than their rule says, and
+Cuba does until November 2027: write a rule there, and change it when the clocks change.
+
+When clocks go back, the repeated hour counts twice: a time from 02:30 to 03:30 is then open from 02:30 to 03:00, and again from
+02:30 to 03:30. When they go forward, a time within the hour that is left out does not open on that day.
 
 ### Services
 
@@ -630,8 +682,8 @@ before this was turned on or lowered when their newest entry is too old. Clearin
 entry that came while the clock was ahead counts as new until then, and so do later ones.
 
 The log and the statistics are there again after a restart only with `limits.log_disk` set, and the chart only if
-every device has all its queries in the log: with `log.queries` or the `log_queries` of a policy in use at `blocked` or
-`off`, the counts for the time before would be too low.
+every device has all its queries in the log: with `log.queries` or the `log_queries` of a policy in use, also by a
+schedule, at `blocked` or `off`, the counts for the time before would be too low.
 
 `log.anonymize` stores the network of a client instead of its address and device.
 
@@ -674,7 +726,7 @@ configuration file, so it also starts and works while the first is away. The fil
 
 | Same on both | Of each instance |
 |---|---|
-| `filter`, `policy`, `device`, `log`, `pair` | `server`, `limits`, `panel`, `enroll`, `transparent` |
+| `filter`, `policy`, `device`, `log`, `pair`, `server.time_zone` | the rest of `server`, `limits`, `panel`, `enroll`, `transparent` |
 | `dns`: pools, routes, records, blocking, cache times and everything that is not on the right | `dns`: `bind`, `port`, `allow`, `rate_limit`, `rate_limit_exempt`, `encrypted` |
 | `proxy`: `default_level`, `exclude`, `default_exclusions`, `cosmetics`, `scriptlets` | `proxy`: everything else |
 | A pause of blocking | Query log, counters, password, API tokens |

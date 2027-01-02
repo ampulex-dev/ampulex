@@ -7,6 +7,7 @@
     "api": "bun scripts/generate-api.ts",
     "check": "tsc --noEmit && biome check .",
     "services": "bun scripts/update-services.ts",
+    "time-zones": "bun scripts/update-time-zones.ts",
     "dev": "vite",
     "build": "vite build",
     "test": "bun test"

@@ -224,6 +224,7 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
             ToProxy::ListPart { generation, text } => rules.add_part(generation, &text),
             ToProxy::List { generation, text } => rules.finish_list(generation, Some(&text)),
             ToProxy::DropList { generation } => rules.finish_list(generation, None),
+            ToProxy::EndConnections { policies } => shared.end_connections(policies),
             ToProxy::RotateCa => {
                 let name = shared.settings.load().name.clone();
                 // Whoever asked waits for the new certificate or for this.

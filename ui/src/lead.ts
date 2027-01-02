@@ -7,6 +7,7 @@ const PAGES_OF_SETTINGS: [beginning: string, page: string][] = [
   ['dns.rebind_exceptions', 'settings'],
   ['dns', 'dns'],
   ['filter', 'filters'],
+  ['server.time_zone', 'filters'],
   ['policy', 'filters'],
   ['device', 'devices'],
   ['proxy', 'proxy'],

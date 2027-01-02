@@ -484,6 +484,8 @@ export interface PolicyConfig {
   allow: string[];
   /** Domains always blocked, with their subdomains. */
   block: string[];
+  /** Blocks every name except those in `allow` and those of this network. */
+  block_all: boolean;
   /** Instead of `dns.block_ipv6`. */
   block_ipv6?: boolean | null;
   block_mode?: BlockMode | null;
@@ -498,9 +500,20 @@ export interface PolicyConfig {
   refused_certificate: RefusedCertificate;
   /** Search engines answer with filtered results, if they offer a host name for that. */
   safe_search: boolean;
+  /** When other policies take the place of this one. Where two of them overlap, the first one counts. */
+  schedule: ScheduleConfig[];
   /** Ids of well-known services that are blocked, such as `youtube`. */
   services: string[];
   youtube?: YoutubeMode | null;
+}
+
+/** What the schedule of a policy says now. */
+export interface PolicyInEffect {
+  /** The policy that its devices have now: itself, or that of an open window. */
+  in_effect: string;
+  policy: string;
+  /** Unix time in seconds at which that changes. Missing if it never does, or while the clock of the server is wrong. */
+  until?: number | null;
 }
 
 export interface PoolConfig {
@@ -611,6 +624,18 @@ export interface RouteConfig {
   pool: string;
 }
 
+/** A time of the week at which another policy counts. */
+export interface ScheduleConfig {
+  /** The days on which it begins. Without this setting, every day. */
+  days: Weekday[];
+  /** Local time, such as `21:00`. */
+  from: string;
+  /** The policy that counts. Its own schedule does not. */
+  policy: string;
+  /** On the next day if it is not later than `from`. */
+  to: string;
+}
+
 /** A client seen recently, configured or not. */
 export interface SeenDevice {
   address: string;
@@ -633,6 +658,8 @@ export interface ServerConfig {
   extra_authorities: string[];
   /** Name shown in the panel and on the enrollment page. */
   name: string;
+  /** For the schedules of policies: a name such as `Europe/Paris`, or a POSIX rule such as `<-03>3`. */
+  time_zone: string;
   /** Worker threads; 0 means one, which is enough for a home network. */
   workers: number;
 }
@@ -735,5 +762,7 @@ export interface UpstreamTestResult {
   latency_us: number;
   ok: boolean;
 }
+
+export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
 
 export type YoutubeMode = "strict" | "moderate";

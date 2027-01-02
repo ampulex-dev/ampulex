@@ -316,6 +316,17 @@ api_types! {
         pub up: bool,
     }
 
+    /// What the schedule of a policy says now.
+    pub struct PolicyInEffect {
+        pub policy: String,
+        /// The policy that its devices have now: itself, or that of an open window.
+        pub in_effect: String,
+        /// Unix time in seconds at which that changes. Missing if it never does, or
+        /// while the clock of the server is wrong.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub until: Option<u64>,
+    }
+
     pub struct PauseRequest {
         /// 0 resumes blocking now.
         pub seconds: u64,

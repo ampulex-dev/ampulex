@@ -1,8 +1,16 @@
-import type { DeviceConfig, Level, Pauses, PolicyConfig, RouteConfig, SeenDevice } from '../api.gen.ts';
+import type {
+  DeviceConfig,
+  Level,
+  Pauses,
+  PolicyConfig,
+  PolicyInEffect,
+  RouteConfig,
+  SeenDevice,
+} from '../api.gen.ts';
 import { post } from '../api.ts';
 import type { PageProps } from '../app.tsx';
 import { Lines, Select, Text } from '../fields.tsx';
-import { duration, isLoopback, percent, queries, reverseName } from '../format.ts';
+import { duration, isLoopback, percent, queries, reverseName, upcoming } from '../format.ts';
 import { useAdding } from '../lead.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Action, Ago, Badge, Card, Details, Empty, PauseButtons, Shared } from '../ui.tsx';
@@ -67,6 +75,19 @@ export function Devices({ capabilities }: PageProps) {
 const pausedFor = (pauses: Pauses | null, id: string) =>
   pauses?.devices.find((pause) => pause.device === id)?.seconds ?? 0;
 
+/** The policy that a device has now, and until when if it has a schedule. */
+function CurrentPolicy({ name }: { name: string }) {
+  const { data } = usePolling<PolicyInEffect[]>('/schedules', 5);
+  const now = data?.find(({ policy }) => policy === name);
+  return (
+    <>
+      Policy {now?.in_effect ?? name}
+      {now?.until && ` until ${upcoming(now.until)}`}
+      {now && now.in_effect !== name && ` (instead of ${name})`}
+    </>
+  );
+}
+
 /** One line about a device, which follows its name as it is typed. */
 function DeviceSummary({
   index,
@@ -87,7 +108,7 @@ function DeviceSummary({
         <strong>{device.name || device.id}</strong>
         {paused > 0 && <Badge kind="warning">Paused for {duration(paused)}</Badge>}
         <span class="help">
-          Policy {device.policy}
+          <CurrentPolicy name={device.policy} />
           {device.level &&
             `, ${LEVELS.find(([level]) => level === device.level)?.[1].replace(' (needs the CA)', '')}`}
           {last && (

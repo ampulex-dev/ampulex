@@ -135,7 +135,7 @@ into effect is in the bar after the save.
   is valid and means DNS without encryption.
 - **References follow.** A new id of a list, or a new name of a policy or pool, reaches what uses it. When `default`
   gets another name, its devices stay on `default`. Removing a list takes it out of the policies. Removing a policy that
-  devices use names them and asks. A pool that is in use is not removed, because another one in its place could send
+  devices or schedules use names them and asks. A pool that is in use is not removed, because another one in its place could send
   private names to a public server.
 - The browser's own dialog asks before something that cannot be undone or reaches further than it looks. Other removals
   only change the draft, and "Discard" brings them back. "Discard" itself does not ask.
@@ -150,6 +150,8 @@ into effect is in the bar after the save.
   is in effect unseen. "More" of an upstream server does not do that yet.
 - The services that a policy blocks show their number, and the panel asks for the catalog when that part opens. Those in
   use come first and keep their places while they are pressed.
+- The time zone of the schedules appears below the policies once one has a schedule. The first schedule sets it to that of
+  the browser.
 - A policy says "As the network: …" with the present value for what it does not set itself.
 - "Use default" appears only when a value differs from a default that is not empty. On a list of own rules it would
   delete them.
@@ -169,6 +171,7 @@ into effect is in the bar after the save.
 
 ![The devices page: three configured devices, one open, and other clients with a button to configure them](images/panel-devices.png)
 
+- A device with a schedule says which policy it has now, until when, and which one that replaces.
 - A device says what its filtering level still needs, such as the proxy that is off or the certificate to install.
 - A name that the network knows for a client is in `--muted` beside its address, and never in its place: a device can
   claim any name. In the log, the open entry says "now called", because the address may have had another device then.

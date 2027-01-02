@@ -85,5 +85,6 @@ impl ProxyModule {
     pub async fn join_ca(&self, _: PairCertified) -> Result<(), String> {
         Err(MISSING.into())
     }
+    pub async fn end_connections(&self, _: Vec<String>) {}
     pub async fn run(self: Arc<Self>, _: Arc<Lists>, _: impl Fn() -> Arc<Config> + Send + Sync + 'static) {}
 }
