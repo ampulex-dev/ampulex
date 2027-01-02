@@ -18,7 +18,11 @@ use ampulex_protocol::{
     config::{Config, ConfigIssue},
     net::{BindTarget, Cidr, InterfaceAddress, is_private, resolve_bind},
 };
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 #[derive(Default)]
 pub struct Services {
@@ -73,7 +77,18 @@ pub fn plan(config: &Config, addresses: &[InterfaceAddress]) -> Plan {
         }
         Target { bind: bind.join(", "), addresses: resolve(bind, port, addresses) }
     };
-    let dns = |is_on, port| target(is_on, &config.dns.bind, port);
+    // Ones that this machine holds now, whatever `bind` says.
+    let is_here = |shared: &&String| {
+        shared.parse().is_ok_and(|ip: IpAddr| addresses.iter().any(|own| own.up && own.address == ip))
+    };
+    let shared: Vec<_> = config.pair.addresses.iter().filter(is_here).cloned().collect();
+    let dns = |is_on, port| {
+        let mut target = target(is_on, &config.dns.bind, port);
+        if is_on && !shared.is_empty() {
+            target.addresses = resolve(&[&config.dns.bind[..], &shared].concat(), port, addresses);
+        }
+        target
+    };
     Plan {
         dns: dns(true, config.dns.port),
         tls: dns(encrypted.tls, encrypted.tls_port),
@@ -87,6 +102,7 @@ pub fn follows_interfaces(config: &Config) -> bool {
     // The proxy must always know the addresses of this machine, which it
     // refuses to connect to.
     config.proxy.enabled
+        || !config.pair.addresses.is_empty()
         || [&config.dns.bind, &config.panel.bind]
             .iter()
             .any(|bind| targets(bind).iter().any(BindTarget::is_dynamic))
@@ -234,6 +250,27 @@ mod tests {
         ]);
         let networks: Vec<_> = networks.iter().map(ToString::to_string).collect();
         assert_eq!(networks, ["192.168.1.0/24", "2001:db8::/64"], "expected: each network once");
+    }
+
+    #[test]
+    fn dns_also_listens_on_shared_addresses_that_are_here() {
+        let mut config = Config::default();
+        config.dns.bind = vec!["192.168.1.5".into()];
+        config.panel.bind = vec!["192.168.1.5".into()];
+        assert!(!follows_interfaces(&config));
+        config.pair.addresses = vec!["192.168.1.53".into(), "fd00::53".into()];
+        assert!(follows_interfaces(&config), "expected: true, as the addresses come and go");
+        let own = address("eth0", "192.168.1.5", 24);
+        let listening = |addresses: &[InterfaceAddress], config: &Config| {
+            let planned = plan(config, addresses);
+            assert_eq!(planned.panel.addresses, ["192.168.1.5:8053".parse().unwrap()]);
+            planned.dns.addresses.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(listening(std::slice::from_ref(&own), &config), ["192.168.1.5:53"]);
+        let holder = [own, address("eth0", "192.168.1.53", 32)];
+        assert_eq!(listening(&holder, &config), ["192.168.1.5:53", "192.168.1.53:53"]);
+        config.dns.bind = vec!["all".into()];
+        assert_eq!(listening(&holder, &config), ["0.0.0.0:53", "[::]:53"]);
     }
 
     #[test]

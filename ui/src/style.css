@@ -229,11 +229,14 @@ html:has(.sections) {
 }
 /* The padding of a card is the same on all sides. */
 .card > :last-child,
+.card > .shared:last-child > :last-child,
 .pool > :last-child,
-.card > .items:last-child > li:last-child {
+.card > .items:last-child > li:last-child,
+.card > .shared:last-child > .items:last-child > li:last-child {
   margin-bottom: 0;
 }
-.card > .items:last-child > li:last-child {
+.card > .items:last-child > li:last-child,
+.card > .shared:last-child > .items:last-child > li:last-child {
   padding-bottom: 0;
 }
 .actions {
@@ -409,6 +412,11 @@ textarea {
 textarea.code {
   margin-bottom: 0.75rem;
 }
+.help + button,
+.help + form {
+  margin-top: 0.5rem;
+}
+.help + .shared > :first-child,
 .items + .halves {
   margin-top: 1rem;
 }
@@ -581,10 +589,12 @@ input.chip-input {
 }
 
 /* Lists and tables */
-.card > details {
+.card > details,
+.card > .shared > details {
   margin-bottom: 1rem;
 }
-.card > details > .items {
+.card > details > .items,
+.card > .shared > details > .items {
   margin-top: 0.75rem;
 }
 .pool .items details {

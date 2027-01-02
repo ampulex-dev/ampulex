@@ -36,6 +36,10 @@ minimal OpenWrt build, configurable limits, and an enrollment page served by Amp
   The connection has its own certificate, chosen by server name on the port of the panel. It never changes, while the one of
   the panel is replaced or can be turned off. No other port has to be opened, and no CA key leaves its machine: the first
   instance signs an intermediate certificate for a key that the second made.
+- **A shared address** moves between two instances with a rule of a few lines in place of VRRP. Both know each other already,
+  and what each says every second decides: the preferred one that is able has the address, and nobody takes it before the
+  other has released it. The supervisor sets it for 10 seconds at a time, so an instance that is killed or hangs cannot
+  keep it. Listeners follow, as with every change of addresses.
 - **Two proxies** are divided by the automatic proxy configuration, because browsers already go on to the next proxy in it.
   A balancer in front would be one more machine that can fail. Sites are divided by name and not by connection, so that a
   login does not change its address in the middle.

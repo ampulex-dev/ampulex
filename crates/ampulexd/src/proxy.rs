@@ -40,6 +40,7 @@ use tokio::{
 pub use ampulex_proxy::ipc::OtherProxy;
 
 pub const IS_BUILT: bool = true;
+const CANNOT_SHARE: &str = "this instance cannot change its addresses | expected: a start as root, on Linux";
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// Every sign of life of the proxy renews the redirection, so the rules expire
@@ -110,6 +111,8 @@ pub enum Launcher {
         exit: Arc<Mutex<Option<String>>>,
         /// The supervisor's last answer to a redirection, if there was one.
         redirect: Arc<Mutex<Option<Result<(), String>>>>,
+        /// The same for the shared addresses.
+        shared: Arc<Mutex<Option<Result<(), String>>>>,
     },
 }
 
@@ -141,18 +144,25 @@ impl Launcher {
                 }
             }
         });
-        let (exit, redirect) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
-        let (last_exit, last_redirect) = (exit.clone(), redirect.clone());
+        let (exit, redirect, shared) = (Arc::default(), Arc::default(), Arc::default());
+        let launcher = Self::Supervised {
+            abilities,
+            requests,
+            exit: Arc::clone(&exit),
+            redirect: Arc::clone(&redirect),
+            shared: Arc::clone(&shared),
+        };
         tokio::spawn(async move {
             while let Ok(event) = ipc::read(&mut reader, crate::supervisor::MAX_MESSAGE).await {
                 match event {
-                    Event::ProxyExited(status) => *lock(&last_exit) = Some(status),
-                    Event::Redirect(error) => *lock(&last_redirect) = Some(error.map_or(Ok(()), Err)),
+                    Event::ProxyExited(status) => *lock(&exit) = Some(status),
+                    Event::Redirect(error) => *lock(&redirect) = Some(error.map_or(Ok(()), Err)),
+                    Event::Share(error) => *lock(&shared) = Some(error.map_or(Ok(()), Err)),
                     Event::Ready(_) => {}
                 }
             }
         });
-        Ok(Self::Supervised { abilities, requests, exit, redirect })
+        Ok(launcher)
     }
 
     pub fn abilities(&self) -> Abilities {
@@ -227,6 +237,23 @@ impl Launcher {
     fn forget_redirect(&self) {
         if let Self::Supervised { redirect, .. } = self {
             *lock(redirect) = None;
+        }
+    }
+
+    /// Says every second which shared addresses this machine should have.
+    fn share(&self, addresses: Vec<IpAddr>, announce: bool) {
+        if let Self::Supervised { requests, shared, .. } = self {
+            *lock(shared) = None;
+            // When the supervisor is that far behind, it releases them.
+            let _ = requests.try_send(Request::Share { addresses, announce });
+        }
+    }
+
+    /// `None` until the supervisor has answered the last [`Self::share`].
+    fn share_result(&self) -> Option<Result<(), String>> {
+        match self {
+            Self::Supervised { shared, .. } => lock(shared).clone(),
+            Self::Direct { .. } => Some(Err(CANNOT_SHARE.into())),
         }
     }
 
@@ -601,6 +628,22 @@ impl ProxyModule {
 
     pub fn abilities(&self) -> Abilities {
         self.launcher.abilities()
+    }
+
+    /// Whether this instance can hold addresses for a pair.
+    pub fn can_share(&self) -> bool {
+        matches!(self.launcher, Launcher::Supervised { .. })
+    }
+
+    /// Asks for the addresses that this machine should have for the pair. To be
+    /// repeated every second.
+    pub fn share(&self, addresses: Vec<IpAddr>, announce: bool) {
+        self.launcher.share(addresses, announce);
+    }
+
+    /// What came of the last [`Self::share`], once that is known.
+    pub fn share_result(&self) -> Option<Result<(), String>> {
+        self.launcher.share_result()
     }
 
     /// Moves the proxy to a configuration; returns at once.
@@ -1474,6 +1517,7 @@ mod tests {
             requests,
             exit: Arc::default(),
             redirect: redirect.clone(),
+            shared: Arc::default(),
         };
         let plan = Plan { interfaces: vec!["br-lan".into()], port: 8443, others: true, ..Plan::default() };
         launcher.redirect(Some(&plan));
@@ -1486,6 +1530,28 @@ mod tests {
         *lock(&redirect) = Some(Ok(()));
         launcher.stop().await;
         assert_eq!(launcher.redirect_result(), None, "for the next process");
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn an_answer_about_addresses_belongs_to_the_last_question() {
+        let (requests, mut received) = mpsc::channel(4);
+        let shared = Arc::new(Mutex::new(Some(Ok(()))));
+        let launcher = Launcher::Supervised {
+            abilities: Abilities::default(),
+            requests,
+            exit: Arc::default(),
+            redirect: Arc::default(),
+            shared: shared.clone(),
+        };
+        let address: IpAddr = "10.0.0.53".parse().unwrap();
+        launcher.share(vec![address], true);
+        assert!(
+            matches!(received.recv().await, Some(Request::Share { addresses, announce: true }) if addresses == [address])
+        );
+        assert_eq!(launcher.share_result(), None, "the answer was to an earlier question");
+        *lock(&shared) = Some(Err("in use".into()));
+        assert_eq!(launcher.share_result(), Some(Err("in use".into())));
     }
 
     /// The next request to the supervisor, and when it came.
@@ -1522,6 +1588,7 @@ mod tests {
             requests,
             exit: Arc::default(),
             redirect: redirect.clone(),
+            shared: Arc::default(),
         };
         let module = ProxyModule::new(launcher, resolver, journal, &directory);
         let address = |interface: &str, address: &str| InterfaceAddress {

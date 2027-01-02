@@ -117,8 +117,8 @@ pub struct App {
     panel: OnceLock<Arc<Panel<App>>>,
     slots: Arc<TcpSlots>,
     /// Wakes the periodic work that rests while its feature is off.
-    configured: Notify,
-    started: Instant,
+    pub configured: Notify,
+    pub started: Instant,
 }
 
 #[derive(Clone, Default)]
@@ -776,6 +776,7 @@ impl App {
         });
 
         tokio::spawn(self.clone().follow_first());
+        tokio::spawn(self.clone().hold_shared_addresses());
         tokio::spawn(self.journal.clone().write_disk_log(FLUSH_INTERVAL));
         // DNS answers meanwhile.
         let journal = self.journal.clone();

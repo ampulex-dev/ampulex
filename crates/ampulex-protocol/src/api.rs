@@ -455,6 +455,12 @@ api_types! {
         /// Bytes of memory in the machine; 0 if unknown.
         #[serde(default)]
         pub memory: u64,
+        /// Whether it can hold the addresses in `pair.addresses`.
+        #[serde(default)]
+        pub can_hold: bool,
+        /// Whether it holds them, or tries to.
+        #[serde(default)]
+        pub holds: bool,
     }
 
     pub struct PairKey {
@@ -505,6 +511,8 @@ api_types! {
         pub role: PairRole,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub peer: Option<PairPeer>,
+        /// Whether this instance holds the shared addresses.
+        pub holds: bool,
     }
 
     /// The other instance.

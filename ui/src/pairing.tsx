@@ -26,8 +26,9 @@ export function Pairing({ children }: { children?: ComponentChildren }) {
       {data?.role === 'alone' && <Alone reload={reload} />}
       {data?.peer && (
         <>
-          <Peer peer={data.peer} isSecond={data.role === 'second'} reload={reload} />
+          <Peer peer={data.peer} isSecond={data.role === 'second'} holds={data.holds} />
           <Shared>{children}</Shared>
+          <End name={data.peer.hello.name} reload={reload} />
         </>
       )}
     </Card>
@@ -81,7 +82,8 @@ function Alone({ reload }: { reload: () => void }) {
   );
 }
 
-function Peer({ peer, isSecond, reload }: { peer: PairPeer; isSecond: boolean; reload: () => void }) {
+function Peer({ peer, isSecond, holds }: { peer: PairPeer; isSecond: boolean; holds: boolean }) {
+  const shared = useStore((s) => (s.value<string[] | undefined>('pair.addresses') ?? []).join(', '));
   const { hello, reachable, problem } = peer;
   // It leads on to HTTPS if the panel there has it.
   const panel = hello.panel[0] && `http://${hello.panel[0]}/`;
@@ -104,24 +106,40 @@ function Peer({ peer, isSecond, reload }: { peer: PairPeer; isSecond: boolean; r
           ? 'Shared settings are changed there. Ports, limits, the panel and the log belong to this instance.'
           : 'It takes its settings from this instance.'}
       </p>
-      {dns.length > 0 && (
+      {shared && (
+        <p class="help">
+          Devices need only the shared address as DNS server: <code>{shared}</code>.{' '}
+          {holds
+            ? 'This instance answers there now.'
+            : reachable && hello.holds && hello.can_hold
+              ? `“${hello.name}” answers there now.`
+              : 'No instance answers there now.'}
+        </p>
+      )}
+      {!shared && dns.length > 0 && (
         <p class="help">
           Devices need both DNS servers, from the DHCP settings of your router: this one and{' '}
           <code>{dns.join(', ')}</code>.
         </p>
       )}
-      <Action
-        kind="danger"
-        confirm={`End the pairing with “${hello.name}”? Both keep the settings that they have now.`}
-        run={async () => {
-          await call('DELETE', '/pair');
-          reload();
-          await store.load(store.saved);
-        }}
-      >
-        End the pairing
-      </Action>
     </>
+  );
+}
+
+/** Below the settings, away from what people change often. */
+function End({ name, reload }: { name: string; reload: () => void }) {
+  return (
+    <Action
+      kind="danger"
+      confirm={`End the pairing with “${name}”? Both keep the settings that they have now.`}
+      run={async () => {
+        await call('DELETE', '/pair');
+        reload();
+        await store.load(store.saved);
+      }}
+    >
+      End the pairing
+    </Action>
   );
 }
 

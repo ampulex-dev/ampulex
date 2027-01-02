@@ -8,7 +8,7 @@ use ampulex_protocol::{
     net::InterfaceAddress,
 };
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -49,6 +49,13 @@ impl ProxyModule {
     }
     pub fn abilities(&self) -> Abilities {
         Abilities::default()
+    }
+    pub fn can_share(&self) -> bool {
+        false
+    }
+    pub fn share(&self, _: Vec<IpAddr>, _: bool) {}
+    pub fn share_result(&self) -> Option<Result<(), String>> {
+        Some(Err("this build cannot hold them | expected: the full build, started as root on Linux".into()))
     }
     pub fn configure(&self, _: &Config, _: &[InterfaceAddress]) {}
     pub fn configure_networks(&self, _: &Config, _: &[InterfaceAddress]) {}

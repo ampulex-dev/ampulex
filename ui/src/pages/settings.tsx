@@ -161,6 +161,12 @@ export function Settings() {
           label="On an OpenWrt router, name both DNS servers over DHCP"
           help="For the instance from the OpenWrt package. Other routers need both addresses by hand."
         />
+        <Lines
+          path="pair.addresses"
+          label="Shared addresses for DNS"
+          placeholder="192.168.1.53"
+          help="Free addresses of your network, outside the DHCP range. The instance that works answers there, so devices need no second DNS server. Both need the full build, started as root on Linux."
+        />
       </Pairing>
       <Raw />
     </>
