@@ -41,6 +41,7 @@ fn main() {
         CheckRequest,
         CheckResult,
         SeenDevice,
+        PolicyInEffect,
         Interface,
         PauseRequest,
         Pauses,

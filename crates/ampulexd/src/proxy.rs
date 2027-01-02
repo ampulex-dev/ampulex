@@ -817,6 +817,15 @@ impl ProxyModule {
         }
     }
 
+    /// Ends the connections of devices with these policies in the configuration,
+    /// which a schedule gave another one.
+    pub async fn end_connections(&self, policies: Vec<String>) {
+        let outgoing = lock(&self.state).outgoing.clone();
+        if let Some(outgoing) = outgoing {
+            let _ = outgoing.send(ToProxy::EndConnections { policies }).await;
+        }
+    }
+
     pub fn clear_passthrough(&self) {
         *lock(&self.pairs.current) = Passthrough::default();
         self.pairs.save();
@@ -1135,7 +1144,13 @@ impl ProxyModule {
         let duration = started.elapsed().as_micros() as u32;
         let kind = if secure { ProxyKind::Tls } else { ProxyKind::Http };
         self.log(client, host, kind, outcome, duration, reason, None);
-        Decision { action, addresses, lists, was_refused: was_refused && action == Action::Inspect }
+        Decision {
+            action,
+            addresses,
+            lists,
+            was_refused: was_refused && action == Action::Inspect,
+            scheduled_policy: filter.policy.scheduled_policy(who).map(str::to_owned),
+        }
     }
 
     #[expect(clippy::too_many_arguments, reason = "one call per field of the entry reads best")]
@@ -2303,6 +2318,72 @@ mod tests {
         let reason = logged.entries[0].reason.as_ref().expect("a reason in the log");
         assert_eq!(reason.lists, [ampulex_policy::DEVICE_PAUSE]);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn the_proxy_follows_the_policy_that_a_schedule_puts_in_place() {
+        let directory = std::env::temp_dir().join(format!("ampulexd-schedule-{}", std::process::id()));
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        let window = ampulex_protocol::config::ScheduleConfig {
+            days: vec![ampulex_protocol::config::Weekday::Mon],
+            from: "21:00".into(),
+            to: "07:00".into(),
+            policy: "night".into(),
+        };
+        config.policy = vec![
+            PolicyConfig { name: "kids".into(), schedule: vec![window], ..Default::default() },
+            PolicyConfig {
+                name: "night".into(),
+                block_all: true,
+                allow: vec!["school.example".into()],
+                lists: Some(Vec::new()),
+                ..Default::default()
+            },
+        ];
+        config.filter.list[0].enabled = true;
+        config.device = vec![DeviceConfig {
+            id: "tablet".into(),
+            matches: vec!["192.168.1.9".into(), "fd00::9".into()],
+            policy: "kids".into(),
+            level: Some(Level::Inspect),
+            ..Default::default()
+        }];
+        let module = module_with(&directory, &config);
+        let decide = async |client: &str, host: &str| {
+            let decision = module.decide(client.parse().unwrap(), host, false, true, true).await;
+            (decision.action, decision.lists, decision.scheduled_policy)
+        };
+        let kids = || Some("kids".to_owned());
+        for client in ["192.168.1.9", "fd00::9"] {
+            assert_eq!(decide(client, "news.example").await, (Action::Inspect, None, kids()), "{client}");
+        }
+        let phase = ampulex_policy::Phase { window: Some(0), until: u64::MAX };
+        module.resolver.filter().policy.set_phase("kids", phase);
+        for client in ["192.168.1.9", "fd00::9"] {
+            assert_eq!(decide(client, "news.example").await, (Action::Block, None, kids()), "{client}");
+            let allowed = (Action::Inspect, Some(Vec::new()), kids());
+            assert_eq!(decide(client, "www.school.example").await, allowed, "{client}");
+        }
+        // Without a name inside TLS, the proxy asks about the address.
+        for (host, action) in [("192.168.1.3", Action::Inspect), ("192.0.2.1", Action::Block)] {
+            assert_eq!(decide("192.168.1.9", host).await.0, action, "{host}");
+        }
+        assert_eq!(decide("192.168.1.10", "news.example").await.2, None, "a device without a schedule");
+        assert!(module.resolver.pause_device("tablet", 60));
+        assert_eq!(decide("192.168.1.9", "news.example").await.0, Action::Pass, "during a pause");
+
+        // Without a process there is nobody to tell.
+        module.end_connections(vec!["kids".into()]).await;
+        let (outgoing, mut received) = mpsc::channel(1);
+        lock(&module.state).outgoing = Some(outgoing);
+        module.end_connections(vec!["kids".into()]).await;
+        let message = received.try_recv().unwrap();
+        assert!(
+            matches!(&message, ToProxy::EndConnections { policies } if policies == &["kids"]),
+            "received: {message:?} | expected: EndConnections"
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[tokio::test]

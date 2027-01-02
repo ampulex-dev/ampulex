@@ -36,6 +36,7 @@ cd ui && bun run api
 ```
 
 `bun run services` in `ui` updates the catalog of well-known services. Read the diff and the rules that it leaves out.
+`bun run time-zones` updates the table of time zones in the same way.
 
 On Linux, as root, `crates/ampulexd/tests/gateway.sh target/debug/ampulexd` tests transparent mode in network namespaces.
 `bench/budgets.sh` checks size and memory. Programs that intercept local connections, such as AdGuard for Windows, make

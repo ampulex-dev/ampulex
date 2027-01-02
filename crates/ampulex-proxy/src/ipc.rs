@@ -134,6 +134,10 @@ pub enum ToProxy {
     },
     /// Takes the root of the paired instance in place of the own one.
     JoinCa(PairCertified),
+    /// Ends connections whose decision had one of these as `scheduled_policy`.
+    EndConnections {
+        policies: Vec<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -213,6 +217,9 @@ pub struct Decision {
     /// The client refused our certificate for this host before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub was_refused: bool,
+    /// The policy of the client in the configuration, if it has a schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_policy: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

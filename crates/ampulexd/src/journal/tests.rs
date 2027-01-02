@@ -1188,6 +1188,25 @@ fn counts_come_back_only_if_every_device_is_in_the_log() {
     assert!(!logs_everything(&config), "two policies log less");
     config.device.clear();
     assert!(logs_everything(&config), "no device uses those policies");
+    let window = ampulex_protocol::config::ScheduleConfig {
+        days: vec![ampulex_protocol::config::Weekday::Mon],
+        from: "21:00".into(),
+        to: "07:00".into(),
+        policy: "guests".into(),
+    };
+    config.policy.push(ampulex_protocol::config::PolicyConfig {
+        name: "work".into(),
+        schedule: vec![window],
+        ..Default::default()
+    });
+    assert!(logs_everything(&config), "no device uses the policy with the schedule");
+    config.device.push(ampulex_protocol::config::DeviceConfig {
+        id: "laptop".into(),
+        policy: "work".into(),
+        ..Default::default()
+    });
+    assert!(!logs_everything(&config), "on Mondays, a device logs nothing");
+    config.device.clear();
     config.log.queries = LogMode::Off;
     assert!(!logs_everything(&config), "the network logs nothing");
     config.policy[0].name = DEFAULT_POLICY.into();

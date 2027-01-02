@@ -769,6 +769,18 @@ fn finish_reply(out: &mut Vec<u8>, request: &[u8], query: &Query, age: Option<Ag
     }
 }
 
+/// Lowers the TTLs of a reply to `longest`.
+pub fn cap_ttls(reply: &mut [u8], longest: u32) {
+    let Ok(mut at) = Records::new(reply).map(|records| records.at) else { return };
+    while let Ok(record) = Record::read(reply, at, Section::Answer) {
+        // The TTL of an EDNS record has flags.
+        if record.rtype != qtype::OPT && record.ttl > longest {
+            reply[record.ttl_at..record.ttl_at + 4].copy_from_slice(&longest.to_be_bytes());
+        }
+        at = record.end;
+    }
+}
+
 /// The EDNS option that only fills a message (RFC 7830).
 const PADDING: u16 = 12;
 /// Answers to clients that pad are filled to a multiple of this (RFC 8467).
@@ -1232,6 +1244,27 @@ mod tests {
         let plain = reply.clone();
         pad(&mut reply);
         assert_eq!(reply, plain);
+    }
+
+    #[test]
+    fn capped_ttls_leave_shorter_ones_and_edns_alone() {
+        let query =
+            Query { edns: Some(Edns { udp_payload: 1232, dnssec_ok: true }), ..query("a.b", qtype::A) };
+        let addresses = ["10.0.0.1", "10.0.0.2"].map(|address| address.parse().unwrap());
+        for (ttl, data, count) in [(300, LocalData::Addresses(&addresses), 2), (300, LocalData::Empty, 1)] {
+            let mut reply = Vec::new();
+            write_local(&mut reply, &query.encode(1, false), &query, rcode::NOERROR, data, ttl, MAX_MESSAGE);
+            let before = reply.clone();
+            cap_ttls(&mut reply, 301);
+            assert_eq!(reply, before, "TTLs that are not longer");
+            cap_ttls(&mut reply, 20);
+            let found: Vec<_> = Records::new(&reply).unwrap().map(|r| r.unwrap()).collect();
+            let (edns, others) = found.split_last().unwrap();
+            assert_eq!(edns.ttl, 1 << 15, "the flag of DNSSEC in {data:?}");
+            assert_eq!(others.iter().map(|r| r.ttl).collect::<Vec<_>>(), vec![20; count], "{data:?}");
+            assert_eq!(freshness(&reply), 20, "{data:?}");
+        }
+        cap_ttls(&mut [0; 5], 1);
     }
 
     #[test]

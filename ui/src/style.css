@@ -409,6 +409,9 @@ textarea {
 textarea.code {
   margin-bottom: 0.75rem;
 }
+.items + .halves {
+  margin-top: 1rem;
+}
 /* Columns of one width on all cards, so that fields line up and stay short. */
 .grid,
 .halves {

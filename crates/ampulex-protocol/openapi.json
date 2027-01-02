@@ -511,6 +511,7 @@
             "default": {
               "extra_authorities": [],
               "name": "Ampulex",
+              "time_zone": "",
               "workers": 0
             }
           },
@@ -1849,6 +1850,11 @@
             },
             "type": "array"
           },
+          "block_all": {
+            "default": false,
+            "description": "Blocks every name except those in `allow` and those of this network.",
+            "type": "boolean"
+          },
           "block_ipv6": {
             "default": null,
             "description": "Instead of `dns.block_ipv6`.",
@@ -1918,6 +1924,14 @@
             "description": "Search engines answer with filtered results, if they offer a host name for that.",
             "type": "boolean"
           },
+          "schedule": {
+            "default": [],
+            "description": "When other policies take the place of this one. Where two of them\noverlap, the first one counts.",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleConfig"
+            },
+            "type": "array"
+          },
           "services": {
             "default": [],
             "description": "Ids of well-known services that are blocked, such as `youtube`.",
@@ -1939,6 +1953,32 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "PolicyInEffect": {
+        "description": "What the schedule of a policy says now.",
+        "properties": {
+          "in_effect": {
+            "description": "The policy that its devices have now: itself, or that of an open window.",
+            "type": "string"
+          },
+          "policy": {
+            "type": "string"
+          },
+          "until": {
+            "description": "Unix time in seconds at which that changes. Missing if it never does, or\nwhile the clock of the server is wrong.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "policy",
+          "in_effect"
+        ],
         "type": "object"
       },
       "PoolConfig": {
@@ -2347,6 +2387,37 @@
         ],
         "type": "object"
       },
+      "ScheduleConfig": {
+        "additionalProperties": false,
+        "description": "A time of the week at which another policy counts.",
+        "properties": {
+          "days": {
+            "description": "The days on which it begins. Without this setting, every day.",
+            "items": {
+              "$ref": "#/components/schemas/Weekday"
+            },
+            "type": "array"
+          },
+          "from": {
+            "description": "Local time, such as `21:00`.",
+            "type": "string"
+          },
+          "policy": {
+            "description": "The policy that counts. Its own schedule does not.",
+            "type": "string"
+          },
+          "to": {
+            "description": "On the next day if it is not later than `from`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "policy"
+        ],
+        "type": "object"
+      },
       "SeenDevice": {
         "description": "A client seen recently, configured or not.",
         "properties": {
@@ -2422,6 +2493,11 @@
           "name": {
             "default": "Ampulex",
             "description": "Name shown in the panel and on the enrollment page.",
+            "type": "string"
+          },
+          "time_zone": {
+            "default": "",
+            "description": "For the schedules of policies: a name such as `Europe/Paris`, or a\nPOSIX rule such as `<-03>3`.",
             "type": "string"
           },
           "workers": {
@@ -2786,6 +2862,18 @@
           "latency_us"
         ],
         "type": "object"
+      },
+      "Weekday": {
+        "enum": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat",
+          "sun"
+        ],
+        "type": "string"
       },
       "YoutubeMode": {
         "enum": [
@@ -4114,6 +4202,45 @@
           }
         ],
         "summary": "Query log, newest first"
+      }
+    },
+    "/api/v1/schedules": {
+      "get": {
+        "operationId": "Schedules",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PolicyInEffect"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Policies with a schedule and the ones that count in their place now"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Policies with a schedule and the ones that count in their place now"
       }
     },
     "/api/v1/services": {

@@ -18,13 +18,15 @@ use arc_swap::ArcSwap;
 use aws_lc_rs::hmac;
 use rustls::{ClientConfig, RootCertStore, client::Resumption};
 use std::{
+    collections::HashMap,
     net::IpAddr,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
+use tokio::sync::watch;
 
 /// Connections above the limit still pass, unfiltered, up to this many times it.
 const HARD_LIMIT_FACTOR: u32 = 4;
@@ -58,6 +60,7 @@ pub struct Shared {
     pub totals: Totals,
     pub connections: AtomicU32,
     per_client: Arc<Shares<IpAddr>>,
+    pub policy_changes: watch::Sender<PolicyChanges>,
     pub failures: ArcSwap<Vec<String>>,
     pub page_addresses: crate::enroll::PageAddresses,
 }
@@ -89,12 +92,57 @@ pub fn random_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A policy with a schedule, and how many changes there were before it decided.
+pub struct DecidedBy {
+    pub policy: String,
+    pub after: u64,
+}
+
+/// When schedules last replaced policies, or brought them back.
+#[derive(Default)]
+pub struct PolicyChanges {
+    count: u64,
+    /// The number of the last change of each policy. The core names only those of
+    /// the configuration.
+    last: HashMap<String, u64>,
+}
+
+impl PolicyChanges {
+    fn add(&mut self, policies: Vec<String>) {
+        self.count += 1;
+        self.last.extend(policies.into_iter().map(|policy| (policy, self.count)));
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Whether the policy was replaced since the decision.
+    pub fn affect(&self, decided: &DecidedBy) -> bool {
+        self.last.get(&decided.policy).is_some_and(|change| *change > decided.after)
+    }
+}
+
 /// A counted connection.
 pub struct Slot {
     shared: Arc<Shared>,
     _share: Share<IpAddr>,
     /// Over the limit: connect, but do not spend resources on filtering.
     pub unfiltered: bool,
+    /// What the first decision for the connection depends on, if that can change.
+    pub decided: OnceLock<DecidedBy>,
+}
+
+impl Slot {
+    /// Returns when another policy takes the place of the one that decided about
+    /// the connection.
+    async fn policy_changed(&self) {
+        let mut changes = self.shared.policy_changes.subscribe();
+        while !self.decided.get().is_some_and(|own| changes.borrow_and_update().affect(own)) {
+            // `self` keeps the sender, so this never fails.
+            let _ = changes.changed().await;
+        }
+    }
 }
 
 impl Drop for Slot {
@@ -112,9 +160,16 @@ pub struct Held {
 }
 
 impl Held {
-    /// Runs `work` until it ends or the client's connection is idle too long.
+    /// Runs `work` until it ends, the client's connection is idle too long or a
+    /// schedule gives the client another policy.
     pub async fn run(self, work: impl Future<Output = ()> + Unpin) {
-        self.activity.until_idle(IDLE, work).await;
+        let Self { slot, activity } = self;
+        // Boxed, or each future around this one would have room for it as well.
+        let mut policy_changed = Box::pin(async move { slot.policy_changed().await });
+        tokio::select! {
+            _ = activity.until_idle(IDLE, work) => {}
+            () = &mut policy_changed => {}
+        }
     }
 }
 
@@ -141,6 +196,7 @@ impl Shared {
             totals: Totals::default(),
             connections: Default::default(),
             per_client: Default::default(),
+            policy_changes: Default::default(),
             failures: Default::default(),
             page_addresses: Default::default(),
         })
@@ -151,7 +207,8 @@ impl Shared {
         let settings = self.settings.load();
         let share = self.per_client.take(canonical(client));
         let of_client = share.count;
-        let mut slot = Slot { shared: self.clone(), _share: share, unfiltered: false };
+        let mut slot =
+            Slot { shared: self.clone(), _share: share, unfiltered: false, decided: OnceLock::new() };
         let before = self.connections.fetch_add(1, Ordering::Relaxed);
         // One device must not use up what the others need.
         if of_client > (settings.max_connections / 2).max(MIN_PER_CLIENT) {
@@ -163,6 +220,10 @@ impl Shared {
         slot.unfiltered = true;
         let within = before < settings.max_connections.saturating_mul(HARD_LIMIT_FACTOR);
         (settings.over_limit == OverLimit::Passthrough && within).then_some(slot)
+    }
+
+    pub fn end_connections(&self, policies: Vec<String>) {
+        self.policy_changes.send_modify(|changes| changes.add(policies));
     }
 
     /// Path of our own requests in pages of `host`. It differs for each client

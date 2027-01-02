@@ -694,6 +694,74 @@ fn a_policy_blocks_services_and_the_log_names_them() {
     assert_eq!(daemon.api("POST", "/config/reload", None).status, 200, "the unknown service stops a reload");
 }
 
+/// A time zone in which it will be 12:00 in so many seconds.
+fn zone_with_noon_in(seconds: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let west = (now + seconds + 12 * 3600) % 86_400;
+    format!("XXX{}:{:02}:{:02}", west / 3600, west / 60 % 60, west % 60)
+}
+
+#[test]
+fn a_schedule_replaces_the_policy_of_a_device() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "[[device]]\nid = \"tv\"\nmatch = [\"127.0.0.1\"]\n");
+    assert_eq!(daemon.api("GET", "/schedules", None).json(), json!([]));
+    let save = |change: &dyn Fn(&mut Value)| {
+        let mut document = daemon.api("GET", "/config", None).json();
+        change(&mut document["config"]);
+        daemon.api("PUT", "/config", Some(&document))
+    };
+    let with_schedule = |config: &mut Value| {
+        let window = json!({ "from": "12:00", "to": "11:00", "policy": "night" });
+        config["policy"] = json!([
+            { "name": "kids", "schedule": [window] },
+            { "name": "night", "block_all": true, "allow": ["school.example"] },
+        ]);
+        config["device"][0]["policy"] = json!("kids");
+    };
+    let refused = save(&with_schedule);
+    assert_eq!(refused.status, 422, "without a time zone: {}", refused.body);
+    assert_eq!(refused.json()["issues"][0]["path"], "server.time_zone", "{}", refused.body);
+
+    let zone = zone_with_noon_in(4);
+    let saved = save(&|config| {
+        with_schedule(config);
+        config["server"]["time_zone"] = json!(zone);
+    });
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let in_effect = || {
+        let schedules = daemon.api("GET", "/schedules", None).json();
+        assert_eq!(schedules[0]["policy"], "kids", "{schedules}");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let left = schedules[0]["until"].as_u64().unwrap().saturating_sub(now);
+        (schedules[0]["in_effect"].as_str().unwrap().to_owned(), left)
+    };
+    assert!(matches!(in_effect(), (policy, 0..=4) if policy == "kids"), "{:?}", in_effect());
+    let answer = daemon.resolve_at(daemon.dns, "news.example", false).unwrap();
+    assert_eq!(answer.addresses().len(), 1);
+    assert!(answer.ttl <= 10, "TTL: {} | expected: no more than the smallest one", answer.ttl);
+
+    let started = Instant::now();
+    while in_effect().0 != "night" {
+        assert!(started.elapsed() < Duration::from_secs(20), "the window did not open: {:?}", in_effect());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!((82_000..=82_800).contains(&in_effect().1), "{:?} | expected: about 23 hours", in_effect());
+    assert_eq!(daemon.resolve("news.example"), "0.0.0.0");
+    assert_eq!(daemon.resolve("www.school.example"), "192.0.2.1");
+    let check = daemon.api("POST", "/check", Some(&json!({ "domain": "news.example" }))).json();
+    let reason = json!({ "lists": ["policy:night"], "rule": "block_all" });
+    assert_eq!((&check["policy"], &check["reason"]), (&json!("night"), &reason), "{check}");
+    let page = daemon.api("GET", "/queries?outcome=blocked", None).json();
+    assert_eq!(page["entries"][0]["reason"], reason, "in the log: {page}");
+
+    // Other settings do not take the window away, not even for a moment.
+    assert_eq!(save(&|config| config["filter"]["rules"] = json!(["x.example"])).status, 200);
+    assert_eq!(daemon.resolve("news.example"), "0.0.0.0", "after another change");
+    assert_eq!(save(&|config| config["policy"][0]["schedule"] = json!([])).status, 200);
+    assert_eq!(daemon.resolve("news.example"), "192.0.2.1", "without the schedule");
+}
+
 #[test]
 fn only_changes_of_dns_settings_empty_the_cache() {
     let upstream = FakeUpstream::start();

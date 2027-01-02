@@ -97,6 +97,13 @@ minimal OpenWrt build, configurable limits, and an enrollment page served by Amp
   version: it treats the download as untrusted, leaves out rules that Ampulex cannot apply, and names them in
   `crates/ampulex-policy/src/services.txt`, whose diff is read before a commit. The data is GPL-3.0, so it stays out of
   `ampulex-protocol`. That crate checks only the form of an id, and the daemon warns about unknown ones.
+- **Time zones** are a table of 597 names with the POSIX rule that each has now, 8.6 KB in the program. Minimal systems
+  such as OpenWrt have no zone files, and schedules need no times of the past. `bun run time-zones` in `ui` takes a new version
+  of the IANA database and names the zones in `crates/ampulex-protocol/src/time_zones.txt` that do not follow their rule yet.
+- **Schedules** change which policy counts only when a time begins or ends. The daemon reads the clock and tells
+  `ampulex-policy`, so a query looks up its policy as before. Only answers for devices with a schedule need the time, to
+  limit their TTL. The release date of the time zone table is the earliest time that a clock can show: it is the same in
+  each build of a version.
 - **The query log in memory** consists of encoded blocks of 16 KiB that need nothing from outside. The oldest block leaves
   as a whole. Full blocks never change, so statistics and searches share them and read without the lock that DNS needs. A
   block that leaves meanwhile stays in memory, outside `limits.log_memory`, until its last reader is done.

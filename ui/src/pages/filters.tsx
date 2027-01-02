@@ -1,5 +1,13 @@
 import { useEffect, useState } from 'preact/hooks';
-import type { DeviceConfig, ListConfig, ListStatus, PolicyConfig, Service } from '../api.gen.ts';
+import type {
+  DeviceConfig,
+  ListConfig,
+  ListStatus,
+  PolicyConfig,
+  ScheduleConfig,
+  Service,
+  Weekday,
+} from '../api.gen.ts';
 import { get, messageOf, post } from '../api.ts';
 import { Lines, Num, Select, Switch, Text, Toggle } from '../fields.tsx';
 import { bytes, number } from '../format.ts';
@@ -102,20 +110,49 @@ function moveDevices(name: string, next: string) {
   );
 }
 
-/** Removes a policy and, if devices use it, asks first and gives them the default one. */
+/** Changes the times at which a schedule puts the policy `name` in place: to `next`, or without them. */
+function changeSchedules(name: string, next: string | null) {
+  const policies = currentPolicies();
+  if (!policies.some((p) => p.schedule.some((time) => time.policy === name))) return;
+  store.set(
+    'policy',
+    policies.map((policy) => ({
+      ...policy,
+      schedule: policy.schedule.flatMap((time) =>
+        time.policy !== name ? [time] : next === null ? [] : [{ ...time, policy: next }],
+      ),
+    })),
+  );
+}
+
+/**
+ * Removes a policy. If devices or schedules use it, asks first, gives the devices
+ * the default one and removes those times of the schedules.
+ */
 function removePolicy(index: number) {
   const name = currentPolicies()[index]?.name ?? '';
-  const users = sharedName(name, index)
+  const isShared = sharedName(name, index);
+  const devices = isShared ? [] : store.value<DeviceConfig[]>('device').filter((d) => d.policy === name);
+  const schedules = isShared
     ? []
-    : store.value<DeviceConfig[]>('device').filter((d) => d.policy === name);
-  if (users.length > 0) {
-    const effect =
+    : currentPolicies().filter((p, n) => n !== index && p.schedule.some((time) => time.policy === name));
+  if (devices.length + schedules.length > 0) {
+    const users = [
+      ...devices.map((d) => d.name || d.id),
+      ...schedules.map((p) => `the schedule of “${p.name}”`),
+    ];
+    const effects =
       name === DEFAULT_POLICY
-        ? 'Without it, the built-in “default” applies every list to them.'
-        : 'They move to the policy “default”.';
-    const names = users.map((d) => d.name || d.id).join(', ');
-    if (!window.confirm(`Used by: ${names}. ${effect} Remove it?`)) return;
-    moveDevices(name, DEFAULT_POLICY);
+        ? ['Without it, the built-in “default” applies every list to them.']
+        : [
+            ...(devices.length > 0 ? ['They move to the policy “default”.'] : []),
+            ...(schedules.length > 0 ? ['Its times leave the schedule.'] : []),
+          ];
+    if (!window.confirm(`Used by: ${users.join(', ')}. ${effects.join(' ')} Remove it?`)) return;
+    if (name !== DEFAULT_POLICY) {
+      moveDevices(name, DEFAULT_POLICY);
+      changeSchedules(name, null);
+    }
   }
   store.removeAt('policy', index);
 }
@@ -369,6 +406,8 @@ function Policies() {
       allow: [],
       refused_certificate: 'pass',
       safe_search: false,
+      block_all: false,
+      schedule: [],
     });
   };
   return (
@@ -389,6 +428,7 @@ function Policies() {
           <Policy key={index} index={index} />
         ))}
       </ul>
+      <TimeZone />
     </Card>
   );
 }
@@ -486,6 +526,130 @@ function ServiceChoice({ path }: { path: string }) {
   );
 }
 
+/** Shown once it matters, as most networks have no schedule. */
+function TimeZone() {
+  const isUsed = useStore(
+    (s) =>
+      !!s.value<string>('server.time_zone') ||
+      s.issue('server.time_zone') !== undefined ||
+      s.value<PolicyConfig[]>('policy').some((p) => p.schedule.length > 0),
+  );
+  if (!isUsed) return null;
+  return (
+    <div class="halves">
+      <Text
+        path="server.time_zone"
+        label="Time zone of the schedules"
+        placeholder="Europe/Paris"
+        list="time-zones"
+      />
+      <datalist id="time-zones">
+        {Intl.supportedValuesOf('timeZone').map((name) => (
+          <option key={name} value={name} />
+        ))}
+      </datalist>
+    </div>
+  );
+}
+
+const WEEKDAYS: [Weekday, string][] = [
+  ['mon', 'Mon'],
+  ['tue', 'Tue'],
+  ['wed', 'Wed'],
+  ['thu', 'Thu'],
+  ['fri', 'Fri'],
+  ['sat', 'Sat'],
+  ['sun', 'Sun'],
+];
+
+const timesText = (schedule: ScheduleConfig[]) => {
+  const [first] = schedule;
+  if (!first) return 'The same at any time';
+  return schedule.length === 1
+    ? `${first.policy} from ${first.from} to ${first.to}`
+    : `${schedule.length} times of the week`;
+};
+
+/** The times at which another policy takes the place of this one. */
+function Schedule({ policy }: { policy: number }) {
+  const path = `policy.${policy}.schedule`;
+  const schedule = useStore((s) => s.value<ScheduleConfig[]>(path));
+  const [list, adding] = useAdding<HTMLUListElement>(schedule.length);
+  const add = () => {
+    if (!store.value<string>('server.time_zone'))
+      store.set('server.time_zone', Intl.DateTimeFormat().resolvedOptions().timeZone);
+    store.append(path, {
+      days: WEEKDAYS.map(([day]) => day),
+      from: '21:00',
+      to: '07:00',
+      policy: currentPolicies().find((_, n) => n !== policy)?.name ?? DEFAULT_POLICY,
+    });
+  };
+  return (
+    <details>
+      <summary>
+        <span class="grow">
+          Schedule
+          <span class="help">{timesText(schedule)}</span>
+        </span>
+      </summary>
+      <div>
+        <p class="help">
+          At these times, another policy takes the place of this one. Where two overlap, the first one counts.
+        </p>
+        <ul class="items" ref={list}>
+          {schedule.map((_, index) => (
+            <ScheduledTime key={index} policy={policy} index={index} />
+          ))}
+        </ul>
+        <button type="button" onClick={() => adding(add)}>
+          Add time
+        </button>
+      </div>
+    </details>
+  );
+}
+
+function ScheduledTime({ policy, index }: { policy: number; index: number }) {
+  const path = `policy.${policy}.schedule.${index}`;
+  const days = useStore((s) => s.value<Weekday[] | undefined>(`${path}.days`)) ?? [];
+  const issue = useStore((s) => s.issue(`${path}.days`));
+  const endsNextDay = useStore((s) => {
+    const time = s.value<ScheduleConfig | undefined>(path);
+    return !!time?.to && time.to <= time.from;
+  });
+  const names = useStoreCopy((s) => [
+    ...new Set([DEFAULT_POLICY, ...s.value<PolicyConfig[]>('policy').map((p) => p.name)]),
+  ]);
+  return (
+    <li>
+      <fieldset class="field" data-path={`${path}.days`}>
+        <legend>Begins on</legend>
+        <div class="chips">
+          {WEEKDAYS.map(([day, label]) => (
+            <Chip key={day} on={days.includes(day)} onClick={() => store.toggle(`${path}.days`, day)}>
+              {label}
+            </Chip>
+          ))}
+        </div>
+        {issue && <p class="issue">{issue}</p>}
+      </fieldset>
+      <div class="record">
+        <Select path={`${path}.policy`} label="Policy" options={names.map((name) => [name, name])} />
+        <Text path={`${path}.from`} label="From" type="time" />
+        <Text path={`${path}.to`} label="To" type="time" help={endsNextDay && 'On the next day.'} />
+        <button
+          type="button"
+          class="danger"
+          onClick={() => store.removeAt(`policy.${policy}.schedule`, index)}
+        >
+          Remove
+        </button>
+      </div>
+    </li>
+  );
+}
+
 function Policy({ index }: { index: number }) {
   const policy = useStore((s) => s.value<PolicyConfig | undefined>(`policy.${index}`));
   const lists = useStoreCopy((s) =>
@@ -508,8 +672,10 @@ function Policy({ index }: { index: number }) {
     ].some((value) => value !== undefined && value !== null);
   // Devices on “default” have no policy of their own, so they stay there.
   const rename = (before: string, after: string) => {
-    if (before !== DEFAULT_POLICY && !sharedName(before, index) && !sharedName(after, index))
+    if (before !== DEFAULT_POLICY && !sharedName(before, index) && !sharedName(after, index)) {
       moveDevices(before, after);
+      changeSchedules(before, after);
+    }
   };
   const toggle = (id: string) => store.toggle(`${path}.lists`, id);
   const chosen = policy.lists ?? [];
@@ -520,19 +686,30 @@ function Policy({ index }: { index: number }) {
           <span class="grow">
             <strong>{policy.name}</strong>
             <span class="help">
-              {policy.blocking
-                ? policy.lists
-                  ? `${chosen.length} of ${lists.length} lists`
-                  : 'All lists'
-                : 'Blocks nothing'}
-              {policy.blocking && policy.services.length > 0 && `, ${servicesText(policy.services.length)}`}
+              {!policy.blocking
+                ? 'Blocks nothing'
+                : policy.block_all
+                  ? 'Only allowed names'
+                  : policy.lists
+                    ? `${chosen.length} of ${lists.length} lists`
+                    : 'All lists'}
+              {policy.blocking &&
+                !policy.block_all &&
+                policy.services.length > 0 &&
+                `, ${servicesText(policy.services.length)}`}
               {devices > 0 && `, ${devices} ${devices === 1 ? 'device' : 'devices'}`}
+              {policy.schedule.length > 0 && ', with a schedule'}
             </span>
           </span>
         </summary>
         <div class="grid">
           <Text path={`${path}.name`} label="Name" onCommit={rename} />
           <Toggle path={`${path}.blocking`} label="Block" help="Off lets everything through." />
+          <Toggle
+            path={`${path}.block_all`}
+            label="Only allowed names"
+            help="Blocks every name except those below and those of your own network."
+          />
           <fieldset class="field wide" data-path={`${path}.lists`}>
             <legend>Lists</legend>
             <div class="chips">
@@ -565,6 +742,7 @@ function Policy({ index }: { index: number }) {
           </div>
         </div>
         <Services path={`${path}.services`} />
+        <Schedule policy={index} />
         <Details open={hasMore}>
           <summary>More settings</summary>
           <div class="grid">

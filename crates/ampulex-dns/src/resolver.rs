@@ -29,7 +29,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     sync::{Notify, watch},
@@ -44,6 +44,9 @@ const PRIVATE_RELAY: [&str; 2] = ["mask.icloud.com", "mask-h2.icloud.com"];
 /// Those of an upstream would lead them past this one.
 const RESOLVER_INFO: &str = "resolver.arpa";
 const LOCAL_TTL: u32 = 300;
+/// The longest that a device keeps an answer, in seconds, when the policy that
+/// it came from ends sooner. Less would make devices ask for each connection.
+const LAST_TTL: u64 = 10;
 /// How long a failed resolution answers the same question, so that a broken
 /// name does not reach the upstreams again and again (RFC 9520).
 const FAILURE_MEMORY: Duration = Duration::from_secs(5);
@@ -132,6 +135,21 @@ fn lower(name: &str) -> String {
 /// The name and its parents, most specific first.
 fn suffixes(name: &str) -> impl Iterator<Item = &str> {
     std::iter::successors((!name.is_empty()).then_some(name), |n| n.split_once('.').map(|(_, parent)| parent))
+}
+
+/// Whether a name can be that of a machine here. The root has no dot either.
+fn is_single_label(name: &str) -> bool {
+    !name.is_empty() && !name.contains('.') && !name.contains(':')
+}
+
+/// Keeps a device from using an answer for long after another policy takes the
+/// place of the one that it came from.
+fn limit_to_schedule(filter: &Filter, who: Client, reply: &mut [u8]) {
+    if let Some(until) = filter.policy.counts_until(who) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        let left = until.saturating_sub(now).clamp(LAST_TTL, u32::MAX.into());
+        wire::cap_ttls(reply, left as u32);
+    }
 }
 
 impl Settings {
@@ -269,14 +287,25 @@ impl Settings {
         if let Some(route) = self.route(name) {
             return Some(route);
         }
-        // The root has no dot either, and is no machine.
-        let single_label = !name.is_empty()
-            && !name.contains('.')
-            && matches!(query.qtype, qtype::A | qtype::AAAA | qtype::HTTPS | qtype::SVCB);
-        let local = single_label
-            || suffixes(name).any(|suffix| self.local_names.contains(suffix))
-            || wire::reverse_range(name).is_some_and(is_private);
+        let may_be_machine = matches!(query.qtype, qtype::A | qtype::AAAA | qtype::HTTPS | qtype::SVCB);
+        let local = may_be_machine && is_single_label(name) || self.is_local_name(name);
         (!local).then_some((0, Fallback::Pool))
+    }
+
+    fn is_local_name(&self, name: &str) -> bool {
+        suffixes(name).any(|suffix| self.local_names.contains(suffix))
+            || wire::reverse_range(name).is_some_and(is_private)
+    }
+
+    /// The verdict for a name that a client asks for, or an address in place of
+    /// one. A policy that blocks every name leaves those of this network alone.
+    fn except_local(&self, verdict: Verdict, name: &str) -> Verdict {
+        let is_local = || {
+            is_single_label(name)
+                || self.is_local_name(name)
+                || name.parse().is_ok_and(|address: IpAddr| is_private(address.to_canonical()))
+        };
+        if matches!(verdict, Verdict::NotAllowed(_)) && is_local() { Verdict::Default } else { verdict }
     }
 }
 
@@ -801,8 +830,11 @@ impl Resolver {
     /// Policy for a name that a client wants to reach. Its own record comes
     /// before the rules, as in `answer`: the user said where it leads.
     pub fn decide_host(&self, filter: &Filter, who: Client, host: &str) -> Verdict {
-        let has_record = self.settings.load().record(host).is_some();
-        if has_record { Verdict::Default } else { self.decide(filter, who, host.as_bytes()) }
+        let settings = self.settings.load();
+        if settings.record(host).is_some() {
+            return Verdict::Default;
+        }
+        settings.except_local(self.decide(filter, who, host.as_bytes()), host)
     }
 
     /// The name whose addresses a client gets for `host`, because of safe search.
@@ -874,7 +906,11 @@ impl Resolver {
         let filter = self.filter.load();
         let who = self.identify_with(&filter, client);
         let asked = Asked { request, query: &query, client, who, started, limit };
-        self.answer(&settings, &filter, asked, out)
+        let step = self.answer(&settings, &filter, asked, out);
+        if matches!(step, Step::Reply) {
+            limit_to_schedule(&filter, who, out);
+        }
+        step
     }
 
     fn answer(
@@ -945,7 +981,7 @@ impl Resolver {
             return local(rcode::NOERROR, LocalData::Empty, LOCAL_TTL);
         }
 
-        let mut verdict = self.decide(filter, asked.who, name.as_bytes());
+        let mut verdict = settings.except_local(self.decide(filter, asked.who, name.as_bytes()), name);
         if alias.is_some() && verdict.is_blocked() {
             // As in `decide_host`: the user said where the name leads.
             verdict = Verdict::Default;
@@ -1165,6 +1201,7 @@ impl Resolver {
     /// Waits for the upstream answer and writes the reply.
     pub async fn finish(&self, mut pending: Box<Pending>, out: &mut Vec<u8>) {
         self.complete(&mut pending, out).await;
+        limit_to_schedule(&pending.filter, pending.who, out);
         if pending.padded {
             wire::pad(out);
         }
@@ -1312,7 +1349,10 @@ impl Resolver {
         if has_cname && verdict.is_undecided() {
             let blocked = wire::cname_targets(message).find_map(|target| {
                 let verdict = self.decide(filter, who, target.as_bytes());
-                verdict.is_blocked().then_some((verdict, target))
+                // A policy that blocks every name got here with one of this
+                // network, which may lead anywhere.
+                let is_blocked = verdict.is_blocked() && !matches!(verdict, Verdict::NotAllowed(_));
+                is_blocked.then_some((verdict, target))
             });
             if blocked.is_some() {
                 return blocked;
@@ -1584,7 +1624,10 @@ mod tests {
         wire::Edns,
     };
     use ampulex_filter::Compiler;
-    use ampulex_protocol::config::{DeviceConfig, RecordConfig, RouteConfig, Strategy};
+    use ampulex_policy::Phase;
+    use ampulex_protocol::config::{
+        DeviceConfig, PolicyConfig, RecordConfig, RouteConfig, ScheduleConfig, Strategy, Weekday,
+    };
 
     /// Remembers `(name, outcome)` of every query, and the last verdict.
     #[derive(Default)]
@@ -1778,6 +1821,118 @@ mod tests {
         assert!(bench.resolver.pause_device("laptop", 60) && bench.resolver.pause_device("laptop", 0));
         assert_eq!(address(CLIENT).await, "0.0.0.0", "after it was resumed");
         assert!(!bench.resolver.pause_device("nobody", 60), "an unknown device has no pause");
+    }
+
+    const PHONE: &str = "fd00::60";
+
+    /// `kids` has the client and the phone, and `night` in its schedule.
+    fn kids_and_night(c: &mut Config, night: PolicyConfig) {
+        let schedule = vec![ScheduleConfig {
+            days: vec![Weekday::Mon],
+            from: "21:00".into(),
+            to: "07:00".into(),
+            policy: "night".into(),
+        }];
+        c.policy = vec![
+            PolicyConfig { name: "kids".into(), schedule, ..PolicyConfig::default() },
+            PolicyConfig { name: "night".into(), ..night },
+        ];
+        c.device = vec![DeviceConfig { policy: "kids".into(), ..device("tablet", &[CLIENT, PHONE]) }];
+    }
+
+    fn set_phase(bench: &Bench, window: Option<usize>, seconds: u64) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        bench.resolver.filter().policy.set_phase("kids", Phase { window, until: now + seconds });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_answer_outlasts_the_policy_that_it_came_from() {
+        let bench = bench(|c| {
+            kids_and_night(c, PolicyConfig::default());
+            c.dns.record = vec![RecordConfig { ttl: 3600, ..record("nas.lan", CLIENT) }];
+            c.dns.block.ttl = 3600;
+        });
+        // Forwarded, cached, local and blocked.
+        let ttls = async |client: &str| {
+            let mut ttls = Vec::new();
+            for name in ["example.com", "example.com", "nas.lan", "x.ads.com"] {
+                ttls.push(bench.ask_from(client, name, qtype::A).await.unwrap().ttl);
+            }
+            ttls
+        };
+        let usual = ttls("192.168.1.51").await;
+        assert!(usual.iter().all(|ttl| *ttl > 100), "TTLs of another device: {usual:?}");
+        assert_eq!(ttls(CLIENT).await, usual, "nothing is known about the time");
+        for (seconds, expected) in [(100, 99..=100), (3, 10..=10), (0, 10..=10)] {
+            set_phase(&bench, None, seconds);
+            for client in [CLIENT, PHONE] {
+                let ttls = ttls(client).await;
+                let is_limited = ttls.iter().all(|ttl| expected.contains(&u64::from(*ttl)));
+                assert!(is_limited, "TTLs {seconds} s before a change: {ttls:?} | expected: {expected:?}");
+            }
+        }
+        assert_eq!(ttls("192.168.1.51").await, usual, "another device");
+        bench.resolver.filter().policy.set_phase("kids", Phase { window: None, until: u64::MAX });
+        assert_eq!(ttls(CLIENT).await, usual, "a policy that counts forever");
+    }
+
+    /// The answer arrives when another policy is in place, perhaps for hours.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_was_on_its_way_when_the_policy_changed_is_short() {
+        let bench = bench(|c| kids_and_night(c, PolicyConfig::default()));
+        set_phase(&bench, None, 5);
+        let query = Query::new("example.com".parse().unwrap(), qtype::A);
+        let mut out = Vec::new();
+        let client = CLIENT.parse().unwrap();
+        let step = bench.resolver.begin(&query.encode(9, false), client, Channel::Udp, &mut out);
+        let Step::Wait(pending) = step else { panic!("expected: a query that waits for the upstream") };
+        set_phase(&bench, Some(0), 3600);
+        bench.resolver.finish(pending, &mut out).await;
+        assert_eq!(wire::freshness(&out), 10, "TTL of an answer under the earlier policy");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_policy_that_blocks_all_leaves_this_network_alone() {
+        let bench = bench(|c| {
+            let allow = vec!["school.example".into()];
+            kids_and_night(c, PolicyConfig { block_all: true, allow, ..PolicyConfig::default() });
+            c.dns.record = vec![record("nas.example", "192.168.1.3"), record("video.example", "cdn.example")];
+            let domains = ["lan", "168.192.in-addr.arpa", "office.example"].map(str::to_owned).to_vec();
+            c.dns.route = vec![RouteConfig { domains, pool: "router".into(), fallback: None }];
+        });
+        for (name, by_day, by_night) in [
+            ("www.school.example", "10.0.0.1", "10.0.0.1"),
+            ("news.example", "10.0.0.1", "0.0.0.0"),
+            ("x.ads.com", "0.0.0.0", "0.0.0.0"),
+            // Own records, also one that leads to another name.
+            ("nas.example", "192.168.1.3", "192.168.1.3"),
+            ("video.example", "10.0.0.1", "10.0.0.1"),
+            // `dns.local_names`, through a route or not.
+            ("printer.lan", "10.0.0.2", "10.0.0.2"),
+            ("printer.local", "NXDOMAIN", "NXDOMAIN"),
+            ("printer", "NXDOMAIN", "NXDOMAIN"),
+            // A route alone does not say that a name is of this network.
+            ("www.office.example", "10.0.0.2", "0.0.0.0"),
+        ] {
+            set_phase(&bench, None, 3600);
+            assert_eq!(bench.address(name).await, by_day, "{name} by day");
+            set_phase(&bench, Some(0), 3600);
+            assert_eq!(bench.address(name).await, by_night, "{name} by night");
+        }
+        let (filter, resolver) = (bench.resolver.filter(), &bench.resolver);
+        let who = resolver.identify(PHONE.parse().unwrap());
+        for (host, is_blocked) in [
+            ("3.1.168.192.in-addr.arpa", false),
+            ("8.8.8.8.in-addr.arpa", true),
+            ("192.168.1.3", false),
+            ("fd00::3", false),
+            ("192.0.2.1", true),
+            ("2001:db8::1", true),
+        ] {
+            assert_eq!(resolver.decide_host(&filter, who, host).is_blocked(), is_blocked, "{host}");
+        }
+        assert!(resolver.pause_device("tablet", 60));
+        assert_eq!(bench.address("news.example").await, "10.0.0.1", "during a pause");
     }
 
     #[tokio::test(start_paused = true)]

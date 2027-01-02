@@ -1,12 +1,19 @@
 import { beforeEach, describe, expect, jest, test } from 'bun:test';
 import { options, type VNode } from 'preact';
 import { act } from 'preact/test-utils';
-import type { Capabilities, Config, ListenerStatus, PassthroughReason, QueryEntry } from '../src/api.gen.ts';
+import type {
+  Capabilities,
+  Config,
+  ListenerStatus,
+  PassthroughReason,
+  QueryEntry,
+  ScheduleConfig,
+} from '../src/api.gen.ts';
 import { listen, post, Reachability } from '../src/api.ts';
 import { App, SaveBar } from '../src/app.tsx';
 import { Bind } from '../src/bind.tsx';
 import { Lines, Num, Size } from '../src/fields.tsx';
-import { moment } from '../src/format.ts';
+import { clock, moment } from '../src/format.ts';
 import { showSetting } from '../src/lead.ts';
 import { Devices } from '../src/pages/devices.tsx';
 import { Dns } from '../src/pages/dns.tsx';
@@ -154,6 +161,8 @@ const policy = (name: string, lists?: string[]) => ({
   allow: [],
   refused_certificate: 'pass' as const,
   safe_search: false,
+  block_all: false,
+  schedule: [] as ScheduleConfig[],
 });
 
 const entry = (id: number, over: Partial<QueryEntry> = {}) =>
@@ -935,6 +944,139 @@ describe('policies that devices use', () => {
     await click(button(page.root, 'Remove policy'));
     expect([questions.asked, count()]).toEqual([[], 0]);
   });
+
+  /** Gives the first policy a schedule with these policies. */
+  const schedule = (...names: string[]) =>
+    act(() =>
+      store.set(
+        'policy.0.schedule',
+        names.map((name) => time(name)),
+      ),
+    );
+  const scheduled = () => store.value<ScheduleConfig[]>('policy.0.schedule').map((time) => time.policy);
+
+  test('a new name reaches the schedules too', async () => {
+    await policies(['kids', 'night'], 'kids');
+    await schedule('night', 'kids', 'default');
+    const names = [...page.root.querySelectorAll<HTMLInputElement>('[data-path$=".name"] input')];
+    await retype(names[1] as HTMLInputElement, 'evening');
+    expect(scheduled()).toEqual(['evening', 'kids', 'default']);
+    await retype(names[0] as HTMLInputElement, 'children');
+    expect([scheduled(), used()]).toEqual([['evening', 'children', 'default'], ['children']]);
+  });
+
+  test('removing one that a schedule uses asks first and takes its times', async () => {
+    await policies(['kids', 'night'], 'kids', 'night');
+    await schedule('night', 'default', 'night');
+    const remove = () => {
+      const buttons = [...page.root.querySelectorAll<HTMLElement>('button')];
+      const last = buttons.filter((b) => b.textContent === 'Remove policy').at(-1);
+      return click(last as HTMLElement);
+    };
+    questions.agree = false;
+    await remove();
+    expect(questions.asked).toEqual([
+      'Used by: d1, the schedule of “kids”. They move to the policy “default”. Its times leave the schedule. Remove it?',
+    ]);
+    expect([scheduled(), count()]).toEqual([['night', 'default', 'night'], 2]);
+    questions.agree = true;
+    await remove();
+    expect([scheduled(), used(), count()]).toEqual([['default'], ['kids', 'default'], 1]);
+    // A schedule does not keep its own policy.
+    await act(() => store.set('device', []));
+    await schedule('kids');
+    questions.asked.length = 0;
+    await click(button(page.root, 'Remove policy'));
+    expect([questions.asked, count()]).toEqual([[], 0]);
+  });
+});
+
+const time = (name: string): ScheduleConfig => ({
+  days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
+  from: '21:00',
+  to: '07:00',
+  policy: name,
+});
+
+describe('the schedule of a policy', () => {
+  const zone = () => page.root.querySelector('[data-path="server.time_zone"] input');
+  const part = () => find(page.root, '[data-path="policy.0.schedule.0.from"]').closest('li') as HTMLElement;
+
+  beforeEach(async () => {
+    page.daemon.empty('/lists');
+    const server = { ...config().server, time_zone: '' };
+    const policy_ = [policy('kids'), policy('night')];
+    store.draft = store.saved = { ...config(), server, policy: policy_ } as Config;
+    await show(page, <Filters />);
+  });
+
+  test('begins with the nights and the time zone of the browser', async () => {
+    expect(zone()).toBeNull();
+    await click(button(page.root, 'Add time'));
+    expect(store.value<ScheduleConfig[]>('policy.0.schedule')).toEqual([time('night')]);
+    expect(store.value<string>('server.time_zone')).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+    expect(zone()).not.toBeNull();
+    expect(page.root.textContent).toContain('night from 21:00 to 07:00');
+    // One that is set stays.
+    await act(() => store.set('server.time_zone', 'Asia/Tokyo'));
+    await click(button(page.root, 'Add time'));
+    expect(store.value<string>('server.time_zone')).toBe('Asia/Tokyo');
+    expect(page.root.textContent).toContain('2 times of the week');
+  });
+
+  test('has days and times that can be changed', async () => {
+    await click(button(page.root, 'Add time'));
+    await click(button(part(), 'Mon'));
+    expect(store.value<string[]>('policy.0.schedule.0.days')).toEqual([
+      'tue',
+      'wed',
+      'thu',
+      'fri',
+      'sat',
+      'sun',
+    ]);
+    await click(button(part(), 'Mon'));
+    expect(store.value<string[]>('policy.0.schedule.0.days')).toContain('mon');
+    expect(part().textContent).toContain('On the next day.');
+    await type(find(part(), '[data-path$=".to"] input'), '22:00');
+    expect(store.value<string>('policy.0.schedule.0.to')).toBe('22:00');
+    expect(part().textContent).not.toContain('On the next day.');
+    await click(button(part(), 'Remove'));
+    expect(store.value<unknown[]>('policy.0.schedule')).toEqual([]);
+  });
+
+  test('shows the time zone when the daemon asks for it', async () => {
+    await act(() => store.set('server', { ...store.value<object>('server') }));
+    await act(() => {
+      store.issues = [{ path: 'server.time_zone', message: 'expected: a time zone' }];
+      store.set('policy.0.name', 'children');
+    });
+    expect(zone()).not.toBeNull();
+  });
+});
+
+test('a device says which policy it has now, and until when', async () => {
+  page.daemon.empty('/devices');
+  page.daemon.on('GET /pause', () => ({ seconds: 0, devices: [] }));
+  const device = [{ id: 'tv', name: 'TV', match: ['10.0.0.9'], policy: 'kids', level: null }];
+  store.draft = store.saved = { ...config(), device } as unknown as Config;
+  const soon = Math.floor(Date.now() / 1000) + 3600;
+  for (const [now, expected] of [
+    [[], 'Policy kids'],
+    [[{ policy: 'kids', in_effect: 'kids', until: soon }], `Policy kids until ${clock(soon)}`],
+    [
+      [{ policy: 'kids', in_effect: 'night', until: soon }],
+      `Policy night until ${clock(soon)} (instead of kids)`,
+    ],
+    [[{ policy: 'kids', in_effect: 'night' }], 'Policy night (instead of kids)'],
+    [[{ policy: 'guests', in_effect: 'night', until: soon }], 'Policy kids'],
+  ] as const) {
+    page.daemon.on('GET /schedules', () => now);
+    await show(page, null);
+    await show(page, <Devices capabilities={{} as never} />);
+    await settle();
+    expect(find(page.root, 'summary .help').textContent?.trim()).toBe(expected);
+  }
 });
 
 describe('pools that are used', () => {
@@ -1500,9 +1642,7 @@ describe('what needs attention', () => {
   });
 
   test('Ctrl+S finishes the edit of a name first, so that what uses it follows', async () => {
-    const policies = [
-      { name: 'kids', blocking: true, block: [], services: [], allow: [], refused_certificate: 'pass' },
-    ];
+    const policies = [policy('kids')];
     const device = [{ id: 'tv', name: 'TV', match: ['10.0.0.9'], policy: 'kids' }];
     store.draft = store.saved = { ...config(), policy: policies, device } as unknown as Config;
     let sent: { config?: Config } = {};
@@ -1857,6 +1997,12 @@ describe('the query log', () => {
     await showLog(entry(1, { reason }));
     await click(button(page.root, 'd1.example'));
     expect(page.root.textContent).toContain('safe search, with the address of strict.bing.com');
+  });
+
+  test('an entry names the policy that blocks every other name', async () => {
+    await showLog(entry(1, { reason: { rule: 'block_all', lists: ['policy:night'] } }));
+    await click(button(page.root, 'd1.example'));
+    expect(page.root.textContent).toContain('policy “night”, which blocks every name that it does not allow');
   });
 
   test('a domain check names the policy once', async () => {

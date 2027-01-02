@@ -64,7 +64,8 @@ device at the server's address. The panel's certificate is self-signed, so brows
 - **Lists** in hosts, domain and AdBlock syntax. Every blocked query shows the list and rule responsible.
 - **Encrypted DNS for devices**, off by default: DNS over TLS and DNS over HTTPS. See
   [docs/configuration.md](docs/configuration.md#encrypted-queries).
-- **Policies per device**, by address, network or MAC address. They can block well-known services such as YouTube by name.
+- **Policies per device**, by address, network or MAC address. They can block well-known services such as YouTube by name,
+  or every name that is not allowed, and change by [time of day](docs/configuration.md#schedules).
 - **Two instances** on two machines, so that the network has DNS while one of them restarts or fails. Pair them with a code,
   and both filter with the settings of the first. See [docs/configuration.md](docs/configuration.md#two-instances).
 - **Listening** on loopback, the local network, everything, or chosen interfaces and addresses. It follows address changes.

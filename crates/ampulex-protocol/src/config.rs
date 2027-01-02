@@ -4,6 +4,7 @@
 use crate::{
     ByteSize,
     net::{BindTarget, Cidr, Network, is_interface_name, is_web_address, parse_mac, without_login},
+    time_zone::TimeZone,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::IpAddr};
@@ -83,6 +84,9 @@ config_types! {
         /// PEM files with certificate authorities that encrypted upstreams and
         /// list downloads accept in addition to the public ones.
         pub extra_authorities: Vec<String>,
+        /// For the schedules of policies: a name such as `Europe/Paris`, or a
+        /// POSIX rule such as `<-03>3`.
+        pub time_zone: String,
     }
 
     #[serde(default)]
@@ -305,6 +309,8 @@ config_types! {
     pub struct PolicyConfig {
         pub name: String,
         pub blocking: bool,
+        /// Blocks every name except those in `allow` and those of this network.
+        pub block_all: bool,
         /// List ids. Without this setting, every enabled list; if it is empty, none.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub lists: Option<Vec<String>>,
@@ -333,6 +339,22 @@ config_types! {
         /// Instead of `log.queries`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub log_queries: Option<LogMode>,
+        /// When other policies take the place of this one. Where two of them
+        /// overlap, the first one counts.
+        pub schedule: Vec<ScheduleConfig>,
+    }
+
+    /// A time of the week at which another policy counts.
+    pub struct ScheduleConfig {
+        /// The days on which it begins. Without this setting, every day.
+        #[serde(default = "every_day")]
+        pub days: Vec<Weekday>,
+        /// Local time, such as `21:00`.
+        pub from: String,
+        /// On the next day if it is not later than `from`.
+        pub to: String,
+        /// The policy that counts. Its own schedule does not.
+        pub policy: String,
     }
 
     #[serde(default)]
@@ -455,6 +477,17 @@ config_enums! {
         Moderate,
     }
 
+    pub enum Weekday {
+        #[default]
+        Mon,
+        Tue,
+        Wed,
+        Thu,
+        Fri,
+        Sat,
+        Sun,
+    }
+
     #[derive(PartialOrd, Ord)]
     pub enum Level {
         /// Filter by domain in DNS answers.
@@ -476,6 +509,10 @@ fn default_record_ttl() -> u32 {
 fn enabled() -> bool {
     true
 }
+fn every_day() -> Vec<Weekday> {
+    use Weekday::*;
+    vec![Mon, Tue, Wed, Thu, Fri, Sat, Sun]
+}
 fn strings<const N: usize>(items: [&str; N]) -> Vec<String> {
     items.map(str::to_owned).to_vec()
 }
@@ -488,7 +525,7 @@ impl Default for PairConfig {
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self { name: "Ampulex".into(), workers: 0, extra_authorities: Vec::new() }
+        Self { name: "Ampulex".into(), workers: 0, extra_authorities: Vec::new(), time_zone: String::new() }
     }
 }
 
@@ -679,6 +716,7 @@ impl Default for PolicyConfig {
         Self {
             name: String::new(),
             blocking: true,
+            block_all: false,
             lists: None,
             block: Vec::new(),
             services: Vec::new(),
@@ -690,6 +728,7 @@ impl Default for PolicyConfig {
             block_mode: None,
             block_private_relay: None,
             log_queries: None,
+            schedule: Vec::new(),
         }
     }
 }
@@ -747,7 +786,8 @@ impl Config {
     pub fn with_local_part(self, local: &Self) -> Self {
         let Self { server, dns, limits, panel, proxy, enroll, transparent, .. } = local.clone();
         Self {
-            server,
+            // Schedules need it, and both machines are in the same place.
+            server: ServerConfig { time_zone: self.server.time_zone, ..server },
             dns: DnsConfig {
                 bind: dns.bind,
                 port: dns.port,
@@ -860,6 +900,17 @@ fn ip(text: &str) -> Result<IpAddr, String> {
     text.parse().map_err(|_| format!("invalid address: {text:?} | expected: an IPv4 or IPv6 address"))
 }
 
+/// Minutes from midnight to a time of day such as `21:00`.
+pub fn time_of_day(text: &str) -> Result<u16, String> {
+    let digits = |text: &str, limit: u16| {
+        let is_number = text.len() == 2 && text.bytes().all(|b| b.is_ascii_digit());
+        text.parse::<u16>().ok().filter(|number| is_number && *number < limit)
+    };
+    text.split_once(':')
+        .and_then(|(hours, minutes)| Some(digits(hours, 24)? * 60 + digits(minutes, 60)?))
+        .ok_or_else(|| format!("invalid time: {text:?} | expected: 00:00 to 23:59, such as 21:00"))
+}
+
 pub const UPSTREAM_SCHEMES: [(&str, u16); 5] =
     [("udp", 53), ("tcp", 53), ("tls", 853), ("https", 443), ("quic", 853)];
 
@@ -936,6 +987,7 @@ impl Config {
         self.validate_filter(i);
         self.validate_limits(i);
         self.validate_devices(i);
+        self.validate_schedules(i);
 
         let share = self.pair.other_share;
         if share > 50 {
@@ -1222,6 +1274,38 @@ impl Config {
         i.at_least("limits.inflight", limits.inflight, MIN_INFLIGHT);
         i.at_least("proxy.max_connections", self.proxy.max_connections, MIN_PROXY_CONNECTIONS);
         i.at_least("proxy.body_buffer", self.proxy.body_buffer, MIN_BODY_BUFFER);
+    }
+
+    fn validate_schedules(&self, i: &mut Issues) {
+        let zone = &self.server.time_zone;
+        if !zone.is_empty() {
+            i.check("server.time_zone", zone.parse::<TimeZone>());
+        } else if let Some(policy) = self.policy.iter().find(|policy| !policy.schedule.is_empty()) {
+            i.add(
+                "server.time_zone",
+                format!(
+                    "invalid value: empty | expected: a time zone such as Europe/Paris, for the schedule of policy {:?}",
+                    policy.name
+                ),
+            );
+        }
+        for (n, policy) in self.policy.iter().enumerate() {
+            for (m, schedule) in policy.schedule.iter().enumerate() {
+                let path = format!("policy.{n}.schedule.{m}");
+                if schedule.days.is_empty() {
+                    i.add(format!("{path}.days"), "invalid value: empty | expected: at least one day");
+                }
+                i.check(format!("{path}.from"), time_of_day(&schedule.from));
+                i.check(format!("{path}.to"), time_of_day(&schedule.to));
+                let name = &schedule.policy;
+                if name != DEFAULT_POLICY && !self.policy.iter().any(|policy| policy.name == *name) {
+                    i.add(
+                        format!("{path}.policy"),
+                        format!("invalid policy: {name:?} | expected: an existing policy"),
+                    );
+                }
+            }
+        }
     }
 
     fn validate_devices(&self, i: &mut Issues) {
@@ -1545,6 +1629,59 @@ mod tests {
     }
 
     #[test]
+    fn times_of_day_have_two_digits_each() {
+        for (text, minutes) in [("00:00", 0), ("07:05", 425), ("23:59", 1439)] {
+            assert_eq!(time_of_day(text), Ok(minutes), "{text}");
+        }
+        for text in ["", "7:00", "07:0", "24:00", "21:60", "21", "21:00:00", "+1:00", "21.00", "é:00"] {
+            let error = time_of_day(text).expect_err(text);
+            assert!(error.contains(&format!("{text:?}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn schedules_need_a_time_zone_and_policies_that_exist() {
+        let mut config: Config = toml::from_str(
+            r#"
+            [[policy]]
+            name = "kids"
+            [[policy.schedule]]
+            days = ["sun", "mon"]
+            from = "21:00"
+            to = "07:00"
+            policy = "night"
+            [[policy.schedule]]
+            from = "14:00"
+            to = "15:00"
+            policy = "default"
+            [[policy]]
+            name = "night"
+            block_all = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.policy[0].schedule[1].days.len(), 7, "without days, it is for every day");
+        assert_eq!(issue_paths(&config), ["server.time_zone"], "schedules without a time zone");
+        assert!(config.validate()[0].message.contains("\"kids\""), "{:?}", config.validate());
+        for zone in ["America/Sao_Paulo", "<-03>3"] {
+            config.server.time_zone = zone.into();
+            assert_eq!(config.validate(), [], "{zone}");
+        }
+        let schedule = &mut config.policy[0].schedule;
+        (schedule[0].policy, schedule[1].from) = ("gone".into(), "2 pm".into());
+        schedule[1].days.clear();
+        assert_eq!(
+            issue_paths(&config),
+            ["policy.0.schedule.0.policy", "policy.0.schedule.1.days", "policy.0.schedule.1.from"]
+        );
+        config.policy.clear();
+        config.server.time_zone = "Mars/Base".into();
+        assert_eq!(issue_paths(&config), ["server.time_zone"], "a wrong name, also without a schedule");
+        config.server.time_zone = String::new();
+        assert_eq!(config.validate(), [], "nothing needs a time zone");
+    }
+
+    #[test]
     fn services_of_a_policy_have_the_form_of_ids() {
         let mut config = Config::default();
         let services = |ids: &[&str]| PolicyConfig {
@@ -1578,6 +1715,7 @@ mod tests {
         local.server.name = "mini".into();
         assert_eq!(first.clone().with_local_part(&local), local);
 
+        first.server.time_zone = "Europe/Lisbon".into();
         first.dns.block_ipv6 = true;
         first.dns.cache.stale = 1;
         first.dns.record = vec![RecordConfig { name: "nas.lan".into(), value: "10.0.0.2".into(), ttl: 1 }];
@@ -1590,6 +1728,7 @@ mod tests {
         assert_eq!(second.shared_part(), first.shared_part());
         assert_eq!((second.server.name.as_str(), second.dns.port), ("mini", 53));
         let mut expected = local.clone();
+        expected.server.time_zone = "Europe/Lisbon".into();
         expected.dns.block_ipv6 = true;
         expected.dns.cache.stale = 1;
         expected.dns.record = first.dns.record.clone();

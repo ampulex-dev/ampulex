@@ -42,6 +42,7 @@ export function sourceNames(ids: string[], lists = currentLists()): string {
 /** The rule that decided and where it is from. */
 export function Why({ reason: { rule, lists } }: { reason: Reason }) {
   if (lists.some((id) => EVENTS.includes(id))) return <>{rule}</>;
+  if (rule === 'block_all') return <>{sourceNames(lists)}, which blocks every name that it does not allow</>;
   if (lists.includes('policy.safe_search'))
     return (
       <>

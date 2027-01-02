@@ -69,6 +69,7 @@ pub trait Backend: Send + Sync + 'static {
     fn check(&self, request: CheckRequest) -> ApiResult<CheckResult>;
     fn devices(&self) -> Vec<SeenDevice>;
     fn interfaces(&self) -> ApiResult<Vec<Interface>>;
+    fn schedules(&self) -> Vec<PolicyInEffect>;
     fn pauses(&self) -> Pauses;
     fn pause(&self, request: PauseRequest) -> ApiResult<()>;
     fn flush_cache(&self);

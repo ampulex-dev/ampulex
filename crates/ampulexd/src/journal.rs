@@ -170,14 +170,20 @@ struct Settings {
     age: Age,
 }
 
-/// Whether the log gets an entry for each query, whoever asks.
+/// Whether the log gets an entry for each query, whoever asks and whenever.
 fn logs_everything(config: &Config) -> bool {
-    let is_used =
+    let has_device =
         |name: &str| name == DEFAULT_POLICY || config.device.iter().any(|device| device.policy == name);
-    let has_all = |own: Option<LogMode>| own.unwrap_or(config.log.queries) == LogMode::All;
+    // The times in a schedule come sooner or later.
+    let is_in_schedule = |name: &str| {
+        let mut policies = config.policy.iter().filter(|policy| has_device(&policy.name));
+        policies.any(|policy| policy.schedule.iter().any(|window| window.policy == name))
+    };
+    let logs_all = |own: Option<LogMode>| own.unwrap_or(config.log.queries) == LogMode::All;
+    let mut in_use =
+        config.policy.iter().filter(|policy| has_device(&policy.name) || is_in_schedule(&policy.name));
     let has_default = config.policy.iter().any(|policy| policy.name == DEFAULT_POLICY);
-    (has_default || has_all(None))
-        && config.policy.iter().all(|policy| !is_used(&policy.name) || has_all(policy.log_queries))
+    (has_default || logs_all(None)) && in_use.all(|policy| logs_all(policy.log_queries))
 }
 
 impl Settings {

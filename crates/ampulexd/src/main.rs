@@ -15,6 +15,7 @@ mod proxy;
 #[cfg(not(feature = "proxy"))]
 #[path = "proxy_absent.rs"]
 mod proxy;
+mod schedules;
 mod services;
 mod store;
 #[cfg(feature = "proxy")]
