@@ -105,13 +105,14 @@ jobs:
         working-directory: ui
       - name: Build
         run: |
-          # The minimal build is the one for routers, with musl. At the same
-          # time, because linking uses one core.
+          # The minimal build is the one for routers, with musl and optimized as
+          # OpenWrt does. At the same time, because linking uses one core.
           machine=$(uname -m)
           sudo apt-get install -y -q musl-tools
           rustup target add "$machine-unknown-linux-musl"
           cargo build --release --locked -p ampulexd -p ampulex-dns --bins --example load &
           env "CC_${machine}_unknown_linux_musl=musl-gcc" AWS_LC_SYS_NO_JITTER_ENTROPY=1 \
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
             cargo build --release --locked -p ampulexd --no-default-features --target "$machine-unknown-linux-musl" --target-dir target/minimal
           wait $!
           mv "target/minimal/$machine-unknown-linux-musl/release/ampulexd" minimal-ampulexd

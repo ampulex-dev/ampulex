@@ -82,7 +82,7 @@ TOML
 }
 
 megabytes() { echo $((($(stat -c %s "$1") + 999999) / 1000000)); }
-budget "minimal: program size" "$(megabytes "$minimal")" 10 MB
+budget "minimal: program size" "$(megabytes "$minimal")" 8 MB
 budget "standard: program size" "$(megabytes "$standard")" 30 MB
 
 # Builds without the proxy are made with AWS_LC_SYS_NO_JITTER_ENTROPY=1. If that
