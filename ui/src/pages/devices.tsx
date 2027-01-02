@@ -79,10 +79,12 @@ const pausedFor = (pauses: Pauses | null, id: string) =>
 function CurrentPolicy({ name }: { name: string }) {
   const { data } = usePolling<PolicyInEffect[]>('/schedules', 5);
   const now = data?.find(({ policy }) => policy === name);
+  // That of the schedule, which may not be the one of this browser.
+  const timeZone = useStore((s) => s.value<string>('server.time_zone'));
   return (
     <>
       Policy {now?.in_effect ?? name}
-      {now?.until && ` until ${upcoming(now.until)}`}
+      {now?.until && ` until ${upcoming(now.until, timeZone)}`}
       {now && now.in_effect !== name && ` (instead of ${name})`}
     </>
   );

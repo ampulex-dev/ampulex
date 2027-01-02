@@ -359,7 +359,12 @@ test('reverse names are those that the daemon asks for', () => {
 
 test('a time to come has its weekday when it is more than a day away', () => {
   const now = new Date(2027, 2, 1, 12, 0).getTime() / 1000; // a Monday
-  expect(upcoming(now + 86_399, now)).toBe(clock(now + 86_399));
+  expect(upcoming(now + 86_399, undefined, now)).toBe(clock(now + 86_399));
   const wednesday = new Intl.DateTimeFormat('en', { weekday: 'short' }).format((now + 2 * 86_400) * 1000);
-  expect(upcoming(now + 2 * 86_400, now)).toBe(`${wednesday} ${clock(now)}`);
+  expect(upcoming(now + 2 * 86_400, undefined, now)).toBe(`${wednesday} ${clock(now)}`);
+  const sunday = Date.UTC(2027, 0, 3, 21) / 1000;
+  expect(upcoming(sunday, 'Europe/Lisbon', sunday - 60)).toBe('21:00');
+  expect(upcoming(sunday, 'Asia/Tokyo', sunday - 2 * 86_400)).toBe('Mon 06:00');
+  expect(upcoming(sunday, 'Europe/Lisb', sunday - 60)).toBe(clock(sunday));
+  expect(upcoming(sunday, '', sunday - 60)).toBe(clock(sunday));
 });
