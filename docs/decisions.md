@@ -7,7 +7,7 @@
 | `hickory` for DNS | Own message parser and transports on `rustls`, `h2` and `quinn` | The core forwards messages almost unchanged. A cached or blocked answer needs no allocation, and memory stays far below the budget. The parser is tested with mutated messages. |
 | `rama` for the proxy | `hyper` and `tokio-rustls` | Both are needed anyway for the API and upstreams. |
 | `axum`, `rust-embed` | `hyper` with a route table | The table also generates the OpenAPI description. |
-| React | Preact 11 | Same programming model at a fraction of the size: the whole panel is 38 KB compressed. |
+| React | Preact 11 | Same programming model at a fraction of the size: the whole panel is 43 KB compressed. |
 | SQLite for logs | Encoded blocks in segments | Appends and deletes whole files; reads only on request. No C library, no write amplification on flash. |
 | `ring` | `aws-lc-rs` | rustls prefers it, and it supports post-quantum key exchange. Costs about 1 MB. |
 | TPROXY | `redirect` in nftables | One table and no policy routing, so there is less to clean up. The original address comes from connection tracking. |

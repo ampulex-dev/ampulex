@@ -1,13 +1,13 @@
 # Configuration
 
-One TOML file holds every setting: `/etc/ampulex/ampulex.toml`, or `C:\ProgramData\Ampulex\ampulex.toml` on Windows. The panel,
-the API and `ampulex set` edit it and keep comments and order. A change is checked as a whole: if anything is invalid or
-cannot start, the running configuration stays. After editing by hand, use `ampulex reload` or `systemctl reload ampulexd`.
-Until then the panel and the API save nothing, so that the edit is not lost. `ampulexd check` only validates the file. A
-symbolic link to the file stays a link, and the user `ampulex` must be able to write to the file that it leads to. Under the systemd unit, the directory of that file
-also needs a `ReadWritePaths=` line (`systemctl edit ampulexd`), and it cannot be below `/home`. The
-file keeps its mode, so `chmod 600` stays. A file that cannot be replaced, such as one mounted into a container on its
-own, is written in place.
+One TOML file holds every setting: `/etc/ampulex/ampulex.toml`, or `C:\ProgramData\Ampulex\ampulex.toml` on Windows. The
+panel, the API and `ampulex set` edit it and keep comments and order. A change is checked as a whole: if anything is
+invalid or cannot start, the running configuration stays. After editing by hand, use `ampulex reload` or `systemctl reload
+ampulexd`. Until then the panel and the API save nothing, so that the edit is not lost. `ampulexd check` only validates
+the file. A symbolic link to the file stays a link, and the user `ampulex` must be able to write to the file that it leads
+to. Under the systemd unit, the directory of that file also needs a `ReadWritePaths=` line (`systemctl edit ampulexd`),
+and it cannot be below `/home`. The file keeps its mode, so `chmod 600` stays. A file that cannot be replaced, such as one
+mounted into a container on its own, is written in place.
 
 You only need to write what differs from the defaults.
 
@@ -212,11 +212,11 @@ extra_authorities = ["/etc/ampulex/home-ca.pem"]
 ```
 
 They count in addition to the public authorities, and a certificate still needs the right name and must not have expired.
-The user `ampulex` must be able to read the files, up to 16 of at most 1 MiB each; under the systemd unit they cannot be below
-`/home`. A file that cannot be used is refused when you add it. If one stops loading later, its previous version stays
-in use until a restart. A start leaves it out, so that DNS works. The panel names it in both cases. Changed files are read
-again within an hour, or at once with `ampulex reload`. This is not for sites that inspected devices visit: one with a
-private certificate is passed through, and the browser checks it.
+The user `ampulex` must be able to read the files, up to 16 of at most 1 MiB each; under the systemd unit they cannot be
+below `/home`. A file that cannot be used is refused when you add it. If one stops loading later, its previous version
+stays in use until a restart. A start leaves it out, so that DNS works. The panel names it in both cases. Changed files
+are read again within an hour, or at once with `ampulex reload`. This is not for sites that inspected devices visit: one
+with a private certificate is passed through, and the browser checks it.
 
 **Routes** send domains to another pool. With `fallback = "none"`, these names never leave that pool, even when it is down:
 
@@ -236,16 +236,16 @@ value = "192.168.1.3"
 ```
 
 A record comes before blocking, in the proxy too. It says where its name leads: Ampulex answers A and AAAA queries from
-it, and HTTPS and SVCB queries get no data, so that no other address gets past it. Other types, such as MX and TXT, are asked upstream for the name, unless the name
-stays on this network, as one without a dot does unless a route names it. A name with a record always exists, so it gets
-an answer without data instead of "no such name". Reverse lookups find the names of exact records, not of wildcards.
-A name may lead to another name with a record, over up to eight such steps. Aliases that go in a circle, and longer
-chains, give an answer without addresses.
+it, and HTTPS and SVCB queries get no data, so that no other address gets past it. Other types, such as MX and TXT, are
+asked upstream for the name, unless the name stays on this network, as one without a dot does unless a route names it. A
+name with a record always exists, so it gets an answer without data instead of "no such name". Reverse lookups find the
+names of exact records, not of wildcards. A name may lead to another name with a record, over up to eight such steps.
+Aliases that go in a circle, and longer chains, give an answer without addresses.
 
-`dns.cache.stale_first` sends an address that expired at most `dns.cache.stale_first_for` seconds ago to the first client that
-asks, with a TTL of 30 seconds, and refreshes it afterwards. That client does not wait for the upstream only because a TTL
-ran out, but it can get the old address of a site that moved. Others wait for the refresh. So do queries for names with a
-route, names that had no IPv4 address, and records that are not for connecting, such as TXT.
+`dns.cache.stale_first` sends an address that expired at most `dns.cache.stale_first_for` seconds ago to the first client
+that asks, with a TTL of 30 seconds, and refreshes it afterwards. That client does not wait for the upstream only because
+a TTL ran out, but it can get the old address of a site that moved. Others wait for the refresh. So do queries for names
+with a route, names that had no IPv4 address, and records that are not for connecting, such as TXT.
 
 `dns.cache.stale` is how long an expired answer may be used at all: by everybody when the upstream takes more than 400 ms or
 is down, and first for one client as above. With `0`, neither happens.
@@ -327,7 +327,7 @@ uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5354'
 uci commit dhcp && /etc/init.d/dnsmasq restart
 ```
 
-The package `ampulex-panel` adds the control panel, which takes about 40 KB. It is then at `https://192.168.1.1:8053` with
+The package `ampulex-panel` adds the control panel, which takes about 45 KB. It is then at `https://192.168.1.1:8053` with
 the address of your router, once `/etc/ampulex/ampulex.toml` lets the local network reach it:
 
 ```toml
@@ -468,8 +468,8 @@ Four settings of a policy take the place of one for the network, for its devices
 They count for connections of the proxy, too. Addresses for the mode `address` and the TTL of blocked answers are always
 those in `[dns.block]`. Without blocking (`blocking = false`), the other settings still apply.
 
-**Safe search.** Some services have a host name that always hides adult results. With `safe_search` and `youtube`, devices get
-the addresses of that name instead of the usual ones, which works without a certificate on the device:
+**Safe search.** Some services have a host name that always hides adult results. With `safe_search` and `youtube`, devices
+get the addresses of that name instead of the usual ones, which works without a certificate on the device:
 
 | Setting | Names | Lead to |
 |---|---|---|
@@ -491,10 +491,10 @@ the addresses of that name instead of the usual ones, which works without a cert
 - Other search engines are not covered. Add their domains to `block` of the policy.
 - A VPN, or DNS over HTTPS in the browser, gets past both settings, as it does past all DNS filtering.
 
-**Only allowed names.** With `block_all = true`, a policy blocks every name except those in its `allow`, for DNS and for the
-proxy. The log gives the reason as `block_all`. Names of your own network still work: those with a `[[dns.record]]`, without
-a dot or below `dns.local_names`, and private addresses. A name that is only in a `[[dns.route]]` is blocked. `block_all` has no
-effect with `blocking = false` or during a pause.
+**Only allowed names.** With `block_all = true`, a policy blocks every name except those in its `allow`, for DNS and for
+the proxy. The log gives the reason as `block_all`. Names of your own network still work: those with a `[[dns.record]]`,
+without a dot or below `dns.local_names`, and private addresses. A name that is only in a `[[dns.route]]` is blocked.
+`block_all` has no effect with `blocking = false` or during a pause.
 
 **Upstreams by policy.** `pool` names the pool that resolves names for the devices of a policy, such as one whose servers
 filter adult sites:
@@ -577,8 +577,8 @@ now, so a country that changes its clocks needs an update of Ampulex or a rule: 
 `CET-1CEST,M3.5.0,M10.5.0/3` is the one of Paris. Gaza and Hebron change their clocks on other days than their rule says, and
 Cuba does until November 2027: write a rule there, and change it when the clocks change.
 
-When clocks go back, the repeated hour counts twice: a time from 02:30 to 03:30 is then open from 02:30 to 03:00, and again from
-02:30 to 03:30. When they go forward, a time within the hour that is left out does not open on that day.
+When clocks go back, the repeated hour counts twice: a time from 02:30 to 03:30 is then open from 02:30 to 03:00, and
+again from 02:30 to 03:30. When they go forward, a time within the hour that is left out does not open on that day.
 
 ### Services
 
@@ -697,11 +697,12 @@ is a configuration file already. The one of the OpenWrt package contains the min
 
 ## Query log
 
-`log.queries` is `all`, `blocked` or `off`, and a policy can have its own `log_queries`. Names in `log.exclude` and their subdomains never get an entry, neither for
-DNS queries nor for connections of the proxy, which can also have an address instead of a name. If another name is
-blocked because it is an alias of such a name, its entry has no rule. Counters and the chart still count them, but a
-restart restores the chart from the log, which lacks them, so it is then lower for the time before. Entries
-from before a change stay, and the proxy page still shows hosts for which a device refused its certificate.
+`log.queries` is `all`, `blocked` or `off`, and a policy can have its own `log_queries`. Names in `log.exclude` and their
+subdomains never get an entry, neither for DNS queries nor for connections of the proxy, which can also have an address
+instead of a name. If another name is blocked because it is an alias of such a name, its entry has no rule. Counters and
+the chart still count them, but a restart restores the chart from the log, which lacks them, so it is then lower for the
+time before. Entries from before a change stay, and the proxy page still shows hosts for which a device refused its
+certificate.
 
 `log.keep_days` is the longest time that entries stay; with `0`, only the limits below `limits` remove them. Older ones
 are hidden at once. They leave memory and disk in groups, up to an eighth of that time and an hour later, and those from
@@ -716,14 +717,13 @@ schedule, at `blocked` or `off`, the counts for the time before would be too low
 
 ## Panel access
 
-`panel.tls` is `auto` (HTTPS, and plain HTTP from this machine only), `required`, or `off` behind a reverse proxy that adds
-HTTPS. `cert` and `key` are PEM files; without them Ampulex creates a certificate. A host name other than the machine's own
-addresses has to be in `panel.hosts`. A reverse proxy also has to pass on the original
-`Host` header, or every login is refused as a request from another site; nginx needs
-`proxy_set_header Host $http_host;` for that. Within an hour after the files of `cert` or `key` change, for example after an ACME
-client renewed them, Ampulex loads them without a restart; if it cannot, it keeps the previous certificate and shows a
-warning. With every setting, the `ampulex` command reaches the daemon over plain HTTP from the
-same machine; it needs the panel to be enabled.
+`panel.tls` is `auto` (HTTPS, and plain HTTP from this machine only), `required`, or `off` behind a reverse proxy that
+adds HTTPS. `cert` and `key` are PEM files; without them Ampulex creates a certificate. A host name other than the
+machine's own addresses has to be in `panel.hosts`. A reverse proxy also has to pass on the original `Host` header, or
+every login is refused as a request from another site; nginx needs `proxy_set_header Host $http_host;` for that. Within an
+hour after the files of `cert` or `key` change, for example after an ACME client renewed them, Ampulex loads them without
+a restart; if it cannot, it keeps the previous certificate and shows a warning. With every setting, the `ampulex` command
+reaches the daemon over plain HTTP from the same machine; it needs the panel to be enabled.
 
 A change of `panel.allow` or `panel.tls` also counts for connections that are open: their next request is refused or sent
 to HTTPS, and live events stop within seconds.
@@ -789,15 +789,15 @@ addresses = ["192.168.1.53"]      # and one of IPv6, if devices use that for DNS
 ```
 
 Choose a free address in the network of both machines, outside the range of the DHCP server, and give devices only this
-one. While both work, the instance that `prefer` names has it, see below. When its machine fails, the other one takes the address
-within about five seconds, and gives it back later. It can take 15 seconds when only the service was killed or hangs,
-because the address stays with the machine for that long. Ampulex listens there for DNS whatever `dns.bind` says.
+one. While both work, the instance that `prefer` names has it, see below. When its machine fails, the other one takes the
+address within about five seconds, and gives it back later. It can take 15 seconds when only the service was killed or
+hangs, because the address stays with the machine for that long. Ampulex listens there for DNS whatever `dns.bind` says.
 
-Both have to be the full build on Linux, started as root, as its systemd service does. In a container, that takes the network of the
-host and the capabilities `NET_ADMIN` and `NET_RAW`. An instance that cannot take the address says why in its panel, and the
-other one has it. If only one of the two can take the address, because the other is the package for OpenWrt, give
-devices that one as a second server. Without the pairing, each instance tries to have the address, and only one gets it: remove the
-setting on the other.
+Both have to be the full build on Linux, started as root, as its systemd service does. In a container, that takes the
+network of the host and the capabilities `NET_ADMIN` and `NET_RAW`. An instance that cannot take the address says why in
+its panel, and the other one has it. If only one of the two can take the address, because the other is the package for
+OpenWrt, give devices that one as a second server. Without the pairing, each instance tries to have the address, and only
+one gets it: remove the setting on the other.
 
 Before an instance takes an address, it asks the network whether another machine has it. If so, it leaves the address alone
 and tries again later. Some clouds and Wi-Fi bridges do not let an address move between
@@ -891,16 +891,18 @@ data source.
 | `/var/lib/ampulex-proxy` | `--proxy-data`, `AMPULEX_PROXY_DATA` | Certificate authority, compiled URL rules |
 | `/usr/share/ampulex/panel` | `--panel`, `AMPULEX_PANEL` | Panel files for builds without an embedded panel |
 
-Only the account that runs Ampulex can enter the data directories, on Windows also administrators and the system. Ampulex sets
-this at every start, so use directories that nothing else needs. On Windows it refuses one that belongs to another account. FAT and exFAT cannot protect files from other users.
+Only the account that runs Ampulex can enter the data directories, on Windows also administrators and the system. Ampulex
+sets this at every start, so use directories that nothing else needs. On Windows it refuses one that belongs to another
+account. FAT and exFAT cannot protect files from other users.
 
 ### Windows
 
 The files are in `C:\ProgramData\Ampulex`, and `install.ps1` from the release or `packaging\windows` installs the service
 `ampulexd`. It copies the programs to `C:\Program Files\Ampulex`, so run the one of a new release to upgrade. The service
-starts with Windows, comes back after a crash and runs as `NT SERVICE\ampulexd`, an account of its own without rights elsewhere. What it prints, such as
-the setup address, is in `data\messages.log`. The script also opens the firewall for Ampulex in private and domain networks,
-not in public ones. `-Uninstall` removes all of that and keeps `C:\ProgramData\Ampulex`.
+starts with Windows, comes back after a crash and runs as `NT SERVICE\ampulexd`, an account of its own without rights
+elsewhere. What it prints, such as the setup address, is in `data\messages.log`. The script also opens the firewall for
+Ampulex in private and domain networks, not in public ones. `-Uninstall` removes all of that and keeps
+`C:\ProgramData\Ampulex`.
 
 Use `ampulex.exe` in a terminal of an administrator.
 
