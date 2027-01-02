@@ -42,6 +42,7 @@ fn main() {
         SeenDevice,
         Interface,
         PauseRequest,
+        Pauses,
         ProxyStatus,
         ApiToken,
         NewToken,

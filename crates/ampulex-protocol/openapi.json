@@ -660,6 +660,25 @@
         },
         "type": "object"
       },
+      "DevicePause": {
+        "properties": {
+          "device": {
+            "description": "Id of the configured device.",
+            "type": "string"
+          },
+          "seconds": {
+            "description": "Seconds until blocking resumes for it.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "device",
+          "seconds"
+        ],
+        "type": "object"
+      },
       "DnsConfig": {
         "additionalProperties": false,
         "properties": {
@@ -1457,6 +1476,13 @@
       },
       "PauseRequest": {
         "properties": {
+          "device": {
+            "description": "Id of a configured device. Without it, this is for the whole network.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "seconds": {
             "description": "0 resumes blocking now.",
             "format": "int64",
@@ -1466,6 +1492,29 @@
         },
         "required": [
           "seconds"
+        ],
+        "type": "object"
+      },
+      "Pauses": {
+        "description": "Where blocking is paused now.",
+        "properties": {
+          "devices": {
+            "description": "Devices with a pause of their own, seen or not.",
+            "items": {
+              "$ref": "#/components/schemas/DevicePause"
+            },
+            "type": "array"
+          },
+          "seconds": {
+            "description": "Seconds until blocking resumes for the network; 0 when not paused.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seconds",
+          "devices"
         ],
         "type": "object"
       },
@@ -1882,7 +1931,7 @@
         "description": "Why a domain was blocked or allowed, or a connection not inspected.",
         "properties": {
           "lists": {
-            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address,\n`proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection\nthat the device ended, perhaps because of our certificate, and\n`proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon.",
+            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address,\n`pause:device` while blocking is paused for the device,\n`proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection\nthat the device ended, perhaps because of our certificate, and\n`proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon.",
             "items": {
               "type": "string"
             },
@@ -1985,6 +2034,12 @@
               "string",
               "null"
             ]
+          },
+          "paused_seconds": {
+            "description": "Seconds until blocking resumes for the configured device alone; 0\nwhen it is not paused.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "queries": {
             "format": "int64",
@@ -2999,6 +3054,40 @@
       }
     },
     "/api/v1/pause": {
+      "get": {
+        "operationId": "Pauses",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pauses"
+                }
+              }
+            },
+            "description": "How long blocking is still paused"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "How long blocking is still paused"
+      },
       "post": {
         "operationId": "Pause",
         "requestBody": {
@@ -3020,7 +3109,7 @@
                 }
               }
             },
-            "description": "Pause or resume blocking"
+            "description": "Pause or resume blocking, for the network or one device"
           },
           "default": {
             "content": {
@@ -3041,7 +3130,7 @@
             "token": []
           }
         ],
-        "summary": "Pause or resume blocking"
+        "summary": "Pause or resume blocking, for the network or one device"
       }
     },
     "/api/v1/proxy": {

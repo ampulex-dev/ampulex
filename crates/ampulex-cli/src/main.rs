@@ -16,8 +16,8 @@ Commands:
   queries [count]           Latest queries
   blocked [count]           Latest blocked queries
   check <domain> [client]   Explain what happens to a domain
-  pause <minutes>           Pause blocking
-  resume                    Resume blocking
+  pause <minutes> [device]  Pause blocking, for the network or the device with this id
+  resume [device]           Resume blocking
   lists                     Lists and their state
   update [list]             Download all lists, or one
   upstreams                 Health of the upstream servers
@@ -81,6 +81,13 @@ fn run(mut arguments: Vec<String>) -> Result<String, String> {
         }
         ["pause", minutes] => {
             client.call("POST", "/pause", Some(&json!({ "seconds": number(minutes)?.saturating_mul(60) })))?
+        }
+        ["pause", minutes, device] => {
+            let pause = json!({ "seconds": number(minutes)?.saturating_mul(60), "device": device });
+            client.call("POST", "/pause", Some(&pause))?
+        }
+        ["resume", device] => {
+            client.call("POST", "/pause", Some(&json!({ "seconds": 0, "device": device })))?
         }
         ["resume"] => client.call("POST", "/pause", Some(&json!({ "seconds": 0 })))?,
         ["lists"] => client.call("GET", "/lists", None)?,

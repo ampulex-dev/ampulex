@@ -968,7 +968,7 @@ impl ProxyModule {
             let current = lock(&self.pairs.current);
             (current.contains(&device, &host), current.was_refused(&device, &host))
         };
-        let is_off = !filter.enabled || self.resolver.paused_seconds() > 0;
+        let is_off = !filter.enabled || self.resolver.is_paused(&filter, who);
         let mut action = if resolve && verdict.is_blocked() {
             // The proxy resolves names for its clients, so it must not be a
             // way around the DNS filter, whatever the level of the device.
@@ -997,6 +997,9 @@ impl ProxyModule {
         let matched = matched.as_deref().unwrap_or(&host);
         let (outcome, reason) = match action {
             Action::Block => (Outcome::Blocked, filter.policy.reason(&filter.rules, verdict, matched)),
+            Action::Pass if verdict == Verdict::DevicePaused => {
+                (Outcome::Passed, filter.policy.reason(&filter.rules, verdict, matched))
+            }
             Action::Pass => (Outcome::Passed, None),
             Action::Inspect => (Outcome::Inspected, None),
         };
@@ -2053,6 +2056,30 @@ mod tests {
         assert_eq!((own.action, own.addresses), (Action::Pass, vec!["93.184.215.14".parse().unwrap()]));
         let other = module.decide(client, "other.ads.com", true, false, true).await;
         assert_eq!((other.action, other.addresses), (Action::Block, vec![]));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn a_paused_device_is_neither_blocked_nor_inspected() {
+        let directory = std::env::temp_dir().join(format!("ampulexd-pause-{}", std::process::id()));
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        config.filter.rules = vec!["||ads.com^".into()];
+        config.device = vec![DeviceConfig {
+            id: "laptop".into(),
+            matches: vec!["192.168.1.9".into()],
+            level: Some(Level::Inspect),
+            ..DeviceConfig::default()
+        }];
+        let module = module_with(&directory, &config);
+        let laptop = IpAddr::from([192, 168, 1, 9]);
+        let action = async |host: &str| module.decide(laptop, host, false, true, true).await.action;
+        assert_eq!((action("ads.com").await, action("a.com").await), (Action::Block, Action::Inspect));
+        assert!(module.resolver.pause_device("laptop", 60));
+        assert_eq!((action("ads.com").await, action("a.com").await), (Action::Pass, Action::Pass));
+        let logged = module.journal.queries(&ampulex_api::QueryFilter { limit: 1, ..Default::default() });
+        let reason = logged.entries[0].reason.as_ref().expect("a reason in the log");
+        assert_eq!(reason.lists, [ampulex_policy::DEVICE_PAUSE]);
         let _ = std::fs::remove_dir_all(directory);
     }
 

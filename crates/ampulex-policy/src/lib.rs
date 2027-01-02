@@ -18,6 +18,8 @@ pub const CUSTOM_LIST: &str = "custom";
 /// Stands for a list in the reason of [`Verdict::Rebinding`]. No list can have
 /// this id, because of the dot.
 pub const REBIND_PROTECTION: &str = "dns.rebind_protection";
+/// The same for [`Verdict::DevicePaused`].
+pub const DEVICE_PAUSE: &str = "pause:device";
 
 /// Lowercases a host and drops the trailing dot.
 pub fn normalize_host(host: &str) -> String {
@@ -122,6 +124,8 @@ pub enum Verdict {
     Blocked(Source, Hit),
     /// A public name led to this address of the local network.
     Rebinding(IpAddr),
+    /// Blocking is paused for the device that asks.
+    DevicePaused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -380,6 +384,10 @@ impl PolicyEngine {
             Verdict::Rebinding(address) => {
                 let rule = address.to_canonical().to_string();
                 return Some(Reason { lists: vec![REBIND_PROTECTION.into()], rule });
+            }
+            Verdict::DevicePaused => {
+                let rule = "blocking is paused for this device".into();
+                return Some(Reason { lists: vec![DEVICE_PAUSE.into()], rule });
             }
             Verdict::Allowed(source, hit) | Verdict::Blocked(source, hit) => (source, hit),
         };

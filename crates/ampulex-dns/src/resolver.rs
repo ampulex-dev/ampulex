@@ -496,6 +496,11 @@ pub struct Resolver {
     /// Milliseconds from `pause_clock` until which blocking is paused; 0 when
     /// it is not.
     paused_until: AtomicU64,
+    /// The same for single devices, by id. Each one is a configured device.
+    device_pauses: Mutex<HashMap<String, u64>>,
+    /// When the last of them ends, or 0. While none is active, a query reads
+    /// only this.
+    device_pauses_until: AtomicU64,
     /// Monotonic: setting the time of day must not change a pause.
     pause_clock: tokio::time::Instant,
     started: Instant,
@@ -535,6 +540,8 @@ impl Resolver {
             replies: AtomicU64::new(0),
             limiter: Limiter::default(),
             paused_until: AtomicU64::new(0),
+            device_pauses: Mutex::default(),
+            device_pauses_until: AtomicU64::new(0),
             pause_clock: tokio::time::Instant::now(),
             started: Instant::now(),
             observer,
@@ -557,7 +564,11 @@ impl Resolver {
     }
 
     pub fn set_filter(&self, filter: Filter) {
+        // Locked first, so that no device that leaves now gets a pause.
+        let mut pauses = lock(&self.device_pauses);
+        pauses.retain(|id, _| filter.policy.client_of(id).is_some());
         self.filter.store(Arc::new(filter));
+        self.note_device_pauses(&pauses);
     }
 
     pub fn filter(&self) -> Arc<Filter> {
@@ -624,17 +635,69 @@ impl Resolver {
 
     /// Pauses blocking for some seconds; 0 resumes it.
     pub fn pause(&self, seconds: u64) {
-        let length = seconds.saturating_mul(1000);
-        let until = if seconds == 0 { 0 } else { self.pause_clock_millis().saturating_add(length) };
-        self.paused_until.store(until, Ordering::Relaxed);
+        self.paused_until.store(self.end_of_pause(seconds), Ordering::Relaxed);
     }
 
     pub fn paused_seconds(&self) -> u64 {
-        match self.paused_until.load(Ordering::Relaxed) {
-            0 => 0,
-            // Rounded up, so that a pause is on for as long as this is not 0.
-            until => until.saturating_sub(self.pause_clock_millis()).div_ceil(1000),
+        self.seconds_until(self.paused_until.load(Ordering::Relaxed))
+    }
+
+    /// As [`Self::pause`], only for the configured device with this id. Returns
+    /// `false` when there is none.
+    pub fn pause_device(&self, id: &str, seconds: u64) -> bool {
+        let mut pauses = lock(&self.device_pauses);
+        if self.filter.load().policy.client_of(id).is_none() {
+            return false;
         }
+        match self.end_of_pause(seconds) {
+            0 => drop(pauses.remove(id)),
+            until => drop(pauses.insert(id.to_owned(), until)),
+        }
+        self.note_device_pauses(&pauses);
+        true
+    }
+
+    /// The ids of devices for which blocking is paused, and for how many seconds.
+    pub fn paused_devices(&self) -> Vec<(String, u64)> {
+        if self.seconds_until(self.device_pauses_until.load(Ordering::Relaxed)) == 0 {
+            return Vec::new();
+        }
+        let pauses = lock(&self.device_pauses);
+        let left = pauses.iter().map(|(id, until)| (id.clone(), self.seconds_until(*until)));
+        let mut left: Vec<_> = left.filter(|(_, seconds)| *seconds > 0).collect();
+        left.sort();
+        left
+    }
+
+    fn note_device_pauses(&self, pauses: &HashMap<String, u64>) {
+        let last = pauses.values().max().copied().unwrap_or(0);
+        self.device_pauses_until.store(last, Ordering::Relaxed);
+    }
+
+    /// Whether blocking is paused for the device of `who` alone.
+    fn is_device_paused(&self, filter: &Filter, who: Client) -> bool {
+        let is_any = self.seconds_until(self.device_pauses_until.load(Ordering::Relaxed)) > 0;
+        is_any
+            && filter.policy.device_id(who).is_some_and(|id| {
+                let until = lock(&self.device_pauses).get(id).copied();
+                until.is_some_and(|until| self.seconds_until(until) > 0)
+            })
+    }
+
+    /// Whether a pause of the network or of its device is on for a client.
+    pub fn is_paused(&self, filter: &Filter, who: Client) -> bool {
+        self.paused_seconds() > 0 || self.is_device_paused(filter, who)
+    }
+
+    /// When a pause of so many seconds ends, by the clock of pauses.
+    fn end_of_pause(&self, seconds: u64) -> u64 {
+        let length = seconds.saturating_mul(1000);
+        if seconds == 0 { 0 } else { self.pause_clock_millis().saturating_add(length) }
+    }
+
+    /// Rounded up, so that a pause is on for as long as this is not 0.
+    fn seconds_until(&self, end: u64) -> u64 {
+        if end == 0 { 0 } else { end.saturating_sub(self.pause_clock_millis()).div_ceil(1000) }
     }
 
     fn pause_clock_millis(&self) -> u64 {
@@ -704,12 +767,21 @@ impl Resolver {
         if !filter.enabled || self.paused_seconds() > 0 {
             return Verdict::Default;
         }
+        if self.is_device_paused(filter, who) {
+            return Verdict::DevicePaused;
+        }
         filter.policy.decide_address(&filter.rules, who, address)
     }
 
     /// Policy for one name, honouring a pause.
     pub fn decide(&self, filter: &Filter, who: Client, name: &[u8]) -> Verdict {
-        if self.paused_seconds() > 0 { Verdict::Default } else { filter.decide(who, name) }
+        if !filter.enabled || self.paused_seconds() > 0 {
+            Verdict::Default
+        } else if self.is_device_paused(filter, who) {
+            Verdict::DevicePaused
+        } else {
+            filter.decide(who, name)
+        }
     }
 
     /// Policy for a name that a client wants to reach. Its own record comes
@@ -1585,6 +1657,72 @@ mod tests {
         assert!(bench.resolver.paused_seconds() > 1 << 40, "the longest pause does not wrap around");
         bench.resolver.pause(0);
         assert_eq!(bench.resolver.paused_seconds(), 0);
+    }
+
+    fn device(id: &str, matches: &[&str]) -> DeviceConfig {
+        DeviceConfig {
+            id: id.into(),
+            matches: matches.iter().map(|m| (*m).into()).collect(),
+            ..DeviceConfig::default()
+        }
+    }
+
+    /// The same rules for other devices, as after a change of the configuration.
+    fn filter_for(devices: Vec<DeviceConfig>) -> Filter {
+        let policy = PolicyEngine::new(&Config { device: devices, ..Config::default() });
+        let mut compiler = Compiler::new(1, vec!["ads".into()]);
+        compiler.add_list(0, false, &b"||ads.com^"[..]).unwrap();
+        let rules = policy.domain_rules(Arc::new(compiler.build().unwrap()));
+        Filter { policy, rules, enabled: true }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_of_a_device_counts_for_all_its_addresses_and_no_other() {
+        const IPV6: &str = "fd00::50";
+        const OTHER: &str = "192.168.1.51";
+        let bench = bench(|c| c.device = vec![device("laptop", &[CLIENT, IPV6]), device("tablet", &[OTHER])]);
+        let address = async |client: &str| {
+            let answer = bench.ask_from(client, "x.ads.com", qtype::A).await.unwrap();
+            answer.addresses()[0].to_string()
+        };
+        assert!(bench.resolver.pause_device("laptop", 60));
+        assert_eq!(bench.resolver.paused_devices(), [("laptop".into(), 60)]);
+        assert_eq!(bench.resolver.paused_seconds(), 0, "the network is not paused");
+        for (client, expected) in [(CLIENT, "10.0.0.1"), (IPV6, "10.0.0.1"), (OTHER, "0.0.0.0")] {
+            assert_eq!(address(client).await, expected, "{client}");
+        }
+        let filter = bench.resolver.filter();
+        let who = bench.resolver.identify(CLIENT.parse().unwrap());
+        assert!(bench.resolver.is_paused(&filter, who), "the proxy asks this");
+        let verdict = bench.resolver.decide_host(&filter, who, "x.ads.com");
+        assert_eq!(verdict, Verdict::DevicePaused);
+        let reason = filter.policy.reason(&filter.rules, verdict, "x.ads.com").unwrap();
+        assert_eq!(reason.lists, [ampulex_policy::DEVICE_PAUSE]);
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(address(CLIENT).await, "0.0.0.0", "after 60 s");
+        assert_eq!(bench.resolver.paused_devices(), []);
+        assert!(bench.resolver.pause_device("laptop", 60) && bench.resolver.pause_device("laptop", 0));
+        assert_eq!(address(CLIENT).await, "0.0.0.0", "after it was resumed");
+        assert!(!bench.resolver.pause_device("nobody", 60), "an unknown device has no pause");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_stays_with_its_device_until_that_is_removed() {
+        let bench = bench(|c| c.device = vec![device("laptop", &[CLIENT])]);
+        assert!(bench.resolver.pause_device("laptop", 60));
+        // Another device takes its place and its address.
+        let moved = [device("tablet", &[CLIENT]), device("laptop", &["192.168.1.51"])];
+        bench.resolver.set_filter(filter_for(moved.to_vec()));
+        assert_eq!(bench.address("x.ads.com").await, "0.0.0.0", "the tablet is not paused");
+        assert_eq!(bench.resolver.paused_devices(), [("laptop".into(), 60)]);
+        bench.resolver.set_filter(filter_for(Vec::new()));
+        bench.resolver.set_filter(filter_for(moved.to_vec()));
+        assert_eq!(bench.resolver.paused_devices(), [], "removing the device ended it");
+        for _ in 0..3 {
+            assert!(bench.resolver.pause_device("laptop", 60));
+        }
+        assert_eq!(lock(&bench.resolver.device_pauses).len(), 1, "one pause for each device at most");
     }
 
     #[tokio::test(start_paused = true)]

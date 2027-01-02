@@ -654,9 +654,9 @@ async fn api<B: Backend>(
         RouteId::Check => ok(backend.check(read(request, body).await?)?),
         RouteId::Devices => ok(backend.devices()),
         RouteId::Interfaces => ok(backend.interfaces()?),
+        RouteId::Pauses => ok(backend.pauses()),
         RouteId::Pause => {
-            let pause: PauseRequest = read(request, body).await?;
-            backend.pause(pause.seconds);
+            backend.pause(read(request, body).await?)?;
             empty()
         }
         RouteId::FlushCache => {
@@ -880,7 +880,12 @@ mod tests {
         fn interfaces(&self) -> ApiResult<Vec<Interface>> {
             unimplemented!()
         }
-        fn pause(&self, _: u64) {}
+        fn pauses(&self) -> Pauses {
+            unimplemented!()
+        }
+        fn pause(&self, _: PauseRequest) -> ApiResult<()> {
+            Ok(())
+        }
         fn flush_cache(&self) {}
         fn proxy(&self) -> ProxyStatus {
             unimplemented!()

@@ -5,7 +5,7 @@ import { QueryChart } from '../chart.tsx';
 import { bytes, compact, duration, isLoopback, milliseconds, number, percent, queries } from '../format.ts';
 import { sourceTitle } from '../sources.tsx';
 import { usePolling } from '../store.ts';
-import { Action, Badge, Card, Empty, Meter } from '../ui.tsx';
+import { Action, Badge, Card, Empty, Meter, PauseButtons } from '../ui.tsx';
 
 const RANGES: [minutes: number, label: string][] = [
   [60, '1 hour'],
@@ -88,14 +88,7 @@ export function Overview() {
           </p>
         </div>
         <div class="actions">
-          {status.blocking && (
-            <>
-              <span class="muted">Pause for</span>
-              <Action run={pause(300)}>5 min</Action>
-              <Action run={pause(1800)}>30 min</Action>
-              <Action run={pause(7200)}>2 h</Action>
-            </>
-          )}
+          {status.blocking && <PauseButtons pause={pause} />}
           {paused && (
             <Action kind="primary" run={pause(0)}>
               Resume
