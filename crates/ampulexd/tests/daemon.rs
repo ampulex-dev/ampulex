@@ -55,7 +55,8 @@ fn a_socket_is_asked_for_again_only_without_buffers() {
     }
 }
 
-/// A DNS server that answers every A query with 192.0.2.1.
+/// A DNS server that answers every A query with 192.0.2.1, and every reverse
+/// lookup with `tv.lan`.
 struct FakeUpstream {
     port: u16,
     received: Arc<AtomicU32>,
@@ -80,15 +81,12 @@ impl FakeUpstream {
                 counter.fetch_add(1, Ordering::Relaxed);
                 let mut out = Vec::new();
                 let address = [IpAddr::from([192, 0, 2, 1])];
-                write_local(
-                    &mut out,
-                    &buffer[..length],
-                    &query,
-                    0,
-                    LocalData::Addresses(&address),
-                    300,
-                    1232,
-                );
+                let name = "tv.lan".parse().unwrap();
+                let data = match query.qtype {
+                    qtype::PTR => LocalData::Name(&name),
+                    _ => LocalData::Addresses(&address),
+                };
+                write_local(&mut out, &buffer[..length], &query, 0, data, 300, 1232);
                 let _ = socket.send_to(&out, peer);
             }
         });
@@ -403,6 +401,40 @@ fn a_health_check_is_not_a_query() {
     let status = daemon.api("GET", "/status", None).json();
     assert_eq!(status["counters"]["queries"], 0, "{status}");
     assert_eq!(daemon.api("GET", "/queries", None).json()["entries"], serde_json::json!([]));
+}
+
+#[test]
+fn a_client_has_the_name_that_the_network_or_a_record_gives_it() {
+    let route = "[[dns.route]]\ndomains = [\"127.in-addr.arpa\"]\npool = \"main\"\nfallback = \"none\"\n";
+    let record = "[[dns.record]]\nname = \"desk.lan\"\nvalue = \"127.0.0.1\"\n";
+    let name = |daemon: &Daemon| daemon.api("GET", "/devices", None).json()[0]["name"].clone();
+
+    let upstream = FakeUpstream::start();
+    let mut daemon = Daemon::start(&upstream, route);
+    assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
+    daemon.wait("the name of the client", |d| name(d) == "tv");
+    assert_eq!(upstream.received.load(Ordering::Relaxed), 2, "expected: one query and one lookup");
+    let counters = daemon.api("GET", "/status", None).json()["counters"].clone();
+    assert_eq!((&counters["queries"], &counters["forwarded"]), (&json!(1), &json!(1)), "{counters}");
+    let log = daemon.api("GET", "/queries", None).json()["entries"].clone();
+    assert_eq!((log.as_array().unwrap().len(), &log[0]["domain"]), (1, &json!("example.com")), "{log}");
+    // A name that was known does not outlive the route it came over.
+    let mut document = daemon.api("GET", "/config", None).json();
+    document["config"]["dns"]["route"] = json!([]);
+    let sent = json!({ "revision": document["revision"], "config": document["config"] });
+    assert_eq!(daemon.api("PUT", "/config", Some(&sent)).status, 200);
+    assert_eq!(name(&daemon), Value::Null, "a name after its route was removed");
+
+    for (extra, expected) in [("", Value::Null), (&format!("{route}{record}"), json!("desk"))] {
+        let upstream = FakeUpstream::start();
+        let daemon = Daemon::start(&upstream, extra);
+        daemon.resolve("example.com");
+        for _ in 0..4 {
+            assert_eq!(name(&daemon), expected, "with {extra:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(upstream.received.load(Ordering::Relaxed), 1, "lookups with {extra:?}");
+    }
 }
 
 #[test]

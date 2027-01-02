@@ -1,8 +1,8 @@
-import type { DeviceConfig, Level, Pauses, PolicyConfig, SeenDevice } from '../api.gen.ts';
+import type { DeviceConfig, Level, Pauses, PolicyConfig, RouteConfig, SeenDevice } from '../api.gen.ts';
 import { post } from '../api.ts';
 import type { PageProps } from '../app.tsx';
 import { Lines, Select, Text } from '../fields.tsx';
-import { duration, percent, queries } from '../format.ts';
+import { duration, isLoopback, percent, queries, reverseName } from '../format.ts';
 import { useAdding } from '../lead.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
 import { Action, Ago, Badge, Card, Details, Empty, PauseButtons } from '../ui.tsx';
@@ -205,7 +205,10 @@ function OtherClients({
   const matches = new Set(useStoreCopy((s) => s.value<DeviceConfig[]>('device').flatMap((d) => d.match)));
   const unknown = seen?.filter((d) => !d.device && !matches.has(d.mac ?? d.address)) ?? [];
   return (
-    <Card title="Other clients" help="Clients seen since the daemon started that match no device.">
+    <Card
+      title="Other clients"
+      help="Clients seen since the daemon started that match no device. A name is what the device calls itself, or your own record for its address. Ampulex does not check it and decides nothing by it."
+    >
       {unknown.length === 0 ? (
         <Empty>None.</Empty>
       ) : (
@@ -214,18 +217,46 @@ function OtherClients({
             <li key={client.address} class="row">
               <div class="grow">
                 <a href={`#queries/client=${encodeURIComponent(client.address)}`}>{client.address}</a>
+                {client.name && <span class="muted"> {client.name}</span>}
                 <span class="help block">
                   Last seen <Ago at={client.last_seen} />, {queries(client.queries)},{' '}
                   {percent(client.blocked, client.queries)} blocked{client.mac && `, ${client.mac}`}
                 </span>
               </div>
-              <button type="button" onClick={() => add([client.mac ?? client.address], client.address)}>
+              <button
+                type="button"
+                onClick={() => add([client.mac ?? client.address], client.name ?? client.address)}
+              >
                 Configure
               </button>
             </li>
           ))}
         </ul>
       )}
+      {!unknown.some((client) => client.name) && <NamesHelp clients={unknown} />}
     </Card>
+  );
+}
+
+/** How to get names, when none was found and nobody is asked for that of a client. */
+function NamesHelp({ clients }: { clients: SeenDevice[] }) {
+  const routes = useStoreCopy((s) => s.saved?.dns.route.flatMap((route: RouteConfig) => route.domains) ?? []);
+  const domains = routes.map((domain) => domain.toLowerCase().replace(/\.$/, ''));
+  const unasked = clients
+    .filter((client) => !isLoopback(client.address))
+    .map((client) => reverseName(client.address))
+    .find((name) => !domains.some((domain) => name.endsWith(`.${domain}`) || name === domain));
+  if (!unasked) return null;
+  // The part for a /16 network, or for a /48 with IPv6.
+  const zone = unasked
+    .split('.')
+    .slice(unasked.endsWith('.ip6.arpa') ? 20 : 2)
+    .join('.');
+  return (
+    <p class="help">
+      Your router may know the names of these clients. To ask it, add a pool with its address under{' '}
+      <a href="#dns/upstreams">DNS</a>, and a <a href="#dns/routes">route</a> for the domain{' '}
+      <code>{zone}</code> to that pool, without a fallback.
+    </p>
   );
 }

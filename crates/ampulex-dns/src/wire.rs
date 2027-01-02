@@ -1067,6 +1067,48 @@ pub fn reverse_address(name: &str) -> Option<IpAddr> {
     (count == 32).then(|| IpAddr::from(octets))
 }
 
+/// The name with which a reverse lookup asks about an address.
+pub fn reverse_name(address: IpAddr) -> Name {
+    use fmt::Write;
+    let mut text = String::with_capacity(72);
+    // Writing to a string cannot fail.
+    let _ = match address.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            write!(text, "{d}.{c}.{b}.{a}.in-addr.arpa")
+        }
+        IpAddr::V6(v6) => {
+            for octet in v6.octets().into_iter().rev() {
+                let _ = write!(text, "{:x}.{:x}.", octet & 15, octet >> 4);
+            }
+            write!(text, "ip6.arpa")
+        }
+    };
+    text.parse().unwrap_or(Name::ROOT)
+}
+
+/// The name that an answer gives for the reverse name `asked`, also behind
+/// aliases, with which a provider hands on a part of its zone (RFC 2317).
+pub fn pointer(message: &[u8], asked: &Name) -> Option<Name> {
+    let mut owner = *asked;
+    for record in Records::new(message).ok()?.map_while(Result::ok) {
+        // The top bit of the class has another meaning in multicast DNS.
+        if record.section != Section::Answer
+            || record.class & 0x7fff != 1
+            || !matches!(record.rtype, qtype::PTR | qtype::CNAME)
+            || Name::read(message, record.start).ok()?.0 != owner
+        {
+            continue;
+        }
+        let (target, _) = Name::read(message, record.data).ok().filter(|(_, end)| *end == record.end)?;
+        if record.rtype == qtype::PTR {
+            return Some(target);
+        }
+        owner = target;
+    }
+    None
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
@@ -1618,9 +1660,41 @@ mod tests {
         assert_eq!(reverse_address("4.3.2.1.in-addr.arpa"), Some("1.2.3.4".parse().unwrap()));
         let v6 = "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa";
         assert_eq!(reverse_address(v6), Some("fd00::1".parse().unwrap()));
+        assert_eq!(reverse_name("fd00::1".parse().unwrap()).as_str(), v6);
+        for address in ["1.2.3.4", "::ffff:1.2.3.4"] {
+            assert_eq!(reverse_name(address.parse().unwrap()).as_str(), "4.3.2.1.in-addr.arpa");
+        }
         for bad in ["1.in-addr.arpa", "5.4.3.2.1.in-addr.arpa", "x.ip6.arpa", "example.com"] {
             assert_eq!(reverse_address(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_pointer_belongs_to_the_address_asked_about() {
+        let asked = query("5.1.168.192.in-addr.arpa", qtype::PTR);
+        let pointer_in = |records: &[(u16, u32, Vec<u8>)]| {
+            let found = pointer(&response(&asked, 0, records, &[]), &asked.name);
+            found.map(|name| name.as_str().to_owned())
+        };
+        let target = |rtype, name| (rtype, 60, wire_name(name));
+        assert_eq!(pointer_in(&[target(qtype::PTR, "TV.lan")]), Some("tv.lan".into()));
+        assert_eq!(pointer_in(&[target(qtype::NS, "tv.lan")]), None, "another type");
+        assert_eq!(pointer_in(&[]), None, "no records");
+        // The alias leads to another name, and the record is still about the first.
+        assert_eq!(pointer_in(&[target(qtype::CNAME, "5.office.example"), target(qtype::PTR, "x")]), None);
+        let mut longer = wire_name("tv");
+        longer.push(0);
+        assert_eq!(pointer_in(&[(qtype::PTR, 60, longer)]), None, "data after the name");
+
+        // An alias to the question of another message, whose name the record has.
+        let owner = wire_name("5.office.example");
+        let mut message = response(&asked, 0, &[(qtype::CNAME, 60, owner.clone())], &[]);
+        message.truncate(message.len() - OPT_LENGTH);
+        message[6..12].copy_from_slice(&[0, 2, 0, 0, 0, 0]);
+        message.extend_from_slice(&owner);
+        message.extend_from_slice(&[0, 12, 0, 1, 0, 0, 0, 60, 0, 4, 2, b't', b'v', 0]);
+        assert_eq!(pointer(&message, &asked.name).unwrap().as_str(), "tv", "behind an alias");
+        assert_eq!(pointer(&message, &"6.in-addr.arpa".parse().unwrap()), None, "another question");
     }
 
     /// Mutates valid messages with a fixed-seed generator. Parsers may reject
@@ -1658,6 +1732,7 @@ mod tests {
                 let _ =
                     strip_parameters(&answer.message, Unwanted { ech: true, ipv6_hints: true, http3: true });
                 let _ = address_hints(&answer.message);
+                let _ = pointer(&answer.message, &query.name);
                 let _ = cname_targets(&answer.message).count();
             }
         }

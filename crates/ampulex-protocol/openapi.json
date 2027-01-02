@@ -2081,6 +2081,13 @@
               "null"
             ]
           },
+          "name": {
+            "description": "What the network or a `[[dns.record]]` calls the address. A device\ncan claim any name, so this only helps people to recognize it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "paused_seconds": {
             "description": "Seconds until blocking resumes for the configured device alone; 0\nwhen it is not paused.",
             "format": "int64",

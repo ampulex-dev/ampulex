@@ -170,6 +170,8 @@ into effect is in the bar after the save.
 ![The devices page: three configured devices, one open, and other clients with a button to configure them](images/panel-devices.png)
 
 - A device says what its filtering level still needs, such as the proxy that is off or the certificate to install.
+- A name that the network knows for a client is in `--muted` beside its address, and never in its place: a device can
+  claim any name. In the log, the open entry says "now called", because the address may have had another device then.
 
 ### Live data
 

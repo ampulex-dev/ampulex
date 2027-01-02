@@ -4,7 +4,7 @@ import type { CheckResult, Outcome, QueryEntry, QueryPage } from '../api.gen.ts'
 import { call, get, listen, messageOf, post, whileVisible } from '../api.ts';
 import { duration, milliseconds, moment } from '../format.ts';
 import { Why } from '../sources.tsx';
-import { store, useStore } from '../store.ts';
+import { store, useClientNames, useStore } from '../store.ts';
 import { Action, Badge, Card, Chip, Empty } from '../ui.tsx';
 
 const OUTCOMES: Record<
@@ -199,6 +199,7 @@ export function Queries() {
     });
   }, [live]);
 
+  const names = useClientNames();
   const today = new Date().toDateString();
   const toggle = (id: number) => setOpen((current) => (current === id ? null : id));
   const clearFilters = () => {
@@ -278,6 +279,7 @@ export function Queries() {
                   <UnchangedRow
                     key={entry.id}
                     entry={entry}
+                    name={entry.device || isAnonymized(entry) ? undefined : names.get(entry.client)}
                     open={open === entry.id}
                     day={today}
                     toggle={toggle}
@@ -329,6 +331,8 @@ function NoEntries({ isFiltered }: { isFiltered: boolean }) {
 
 interface RowProps {
   entry: QueryEntry;
+  /** What the network calls the address now. An old entry may be of another device. */
+  name: string | undefined;
   open: boolean;
   /** Today, which decides whether a time is shown with its date. */
   day: string;
@@ -338,8 +342,8 @@ interface RowProps {
 /** Renders a row again only when it looks different. */
 class UnchangedRow extends Component<RowProps> {
   override shouldComponentUpdate(next: RowProps) {
-    const { entry, open, day } = this.props;
-    return next.entry !== entry || next.open !== open || next.day !== day;
+    const { entry, name, open, day } = this.props;
+    return next.entry !== entry || next.name !== name || next.open !== open || next.day !== day;
   }
 
   render() {
@@ -347,7 +351,7 @@ class UnchangedRow extends Component<RowProps> {
   }
 }
 
-function Row({ entry, open, toggle }: RowProps) {
+function Row({ entry, name, open, toggle }: RowProps) {
   const [label, kind, meaning] = OUTCOMES[entry.outcome];
   const blocked = entry.outcome === 'blocked';
   // What "Always allow" or "Always block" saved, and what the daemon then says.
@@ -363,8 +367,15 @@ function Row({ entry, open, toggle }: RowProps) {
     <>
       <tr class={`entry${open ? ' open' : ''}`} onClick={press}>
         <td class="time nowrap">{moment(entry.time)}</td>
-        <td class="client nowrap" title={entry.client}>
+        <td class="client nowrap" title={name ? `${entry.client}, now called ${name}` : entry.client}>
           {entry.device ?? entry.client}
+          {/* A space inside would vanish, as the name is a box of its own. */}
+          {name && (
+            <>
+              {' '}
+              <span class="muted">{name}</span>
+            </>
+          )}
         </td>
         <td class="domain">
           <button type="button" class="link" aria-expanded={open}>
@@ -412,7 +423,8 @@ function Row({ entry, open, toggle }: RowProps) {
               <dt>Client</dt>
               <dd>
                 {entry.device && `${entry.device}, `}
-                {entry.client}{' '}
+                {entry.client}
+                {name && <span class="muted">, now called {name}</span>}{' '}
                 <a href={`#queries/client=${encodeURIComponent(entry.device ?? entry.client)}`}>
                   Show only this client
                 </a>

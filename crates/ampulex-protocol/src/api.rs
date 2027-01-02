@@ -285,6 +285,10 @@ api_types! {
     /// A client seen recently, configured or not.
     pub struct SeenDevice {
         pub address: String,
+        /// What the network or a `[[dns.record]]` calls the address. A device
+        /// can claim any name, so this only helps people to recognize it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mac: Option<String>,
         /// Id of the matching configured device.
