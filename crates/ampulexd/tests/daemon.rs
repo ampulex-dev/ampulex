@@ -1311,6 +1311,18 @@ fn a_second_instance_follows_the_first_and_works_without_it() {
 }
 
 #[test]
+fn an_instance_alone_names_no_other_dns_server() {
+    let upstream = FakeUpstream::start();
+    let mut daemon = named(&upstream, "router", "");
+    daemon.kill();
+    // As after the token of the other one was deleted.
+    let file = daemon.directory.join("data/pair-dns");
+    fs::write(&file, "192.168.1.20\n").unwrap();
+    daemon.start_again();
+    daemon.wait("the end of the file", |_| !file.exists());
+}
+
+#[test]
 fn a_code_pairs_two_instances_once() {
     let upstream = FakeUpstream::start();
     let first = named(&upstream, "router", "");

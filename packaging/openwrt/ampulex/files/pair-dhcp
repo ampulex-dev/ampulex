@@ -5,23 +5,43 @@
 # into a file.
 #
 #   pair-dhcp <file>   follow the file
-#   pair-dhcp undo     take back what this script added
+#   pair-dhcp undo     take back what this script added, and stop following
+#
+# A section of /etc/config/dhcp that this script changed has the address that it
+# added as "ampulex_pair". Nothing that it relies on is where ampulexd can write.
 . /lib/functions.sh
 . /lib/functions/network.sh
 set -f
 
 OWN='127.0.0.1#5354'
-# The address that is in the settings of dnsmasq because of this script.
-STATE=/etc/ampulex/pair-dhcp
+MARK=ampulex_pair
+# Each change writes to the flash and restarts dnsmasq. The next one waits for so
+# many seconds, and twice as long each time until there was none for an hour.
+SHORTEST_PAUSE=60
+LONGEST_PAUSE=3600
+INTERVAL=10
+# The test of the service has no time for that.
+[ -z "$PAIR_DHCP_TEST" ] || SHORTEST_PAUSE=1 LONGEST_PAUSE=1 INTERVAL=1
 
 # The file comes from a process without rights, so nothing else gets through.
-is_address() {
+is_address() { # a private one of IPv4
+	local number count=0 rest=$1.
+	while [ -n "$rest" ]; do
+		number=${rest%%.*} rest=${rest#*.} count=$((count + 1))
+		case $number in
+			0 | [1-9] | [1-9][0-9] | 1[0-9][0-9] | 2[0-4][0-9] | 25[0-5]) ;;
+			*) return 1 ;;
+		esac
+	done
+	[ "$count" = 4 ] || return 1
 	case $1 in
-		*[!0-9.]* | *.*.*.*.* | *..*) return 1 ;;
-		[1-9]*.*.*.*[0-9]) return 0 ;;
+		10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) return 0 ;;
 	esac
 	return 1
 }
+
+# dnsmasq would ask itself.
+is_own() { ip -4 -o address show | grep -qF " $1/"; }
 
 # Devices of a guest network may not reach an address in another one.
 is_in_network() { # <address> <interface>
@@ -30,56 +50,107 @@ is_in_network() { # <address> <interface>
 	[ "$(ipcalc.sh "$subnet" | grep ^NETWORK=)" = "$(ipcalc.sh "$1/${subnet#*/}" | grep ^NETWORK=)" ]
 }
 
-replace() { # <section> <option> <old entry> <new entry>
-	[ -z "$3" ] || uci -q del_list "dhcp.$1.$2=$3"
-	[ -z "$4" ] || uci add_list "dhcp.$1.$2=$4"
+mark() { # <section> <address, or nothing>
+	if [ -n "$2" ]; then uci set "dhcp.$1.$MARK=$2"; else uci delete "dhcp.$1.$MARK"; fi
 	CHANGED=1
 }
 
+has() { # <list> <entry>
+	case " $1 " in *" $2 "*) return 0 ;; esac
+	return 1
+}
+
 # Where dnsmasq answers devices and asks Ampulex, it gets a second server to ask.
-change_server() { # <section> <old address> <new address>
-	local servers
+change_server() { # <section> <address of the other instance, or nothing>
+	local servers marked wanted=$2
 	config_get servers "$1" server
-	case " $servers " in *" $OWN "*) ;; *) return 0 ;; esac
-	[ -z "$2" ] || replace "$1" server "$2" ''
-	[ -z "$3" ] || replace "$1" server '' "$3"
+	config_get marked "$1" "$MARK"
+	has "$servers" "$OWN" || wanted=
+	if [ -n "$marked" ] && [ "$marked" != "$wanted" ]; then
+		uci -q del_list "dhcp.$1.server=$marked"
+		mark "$1" ''
+	fi
+	# One that somebody else entered stays theirs.
+	if [ -n "$wanted" ] && ! has "$servers" "$wanted"; then
+		uci add_list "dhcp.$1.server=$wanted"
+		mark "$1" "$wanted"
+	fi
 }
 
 # Where Ampulex answers devices, DHCP names a second server.
-change_option() { # <section> <old address> <new address>
-	local option options interface new='6,0.0.0.0'
+change_option() { # <section> <address of the other instance, or nothing>
+	local options marked interface wanted=$2 alone='6,0.0.0.0'
 	config_get options "$1" dhcp_option
+	config_get marked "$1" "$MARK"
 	config_get interface "$1" interface
-	[ -z "$3" ] || ! is_in_network "$3" "$interface" || new="$new,$3"
-	for option in $options; do
-		case $option in
-			"$new") ;;
-			'6,0.0.0.0' | "6,0.0.0.0,$2") replace "$1" dhcp_option "$option" "$new" ;;
-		esac
-	done
+	[ -z "$wanted" ] || is_in_network "$wanted" "$interface" || wanted=
+	if [ -n "$marked" ] && [ "$marked" != "$wanted" ]; then
+		if has "$options" "$alone,$marked"; then
+			uci del_list "dhcp.$1.dhcp_option=$alone,$marked"
+			uci add_list "dhcp.$1.dhcp_option=$alone"
+			options="$options $alone"
+		fi
+		mark "$1" ''
+	fi
+	if [ -n "$wanted" ] && has "$options" "$alone"; then
+		uci del_list "dhcp.$1.dhcp_option=$alone"
+		uci add_list "dhcp.$1.dhcp_option=$alone,$wanted"
+		mark "$1" "$wanted"
+	fi
 }
 
-change() { # <new address, or nothing>
-	local old=
-	[ ! -s "$STATE" ] || read -r old < "$STATE"
-	[ "$old" != "$1" ] || return 0
+# Compares the settings with what they should be, as somebody may have changed
+# them since. Fails while it cannot.
+change() { # <address of the other instance, or nothing>
 	# Somebody is changing these settings, and a commit would include that.
 	[ -z "$(uci -q changes dhcp)" ] || return 1
 	CHANGED=
 	config_load dhcp
-	config_foreach change_server dnsmasq "$old" "$1"
-	config_foreach change_option dhcp "$old" "$1"
-	[ -z "$CHANGED" ] || uci commit dhcp
-	if [ -n "$1" ]; then echo "$1" > "$STATE"; else rm -f "$STATE"; fi
-	[ -z "$CHANGED" ] || /etc/init.d/dnsmasq restart >/dev/null 2>&1
+	config_foreach change_server dnsmasq "$1"
+	config_foreach change_option dhcp "$1"
+	[ -n "$CHANGED" ] || return 0
+	uci commit dhcp
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || :
 }
 
-[ "$1" != undo ] || { change ''; exit; }
+if [ "$1" = undo ]; then
+	# The one that follows the file would add everything again.
+	ubus call service delete '{ "name": "ampulexd", "instance": "dhcp" }' >/dev/null 2>&1
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		pgrep -f 'pair-dhcp /' >/dev/null || break
+		sleep 1
+	done
+	change '' && exit
+	echo "pair-dhcp: /etc/config/dhcp has changes that are not saved | expected: none, see \"uci changes dhcp\"" >&2
+	exit 1
+fi
 
-while :; do
+# A change is finished before the end, so that nothing stays half done.
+trap 'IS_ENDING=1' TERM INT
+IS_ENDING=
+pause=$SHORTEST_PAUSE
+quiet=0
+last=none
+while [ -z "$IS_ENDING" ]; do
 	address=
 	[ ! -s "$1" ] || read -r address < "$1"
-	# Without the file, the pairing is over.
-	if [ -z "$address" ] || is_address "$address"; then change "$address"; fi
-	sleep 10
+	CHANGED=
+	# Comparing all settings every time would keep a small router busy.
+	if [ "$address" != "$last" ] || [ $((quiet % SHORTEST_PAUSE)) = 0 ]; then
+		# Without the file, the pairing is over.
+		if [ -z "$address" ] || { is_address "$address" && ! is_own "$address"; }; then
+			if change "$address"; then last=$address; else last=none; fi
+		fi
+	fi
+	seconds=$INTERVAL
+	if [ -n "$CHANGED" ]; then
+		seconds=$pause quiet=0 pause=$((pause * 2))
+		[ "$pause" -le "$LONGEST_PAUSE" ] || pause=$LONGEST_PAUSE
+	else
+		quiet=$((quiet + INTERVAL))
+		[ "$quiet" -lt 3600 ] || pause=$SHORTEST_PAUSE quiet=0
+	fi
+	sleep "$seconds" &
+	wait $!
 done
+kill $! 2>/dev/null

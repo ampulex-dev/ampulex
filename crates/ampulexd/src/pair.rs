@@ -258,11 +258,14 @@ fn reachable(listening: &[SocketAddr], own: &[InterfaceAddress]) -> Vec<SocketAd
 
 /// The address at which devices can use the DNS server of the other instance.
 /// DHCP has no place for a port, and this option only for IPv4. `None` while it
-/// does not say one, as when it starts.
+/// does not say one, as when it starts. A public one would get the queries of
+/// this network.
 fn dns_for_devices(listening: &[String]) -> Option<String> {
     let all = listening.iter().filter_map(|address| address.parse::<SocketAddr>().ok());
-    let usable =
-        |address: &SocketAddr| address.port() == 53 && address.is_ipv4() && !address.ip().is_loopback();
+    let usable = |address: &SocketAddr| {
+        let ip = address.ip();
+        address.port() == 53 && ip.is_ipv4() && is_private(ip) && !ip.is_loopback()
+    };
     all.into_iter().find(usable).map(|address| address.ip().to_string())
 }
 
@@ -633,6 +636,18 @@ impl App {
         }
     }
 
+    /// Forgets the other instance after the end of a pairing, which can also come
+    /// with its API token or while this one was off. To be called now and then.
+    pub fn tidy_pairing(&self) {
+        let is_paired = self.is_first() || self.pairing.link().is_some();
+        if !is_paired {
+            self.proxy().set_other(None);
+        }
+        if !is_paired || !self.settings().pair.dhcp {
+            self.pairing.name_dns("");
+        }
+    }
+
     /// Names the proxy and the DNS server of the other instance beside those here.
     fn divide(&self, other: &PairHello, is_first: bool) {
         if !self.settings().pair.dhcp {
@@ -832,6 +847,7 @@ mod tests {
             (&["10.0.0.2:53", "[fd00::2]:53"][..], Some("10.0.0.2")),
             (&["[fd00::2]:53", "10.0.0.2:5354", "10.0.0.3:53"], Some("10.0.0.3")),
             (&["127.0.0.1:53"], None),
+            (&["8.8.8.8:53"], None),
             (&["10.0.0.2:5354"], None),
             (&["nonsense"], None),
             (&[], None),

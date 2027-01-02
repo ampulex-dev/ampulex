@@ -382,10 +382,11 @@ certificate. Lists and logs are not kept.
 With a [second instance](#two-instances) on another machine, the router uses both without more commands. Where dnsmasq sends
 its queries to Ampulex, it also gets the other one as a server. Where Ampulex has port 53, a `dhcp_option` with `6,0.0.0.0`
 becomes `6,0.0.0.0,` and the address of the other one, in networks that this address is in. Other entries stay as they
-are. The other instance has to answer DNS on port 53 of an IPv4 address. This changes `/etc/config/dhcp` and restarts
-dnsmasq when the address changes, and is undone at the end of the pairing, by `dhcp = false` below `[pair]`, and when the
-package is removed. While you have changes of these settings that are not saved, it waits. Devices learn of the second
-server when they renew their address.
+are. The other instance has to answer DNS on port 53 of a private IPv4 address. This changes `/etc/config/dhcp` and restarts
+dnsmasq when the address changes. `option ampulex_pair` marks a section that it changed. It is undone at the end of the
+pairing, by `dhcp = false` below `[pair]`, and when the package is removed. While you have changes of these settings that
+are not saved, it waits, and also for a minute or more after each change of its own. Devices learn of the second server
+when they renew their address.
 
 ### Going back
 
@@ -401,11 +402,14 @@ uci delete dhcp.@dnsmasq[0].noresolv
 uci commit dhcp && /etc/init.d/dnsmasq restart
 ```
 
+The server of a paired instance goes by itself about a minute later.
+
 If Ampulex has port 53, with the last `dhcp_option` line once for every network that you added it to:
 
 ```sh
 /etc/init.d/ampulexd disable
 /etc/init.d/ampulexd stop
+/usr/lib/ampulex/pair-dhcp undo
 uci delete dhcp.@dnsmasq[0].port
 uci delete dhcp.@dnsmasq[0].noresolv
 uci set dhcp.@dnsmasq[0].cachesize='1000'

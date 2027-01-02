@@ -674,6 +674,7 @@ impl App {
             let mut certificate_checked = Instant::now();
             let mut changes = interfaces::Changes::watch();
             loop {
+                app.tidy_pairing();
                 tokio::select! {
                     _ = ticks.tick() => {}
                     () = changes.changed() => {
