@@ -18,7 +18,7 @@ The pictures are from 2027-01-01 and show a demo network. Replace those that a c
 2. **Nothing is lost or changed without a word.** Edits survive other pages, a new login and live updates. Removing a
    policy that devices use, or the first pool, asks first.
 3. **Plain words.** A page says what a setting does for a device, and names a list or policy instead of its id.
-4. **It fits a router.** The panel is 38 KB compressed and asks the daemon only for what is on the screen.
+4. **It fits a router.** The panel is 43 KB compressed and asks the daemon only for what is on the screen.
 5. **It works without the internet**, with nothing from another server: no fonts, scripts, icons or pictures.
 
 ## Pages
@@ -142,7 +142,7 @@ into effect is in the bar after the save.
 
 ### Show less first
 
-![The filters page: own rules, and two policies of which one is open, with its further settings closed](images/panel-filters.png)
+![The filters page: three policies of which one is open, with its services and schedule closed](images/panel-filters.png)
 
 - Lists, policies and devices show one line each with their state, and open for the details. A list is turned on and off
   in its row.
@@ -171,12 +171,15 @@ into effect is in the bar after the save.
 
 ![The devices page: three configured devices, one open, and other clients with a button to configure them](images/panel-devices.png)
 
-- A device with a schedule says which policy it has now, until when, and which one that replaces.
+- A device with a schedule says which policy it has now, until when, in the time zone of the schedules, and which one that
+  replaces.
 - A device says what its filtering level still needs, such as the proxy that is off or the certificate to install.
 - A name that the network knows for a client is in `--muted` beside its address, and never in its place: a device can
   claim any name. In the log, the open entry says "now called", because the address may have had another device then.
 
 ### Two instances
+
+![The settings of a pair: the other instance is connected, and fields for the proxy and the shared address](images/panel-pairing.png)
 
 - On the second of two paired instances, cards with shared settings say where they are changed, with a link to the pairing.
   Their fields are disabled but stay readable. Settings of the machine itself can be changed as always.
@@ -231,7 +234,7 @@ into effect is in the bar after the save.
   in `crates/ampulex-api/src/server.rs`). Vite therefore embeds no files. Other sites cannot show the panel in a frame.
 - The Vite server does not send that policy. Try a change with the daemon before a release. A daemon with a panel built
   in ignores `--panel`, so build it without `ui/dist` for that.
-- Before you add a dependency to the panel, compare its compressed size with 38 KB, and see rule 6 in
+- Before you add a dependency to the panel, compare its compressed size with 43 KB, and see rule 6 in
   [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## What is missing
