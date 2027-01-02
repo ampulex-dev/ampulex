@@ -2,7 +2,7 @@
 
 use ampulex_platform::lock;
 use ampulex_protocol::{
-    api::{ApiToken, CreatedToken},
+    api::{ApiToken, CreatedToken, TokenScope},
     net::household,
 };
 use aws_lc_rs::{constant_time::verify_slices_are_equal, digest, pbkdf2, rand};
@@ -50,8 +50,32 @@ struct StoredToken {
     id: String,
     name: String,
     created: u64,
-    /// SHA-256. Tokens are random, so a slow hash would add nothing.
+    /// SHA-256. Tokens are random, so a slow hash would add nothing. That of a
+    /// limited token comes after its scope, as in `metrics:5e88...`: a version
+    /// without that scope finds no token with such a hash and refuses it, where
+    /// it would ignore a field that it does not know and grant full access.
     hash: String,
+}
+
+impl StoredToken {
+    /// The name of the scope, if it is limited, and the hash of the token.
+    fn parts(&self) -> (Option<&str>, &str) {
+        self.hash.rsplit_once(':').map_or((None, &self.hash), |(scope, hash)| (Some(scope), hash))
+    }
+
+    /// `None` for a scope that this version does not know.
+    fn scope(&self) -> Option<TokenScope> {
+        match self.parts().0 {
+            None => Some(TokenScope::Full),
+            Some(name) => TokenScope::LIMITED.into_iter().find(|scope| scope.as_str() == name),
+        }
+    }
+}
+
+/// What the file keeps of a token.
+fn stored_hash(scope: TokenScope, token: &str) -> String {
+    let hash = sha256(token);
+    if scope == TokenScope::Full { hash } else { format!("{scope}:{hash}") }
 }
 
 struct Session {
@@ -366,19 +390,31 @@ impl Auth {
         self.state().sessions.remove(&sha256(cookie));
     }
 
-    pub fn is_token(&self, token: &str) -> bool {
+    /// What a token may do. `None` when it is not valid.
+    pub fn token_scope(&self, token: &str) -> Option<TokenScope> {
+        if self.is_local_token(token) {
+            return Some(TokenScope::Full);
+        }
         let hash = sha256(token);
-        same(&self.local_token, token) || self.state().stored.tokens.iter().any(|t| same(&t.hash, &hash))
+        let state = self.state();
+        state.stored.tokens.iter().find(|stored| same(stored.parts().1, &hash))?.scope()
     }
 
     pub fn tokens(&self) -> Vec<ApiToken> {
         let state = self.state();
         let tokens = state.stored.tokens.iter();
-        tokens.map(|t| ApiToken { id: t.id.clone(), name: t.name.clone(), created: t.created }).collect()
+        tokens
+            .map(|t| ApiToken {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                created: t.created,
+                scope: t.scope(),
+            })
+            .collect()
     }
 
     /// `None` when there are too many tokens already.
-    pub fn create_token(&self, name: &str) -> Result<Option<CreatedToken>, AuthError> {
+    pub fn create_token(&self, name: &str, scope: TokenScope) -> Result<Option<CreatedToken>, AuthError> {
         let add = |stored: &mut Stored| {
             if stored.tokens.len() >= MAX_TOKENS {
                 return None;
@@ -386,7 +422,12 @@ impl Auth {
             let (id, token) = (secret::<4>(), format!("ampulex_{}", secret::<32>()));
             let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let name = name.chars().filter(|c| !c.is_control()).take(64).collect();
-            stored.tokens.push(StoredToken { id: id.clone(), name, created, hash: sha256(&token) });
+            stored.tokens.push(StoredToken {
+                id: id.clone(),
+                name,
+                created,
+                hash: stored_hash(scope, &token),
+            });
             Some(CreatedToken { id, token })
         };
         self.update(add, |_| {})
@@ -506,24 +547,59 @@ mod tests {
         }
         assert_eq!(test.auth.state().sessions.len(), MAX_SESSIONS);
         for _ in 0..MAX_TOKENS {
-            assert!(test.auth.create_token("x").unwrap().is_some());
+            assert!(test.auth.create_token("x", TokenScope::Full).unwrap().is_some());
         }
-        assert!(test.auth.create_token("x").unwrap().is_none());
+        assert!(test.auth.create_token("x", TokenScope::Full).unwrap().is_none());
     }
 
     #[test]
     fn tokens_are_stored_hashed_and_can_be_revoked() {
         let test = TestAuth::ready("tokens");
-        let created = test.auth.create_token("backup\nscript").unwrap().unwrap();
-        assert!(test.auth.is_token(&created.token) && !test.auth.is_token("ampulex_0"));
-        assert!(test.auth.is_token(test.auth.local_token()));
+        let created = test.auth.create_token("backup\nscript", TokenScope::Full).unwrap().unwrap();
+        assert!(
+            test.auth.token_scope(&created.token).is_some() && test.auth.token_scope("ampulex_0").is_none()
+        );
+        assert_eq!(test.auth.token_scope(test.auth.local_token()), Some(TokenScope::Full));
         assert_eq!(test.auth.tokens()[0].name, "backupscript");
         let file = fs::read_to_string(&test.path).unwrap();
         assert!(!file.contains(&created.token) && !file.contains("correct horse"));
         assert!(
             test.auth.delete_token(&created.id).unwrap() && !test.auth.delete_token(&created.id).unwrap()
         );
-        assert!(!test.auth.is_token(&created.token));
+        assert_eq!(test.auth.token_scope(&created.token), None);
+    }
+
+    #[test]
+    fn a_limited_token_keeps_its_scope_and_unknown_scopes_are_refused() {
+        let test = TestAuth::ready("scopes");
+        let create = |scope| test.auth.create_token("x", scope).unwrap().unwrap().token;
+        let (full, limited) = (create(TokenScope::Full), create(TokenScope::Metrics));
+        let scopes = |auth: &Auth| [&full, &limited].map(|token| auth.token_scope(token));
+        let known = [Some(TokenScope::Full), Some(TokenScope::Metrics)];
+        assert_eq!(scopes(&test.auth), known);
+        assert_eq!(scopes(&Auth::open(test.path.clone()).unwrap()), known, "after a restart");
+
+        let file = fs::read_to_string(&test.path).unwrap();
+        // Versions without scopes compare the whole hash.
+        assert!(!file.contains(&format!("\"{}\"", sha256(&limited))), "valid for an older version: {file}");
+        fs::write(&test.path, file.replace("metrics:", "pairing:")).unwrap();
+        let downgraded = Auth::open(test.path.clone()).unwrap();
+        assert_eq!(scopes(&downgraded), [Some(TokenScope::Full), None], "a scope of a later version");
+        assert_eq!(downgraded.tokens()[1].scope, None);
+        downgraded.create_token("x", TokenScope::Full).unwrap();
+        let file = fs::read_to_string(&test.path).unwrap();
+        assert!(file.contains(&format!("pairing:{}", sha256(&limited))), "expected the token kept: {file}");
+    }
+
+    #[test]
+    fn tokens_from_before_scopes_are_full() {
+        let test = TestAuth::new("old-tokens");
+        let hash = sha256("ampulex_old");
+        let token = format!(r#"{{ "id": "ab12", "name": "script", "created": 1, "hash": "{hash}" }}"#);
+        fs::write(&test.path, format!(r#"{{ "tokens": [{token}] }}"#)).unwrap();
+        let auth = Auth::open(test.path.clone()).unwrap();
+        assert_eq!(auth.token_scope("ampulex_old"), Some(TokenScope::Full));
+        assert_eq!(auth.tokens()[0].scope, Some(TokenScope::Full));
     }
 
     /// A disk whose writes wait until the test lets them finish.
@@ -553,7 +629,7 @@ mod tests {
         type Change = fn(&Auth);
         let changes: [(&str, Change); 3] = [
             ("a new password", |auth| auth.set_password("battery staple").unwrap()),
-            ("a new token", |auth| drop(auth.create_token("x").unwrap())),
+            ("a new token", |auth| drop(auth.create_token("x", TokenScope::Full).unwrap())),
             ("a removed token", |auth| {
                 let id = auth.tokens()[0].id.clone();
                 auth.delete_token(&id).unwrap();
@@ -578,14 +654,14 @@ mod tests {
     #[test]
     fn a_change_that_cannot_be_saved_is_not_used() {
         let mut test = TestAuth::ready("full-disk");
-        let kept = test.auth.create_token("kept").unwrap().unwrap();
+        let kept = test.auth.create_token("kept", TokenScope::Full).unwrap().unwrap();
         let session = test.auth.login(ip(1), "correct horse", WEEK).unwrap();
         test.auth.set_writer(|_, _| Err(io::Error::from(io::ErrorKind::StorageFull)));
         assert!(matches!(test.auth.set_password("battery staple"), Err(AuthError::Storage(_))));
-        assert!(matches!(test.auth.create_token("lost"), Err(AuthError::Storage(_))));
+        assert!(matches!(test.auth.create_token("lost", TokenScope::Full), Err(AuthError::Storage(_))));
         assert!(matches!(test.auth.delete_token(&kept.id), Err(AuthError::Storage(_))));
         assert!(test.auth.session(&session.cookie).is_some(), "no password change, so the session stays");
-        assert!(test.auth.is_token(&kept.token));
+        assert!(test.auth.token_scope(&kept.token).is_some());
         assert_eq!(test.auth.tokens().len(), 1);
         assert!(test.auth.login(ip(1), "correct horse", WEEK).is_ok());
     }

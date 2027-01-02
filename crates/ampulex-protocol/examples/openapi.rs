@@ -80,6 +80,11 @@ fn main() {
         if !route.public {
             operation["security"] = json!([{ "session": [] }, { "token": [] }]);
         }
+        if !route.scopes.is_empty() {
+            let scopes: Vec<_> = route.scopes.iter().map(|scope| format!("`{scope}`")).collect();
+            operation["description"] =
+                format!("Also for API tokens with the scope {}.", scopes.join(" or ")).into();
+        }
         if !route.request.is_empty() {
             operation["requestBody"] = json!({ "required": true, "content": { "application/json": { "schema": reference(route.request) } } });
         }

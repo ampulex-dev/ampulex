@@ -1,6 +1,8 @@
 //! The route table. The server dispatches on [`RouteId`] and the OpenAPI
 //! document is generated from the same entries, so the two cannot drift.
 
+use crate::api::TokenScope;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -28,6 +30,8 @@ pub struct Route {
     pub path: &'static str,
     /// Reachable without a session.
     pub public: bool,
+    /// Limited API tokens that reach it, besides sessions and `full` tokens.
+    pub scopes: &'static [TokenScope],
     /// Schema names; empty when there is no JSON body.
     pub request: &'static str,
     pub response: &'static str,
@@ -36,7 +40,7 @@ pub struct Route {
 }
 
 macro_rules! routes {
-    ($($id:ident $method:ident $path:literal $access:ident ($request:literal) -> ($response:literal) [$($query:literal),*] $summary:literal;)*) => {
+    ($($id:ident $method:ident $path:literal $access:ident $([$($scope:ident),+])? ($request:literal) -> ($response:literal) [$($query:literal),*] $summary:literal;)*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum RouteId { $($id),* }
 
@@ -45,6 +49,7 @@ macro_rules! routes {
             method: Method::$method,
             path: $path,
             public: routes!(@$access),
+            scopes: &[$($(TokenScope::$scope),+)?],
             request: $request,
             response: $response,
             query: &[$($query),*],
@@ -55,6 +60,15 @@ macro_rules! routes {
     (@private) => { false };
 }
 
+impl Route {
+    /// Whether a token with this scope may use the route.
+    pub fn admits(&self, scope: TokenScope) -> bool {
+        self.public || scope == TokenScope::Full || self.scopes.contains(&scope)
+    }
+}
+
+// `private` is for sessions and `full` tokens, `private [Metrics]` also for
+// tokens with that scope.
 routes! {
     Info Get "/info" public ("") -> ("Info") [] "Version, capabilities and login state";
     Setup Post "/setup" public ("SetupRequest") -> ("Session") [] "Set the first password with the one-time token";
@@ -63,6 +77,7 @@ routes! {
     Logout Post "/logout" private ("") -> ("Empty") [] "End the session";
     Password Post "/password" private ("PasswordRequest") -> ("Session") [] "Change the password and end other sessions";
     Status Get "/status" private ("") -> ("Status") [] "Counters, listeners, limits and warnings";
+    Metrics Get "/metrics" private [Metrics] ("") -> ("") [] "Counters and gauges in the text format of Prometheus";
     Stats Get "/stats" private ("") -> ("Stats") ["minutes"] "Time series and top names";
     Events Get "/events" private ("") -> ("") ["only"] "Server-sent events: `query` and `status`, or one of them with `only`";
     Queries Get "/queries" private ("") -> ("QueryPage") ["limit", "before", "search", "client", "outcome"] "Query log, newest first";
@@ -140,5 +155,13 @@ mod tests {
     fn only_login_routes_are_public() {
         let public: Vec<_> = ROUTES.iter().filter(|r| r.public).map(|r| r.path).collect();
         assert_eq!(public, ["/info", "/setup", "/login"]);
+    }
+
+    #[test]
+    fn a_metrics_token_reaches_one_private_route() {
+        let private = || ROUTES.iter().filter(|route| !route.public);
+        let admitted: Vec<_> = private().filter(|r| r.admits(TokenScope::Metrics)).map(|r| r.id).collect();
+        assert_eq!(admitted, [RouteId::Metrics]);
+        assert!(private().all(|route| route.admits(TokenScope::Full)), "a full token reaches every route");
     }
 }

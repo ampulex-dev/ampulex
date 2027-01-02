@@ -59,12 +59,19 @@ fn now() -> Millis {
     Instant::now().saturating_duration_since(*START).as_millis() as Millis
 }
 
+/// What an upstream counts from the start of the daemon, also when a change of
+/// other settings replaces it.
+#[derive(Default)]
+struct Counts {
+    queries: AtomicU64,
+    failures: AtomicU64,
+}
+
 pub struct Upstream {
     pub url: Arc<str>,
     exchange: Box<dyn Exchange>,
     health: Mutex<Health>,
-    queries: AtomicU64,
-    failures: AtomicU64,
+    counts: Arc<Counts>,
     last_error: Mutex<Option<String>>,
     /// Whether it is in the main pool, which has to resolve any public name.
     is_main: AtomicBool,
@@ -76,8 +83,7 @@ impl Upstream {
             url: url.into(),
             exchange,
             health: Mutex::default(),
-            queries: AtomicU64::new(0),
-            failures: AtomicU64::new(0),
+            counts: Arc::default(),
             last_error: Mutex::new(None),
             is_main: AtomicBool::new(false),
         }
@@ -95,7 +101,7 @@ impl Upstream {
     }
 
     fn note_error(&self, error: String) {
-        self.failures.fetch_add(1, Ordering::Relaxed);
+        self.counts.failures.fetch_add(1, Ordering::Relaxed);
         *lock(&self.last_error) = Some(error);
     }
 
@@ -262,6 +268,7 @@ impl Upstreams {
     pub fn new(config: &DnsConfig, resources: &Resources, previous: Option<&Self>) -> Result<Self, String> {
         // Their TLS settings hold the authorities, and open connections were
         // checked with those.
+        let replaced = previous;
         let previous = previous.filter(|previous| previous.roots.roots == resources.roots.roots);
         let mut known = HashMap::new();
         let mut build = |detail: &UpstreamDetail| -> Result<Arc<Upstream>, String> {
@@ -274,7 +281,12 @@ impl Upstreams {
                 known.insert(key, existing.clone());
                 return Ok(existing);
             }
-            let upstream = Arc::new(Upstream::new(&detail.url, Box::new(Transport::new(detail, resources)?)));
+            let mut upstream = Upstream::new(&detail.url, Box::new(Transport::new(detail, resources)?));
+            let is_same = |(key, _): &(&Identity, _)| (&key.0, &key.1) == (&detail.url, &detail.addresses);
+            if let Some((_, same)) = replaced.and_then(|replaced| replaced.known.iter().find(is_same)) {
+                upstream.counts = same.counts.clone();
+            }
+            let upstream = Arc::new(upstream);
             known.insert(key, upstream.clone());
             Ok(upstream)
         };
@@ -442,7 +454,7 @@ impl Upstreams {
                             .health(|h| h.hedge_delay() * 4)
                             .clamp(Duration::from_millis(300), Duration::from_millis(1500)),
                     };
-                upstream.queries.fetch_add(1, Ordering::Relaxed);
+                upstream.counts.queries.fetch_add(1, Ordering::Relaxed);
                 let (server, query) = (upstream.clone(), query.clone());
                 attempts.push(Attempt {
                     upstream,
@@ -548,8 +560,8 @@ impl Upstreams {
                     url: upstream.url.to_string(),
                     state: health.state(),
                     latency_us: health.latency_us(),
-                    queries: upstream.queries.load(Ordering::Relaxed),
-                    failures: upstream.failures.load(Ordering::Relaxed),
+                    queries: upstream.counts.queries.load(Ordering::Relaxed),
+                    failures: upstream.counts.failures.load(Ordering::Relaxed),
                     last_error: lock(&upstream.last_error).clone(),
                 }
             })
@@ -817,6 +829,13 @@ mod tests {
         assert_eq!(kept(&build("192.0.2.53:53", Some(&first))), [true; 4], "kept without a change");
         let changed = build("192.0.2.54:53", Some(&first));
         assert_eq!(kept(&changed), [false, true, true, true], "kept with another bootstrap server");
+
+        first.pools[0].members[0].0.note_error("timed out".into());
+        first.pools[0].members[0].0.counts.queries.fetch_add(7, Ordering::Relaxed);
+        let counts =
+            |new: &Upstreams| new.status().iter().map(|s| (s.queries, s.failures)).collect::<Vec<_>>();
+        let expected = [(7, 1), (0, 0), (0, 0), (0, 0)];
+        assert_eq!(counts(&changed), expected, "counters of a replaced upstream");
     }
 
     #[tokio::test(start_paused = true)]

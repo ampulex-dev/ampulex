@@ -1090,6 +1090,37 @@ test('a conflict offers to load the file again', async () => {
   expect([store.dirty, store.error, store.conflict]).toEqual([false, '', false]);
 });
 
+test('a token has the scope that was chosen for it, and the list shows it', async () => {
+  emptySettings();
+  const tokens = [
+    { id: 'a', name: 'script', created: 1, scope: 'full' },
+    { id: 'b', name: 'of a later version', created: 1 },
+  ];
+  page.daemon.on('GET /tokens', () => [...tokens]);
+  page.daemon.on('POST /tokens', (body) => {
+    tokens.push({ id: 'c', created: 1, ...(body as { name: string; scope: string }) });
+    return { id: 'c', token: 'ampulex_new' };
+  });
+  await show(page, <Settings />);
+  const card = find(page.root, '[id="settings/tokens"]');
+  const rows = () => [...card.querySelectorAll('li')].map((row) => row.textContent);
+  expect(rows()[0]).toContain('Everything the panel can');
+  expect(rows()[1]).toContain('Refused: unknown scope');
+  const scope = find<HTMLSelectElement>(card, 'select');
+  expect(scope.value).toBe('full');
+  await type(find(card, 'input'), 'prometheus');
+  await act(() => {
+    scope.value = 'metrics';
+    scope.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await click(button(card, 'Create token'));
+  await settle();
+  expect(tokens[2]).toMatchObject({ name: 'prometheus', scope: 'metrics' });
+  expect(rows()[2]).toContain('Only read metrics');
+  expect(card.textContent).toContain('ampulex_new');
+  expect(scope.value).toBe('full');
+});
+
 test('password managers see the change of the password as a form', async () => {
   emptySettings();
   await show(page, <Settings />);

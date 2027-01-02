@@ -10,6 +10,7 @@ export interface ApiToken {
   created: number;
   id: string;
   name: string;
+  scope?: TokenScope | null;
 }
 
 export interface Applied {
@@ -326,6 +327,7 @@ export interface MemoryUse {
 
 export interface NewToken {
   name: string;
+  scope?: TokenScope;
 }
 
 export type Outcome = "forwarded" | "cached" | "stale" | "local" | "blocked" | "failed" | "refused" | "passed" | "inspected";
@@ -581,6 +583,9 @@ export interface Status {
 export type Strategy = "hedged" | "strict" | "weighted" | "parallel" | "sticky";
 
 export type TlsMode = "auto" | "required" | "off";
+
+/** What an API token may do. */
+export type TokenScope = "full" | "metrics";
 
 export interface TransparentConfig {
   enabled: boolean;

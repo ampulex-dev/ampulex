@@ -71,15 +71,73 @@ pub struct Seen {
     pub blocked: u64,
 }
 
+/// The longest answer time in each step of the histogram, in microseconds. One
+/// more step has the rest.
+pub const DURATION_STEPS: [u32; 12] =
+    [100, 500, 1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000];
+
+/// How many answers took how long.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Durations {
+    /// Answers in each step of [`DURATION_STEPS`], and those that took longer.
+    pub steps: [u64; DURATION_STEPS.len() + 1],
+    pub sum_us: u64,
+}
+
+impl Durations {
+    pub fn count(&self) -> u64 {
+        self.steps.iter().sum()
+    }
+}
+
+/// The DNS queries since the start, by how they were answered.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DnsTotals {
+    pub blocked: Durations,
+    /// From the cache, expired answers too.
+    pub cached: Durations,
+    pub forwarded: Durations,
+    /// From a record or a built-in name.
+    pub local: Durations,
+    pub failed: Durations,
+    /// Dropped or refused.
+    pub refused: u64,
+}
+
+#[derive(Default)]
+struct DurationCounter {
+    steps: [AtomicU64; DURATION_STEPS.len() + 1],
+    sum_us: AtomicU64,
+}
+
+impl DurationCounter {
+    fn add(&self, duration: Duration) {
+        let micros = duration.as_micros() as u64;
+        let step = DURATION_STEPS.partition_point(|&longest| micros > u64::from(longest));
+        self.steps[step].fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(micros, Ordering::Relaxed);
+    }
+
+    fn read(&self) -> Durations {
+        Durations {
+            steps: std::array::from_fn(|step| self.steps[step].load(Ordering::Relaxed)),
+            sum_us: self.sum_us.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Each answer is counted in one place, so that the sums always agree.
 #[derive(Default)]
 struct Totals {
-    queries: AtomicU64,
-    blocked: AtomicU64,
-    cached: AtomicU64,
-    forwarded: AtomicU64,
-    failed: AtomicU64,
+    blocked: DurationCounter,
+    cached: DurationCounter,
+    forwarded: DurationCounter,
+    local: DurationCounter,
+    failed: DurationCounter,
+    /// Queries with an answer that says that Ampulex is too busy.
+    busy: AtomicU64,
+    /// Refused before they counted as a query.
     refused: AtomicU64,
-    upstream_us: AtomicU64,
 }
 
 /// How long entries stay, in microseconds as in their ids. 0 is forever.
@@ -222,16 +280,29 @@ impl Journal {
     }
 
     pub fn counters(&self) -> Counters {
-        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        let forwarded = get(&self.totals.forwarded);
+        let busy = self.totals.busy.load(Ordering::Relaxed);
+        let DnsTotals { blocked, cached, forwarded, local, failed, refused } = self.dns_totals();
+        let answered = [blocked, cached, forwarded, local, failed].iter().map(Durations::count).sum::<u64>();
         Counters {
-            queries: get(&self.totals.queries),
-            blocked: get(&self.totals.blocked),
-            cached: get(&self.totals.cached),
-            forwarded,
-            failed: get(&self.totals.failed),
-            refused: get(&self.totals.refused),
-            upstream_us: get(&self.totals.upstream_us).checked_div(forwarded).unwrap_or(0),
+            queries: answered + busy,
+            blocked: blocked.count(),
+            cached: cached.count(),
+            forwarded: forwarded.count(),
+            failed: failed.count(),
+            refused,
+            upstream_us: forwarded.sum_us.checked_div(forwarded.count()).unwrap_or(0),
+        }
+    }
+
+    pub fn dns_totals(&self) -> DnsTotals {
+        let totals = &self.totals;
+        DnsTotals {
+            blocked: totals.blocked.read(),
+            cached: totals.cached.read(),
+            forwarded: totals.forwarded.read(),
+            local: totals.local.read(),
+            failed: totals.failed.read(),
+            refused: totals.busy.load(Ordering::Relaxed) + totals.refused.load(Ordering::Relaxed),
         }
     }
 
@@ -489,19 +560,16 @@ impl Observer for Journal {
         let blocked = event.outcome == Outcome::Blocked;
         let totals = &self.totals;
         let counter = match event.outcome {
-            Outcome::Blocked => &totals.blocked,
-            Outcome::Cached | Outcome::Stale => &totals.cached,
-            Outcome::Forwarded => {
-                totals.upstream_us.fetch_add(event.duration.as_micros() as u64, Ordering::Relaxed);
-                &totals.forwarded
-            }
-            Outcome::Refused => &totals.refused,
-            Outcome::Failed => &totals.failed,
-            _ => &totals.queries,
+            Outcome::Blocked => Some(&totals.blocked),
+            Outcome::Cached | Outcome::Stale => Some(&totals.cached),
+            Outcome::Forwarded => Some(&totals.forwarded),
+            Outcome::Failed => Some(&totals.failed),
+            Outcome::Refused => None,
+            Outcome::Local | Outcome::Passed | Outcome::Inspected => Some(&totals.local),
         };
-        counter.fetch_add(1, Ordering::Relaxed);
-        if !std::ptr::eq(counter, &raw const totals.queries) {
-            totals.queries.fetch_add(1, Ordering::Relaxed);
+        match counter {
+            Some(counter) => counter.add(event.duration),
+            None => drop(totals.busy.fetch_add(1, Ordering::Relaxed)),
         }
         self.note_seen(event.client, blocked);
         Minute::count(&mut lock(&self.recent).minutes, unix_seconds() / 60, event.outcome);
