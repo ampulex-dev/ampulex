@@ -2597,11 +2597,17 @@ describe('pairing', () => {
   });
 
   test('the card says who has the shared address', async () => {
+    const both = ['10.0.0.53', 'fd00::53'];
     for (const [holds, over, expected] of [
-      [true, {}, 'This instance answers there now'],
-      [false, { hello: { ...peer().hello, holds: true, can_hold: true } }, '“router” answers there now'],
-      [false, { hello: { ...peer().hello, holds: true, can_hold: false } }, 'No instance answers there now.'],
-      [false, { hello: { ...peer().hello, holds: true }, reachable: false }, 'No instance answers there now'],
+      [both, {}, 'This instance answers there now'],
+      [[], { hello: { ...peer().hello, holds: both, can_hold: both } }, '“router” answers there now'],
+      [[], { hello: { ...peer().hello, holds: both, can_hold: [] } }, 'No instance answers there now.'],
+      [[], { hello: { ...peer().hello, holds: both }, reachable: false }, 'No instance answers there now'],
+      [
+        ['10.0.0.53'],
+        { hello: { ...peer().hello, holds: ['fd00::53'], can_hold: both } },
+        'This instance answers at 10.0.0.53. “router” answers at fd00::53.',
+      ],
     ] as const) {
       page.daemon.on('GET /pair', () => ({ role: 'first', holds, peer: peer(over) }));
       await show(page, <Pairing key={expected} />);

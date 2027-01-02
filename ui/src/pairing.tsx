@@ -26,7 +26,7 @@ export function Pairing({ children }: { children?: ComponentChildren }) {
       {data?.role === 'alone' && <Alone reload={reload} />}
       {data?.peer && (
         <>
-          <Peer peer={data.peer} isSecond={data.role === 'second'} holds={data.holds} />
+          <Peer peer={data.peer} isSecond={data.role === 'second'} holds={data.holds ?? []} />
           <Shared>{children}</Shared>
           <End name={data.peer.hello.name} reload={reload} />
         </>
@@ -82,9 +82,19 @@ function Alone({ reload }: { reload: () => void }) {
   );
 }
 
-function Peer({ peer, isSecond, holds }: { peer: PairPeer; isSecond: boolean; holds: boolean }) {
+function Peer({ peer, isSecond, holds }: { peer: PairPeer; isSecond: boolean; holds: string[] }) {
   const shared = useStore((s) => (s.value<string[] | undefined>('pair.addresses') ?? []).join(', '));
   const { hello, reachable, problem } = peer;
+  const there = reachable ? (hello.holds ?? []).filter((a) => hello.can_hold?.includes(a)) : [];
+  const holders = shared.split(', ').map((address) => {
+    const name = holds.includes(address)
+      ? 'This instance'
+      : there.includes(address)
+        ? `“${hello.name}”`
+        : 'No instance';
+    return { address, name };
+  });
+  const isOne = holders.every(({ name }) => name === holders[0]?.name);
   // It leads on to HTTPS if the panel there has it.
   const panel = hello.panel[0] && `http://${hello.panel[0]}/`;
   const dns = hello.dns.filter((address) => address.endsWith(':53')).map(hostOf);
@@ -109,11 +119,9 @@ function Peer({ peer, isSecond, holds }: { peer: PairPeer; isSecond: boolean; ho
       {shared && (
         <p class="help">
           Devices need only the shared address as DNS server: <code>{shared}</code>.{' '}
-          {holds
-            ? 'This instance answers there now.'
-            : reachable && hello.holds && hello.can_hold
-              ? `“${hello.name}” answers there now.`
-              : 'No instance answers there now.'}
+          {isOne
+            ? `${holders[0]?.name} answers there now.`
+            : holders.map(({ address, name }) => `${name} answers at ${address}.`).join(' ')}
         </p>
       )}
       {!shared && dns.length > 0 && (

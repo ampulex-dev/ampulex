@@ -47,8 +47,8 @@ pub enum Event {
     ProxyExited(String),
     /// `None` when the redirection works.
     Redirect(Option<String>),
-    /// `None` when this machine has all of the shared addresses.
-    Share(Option<String>),
+    /// The addresses of the request that this machine does not have, and why.
+    Share(Vec<(IpAddr, String)>),
 }
 
 /// Largest message in either direction.
@@ -253,15 +253,16 @@ mod linux {
                 // The core does not get to fill an interface with addresses.
                 Request::Share { addresses, .. } if addresses.len() > MAX_SHARED_ADDRESSES => {
                     let count = addresses.len();
-                    Some(Event::Share(Some(format!(
-                        "invalid count: {count} | expected: at most {MAX_SHARED_ADDRESSES}"
-                    ))))
+                    let error = format!("invalid count: {count} | expected: at most {MAX_SHARED_ADDRESSES}");
+                    Some(Event::Share(
+                        addresses.into_iter().map(|address| (address, error.clone())).collect(),
+                    ))
                 }
                 Request::Share { addresses, announce } => {
                     if announce {
                         self.shared.announce();
                     }
-                    Some(Event::Share(self.shared.hold(&addresses).err()))
+                    Some(Event::Share(self.shared.hold(&addresses)))
                 }
             }
         }

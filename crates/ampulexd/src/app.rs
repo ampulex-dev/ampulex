@@ -690,6 +690,8 @@ impl App {
                 app.tidy_pairing();
                 tokio::select! {
                     _ = ticks.tick() => {}
+                    // In case the system does not tell of changes.
+                    () = app.pairing.needs_listener.notified() => {}
                     () = changes.changed() => {
                         // The proxy hears of each change at once: a network that
                         // appeared is open until it knows it, and one rarely

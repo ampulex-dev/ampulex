@@ -799,6 +799,8 @@ its panel, and the other one has it. If only one of the two can take the address
 OpenWrt, give devices that one as a second server. Without the pairing, each instance tries to have the address, and only
 one gets it: remove the setting on the other.
 
+With several addresses, each is held for itself: one that nobody can take does not affect the others.
+
 Before an instance takes an address, it asks the network whether another machine has it. If so, it leaves the address alone
 and tries again later. Some clouds and Wi-Fi bridges do not let an address move between
 machines.
