@@ -37,6 +37,7 @@ fn main() {
         UpstreamTest,
         UpstreamTestResult,
         ListStatus,
+        Service,
         CheckRequest,
         CheckResult,
         SeenDevice,

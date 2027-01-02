@@ -1613,6 +1613,14 @@
             "description": "Search engines answer with filtered results, if they offer a host name for that.",
             "type": "boolean"
           },
+          "services": {
+            "default": [],
+            "description": "Ids of well-known services that are blocked, such as `youtube`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "youtube": {
             "default": null,
             "oneOf": [
@@ -1955,7 +1963,7 @@
         "description": "Why a domain was blocked or allowed, or a connection not inspected.",
         "properties": {
           "lists": {
-            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address,\n`pause:device` while blocking is paused for the device,\n`policy.safe_search` for an answer with the addresses of the name in `rule`,\n`proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection\nthat the device ended, perhaps because of our certificate, and\n`proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon.",
+            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\nfollowed by `service:<name>` for each service that has the rule,\n`dns.rebind_protection` for that setting, whose `rule` is the address,\n`pause:device` while blocking is paused for the device,\n`policy.safe_search` for an answer with the addresses of the name in `rule`,\n`proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection\nthat the device ended, perhaps because of our certificate, and\n`proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon.",
             "items": {
               "type": "string"
             },
@@ -2104,6 +2112,28 @@
             "type": "integer"
           }
         },
+        "type": "object"
+      },
+      "Service": {
+        "description": "A well-known service that a policy can block.",
+        "properties": {
+          "group": {
+            "description": "Its kind, such as `gaming` or `social_network`.",
+            "type": "string"
+          },
+          "id": {
+            "description": "For `services` of a policy.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "group"
+        ],
         "type": "object"
       },
       "Session": {
@@ -3406,6 +3436,45 @@
           }
         ],
         "summary": "Query log, newest first"
+      }
+    },
+    "/api/v1/services": {
+      "get": {
+        "operationId": "Services",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Service"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Well-known services that a policy can block"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Well-known services that a policy can block"
       }
     },
     "/api/v1/session": {

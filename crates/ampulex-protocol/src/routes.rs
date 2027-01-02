@@ -76,6 +76,7 @@ routes! {
     TestUpstream Post "/upstreams/test" private ("UpstreamTest") -> ("UpstreamTestResult") [] "Send one query to an upstream";
     Lists Get "/lists" private ("") -> ("ListStatus[]") [] "Lists with size, age and errors";
     UpdateLists Post "/lists/update" private ("UpdateLists") -> ("Empty") [] "Download lists now";
+    Services Get "/services" private ("") -> ("Service[]") [] "Well-known services that a policy can block";
     Check Post "/check" private ("CheckRequest") -> ("CheckResult") [] "Explain what happens to a domain";
     Devices Get "/devices" private ("") -> ("SeenDevice[]") [] "Clients seen recently";
     Interfaces Get "/interfaces" private ("") -> ("Interface[]") [] "Network interfaces that listeners can use";

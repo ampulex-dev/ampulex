@@ -1,6 +1,6 @@
-import { useState } from 'preact/hooks';
-import type { DeviceConfig, ListConfig, ListStatus, PolicyConfig } from '../api.gen.ts';
-import { post } from '../api.ts';
+import { useEffect, useState } from 'preact/hooks';
+import type { DeviceConfig, ListConfig, ListStatus, PolicyConfig, Service } from '../api.gen.ts';
+import { get, messageOf, post } from '../api.ts';
 import { Lines, Num, Select, Switch, Text, Toggle } from '../fields.tsx';
 import { bytes, number } from '../format.ts';
 import { useAdding } from '../lead.ts';
@@ -363,6 +363,7 @@ function Policies() {
       ),
       blocking: true,
       block: [],
+      services: [],
       allow: [],
       refused_certificate: 'pass',
       safe_search: false,
@@ -408,6 +409,80 @@ const YES_NO: [boolean, string][] = [
   [false, 'No'],
 ];
 
+const servicesText = (count: number) => `${count} ${count === 1 ? 'service' : 'services'}`;
+
+/** The well-known services that a policy blocks. Asks for the catalog when it is opened. */
+function Services({ path }: { path: string }) {
+  const [open, setOpen] = useState(false);
+  const count = useStore((s) => s.value<string[]>(path).length);
+  const issue = useStore((s) => s.issue(path));
+  return (
+    <details data-path={path} onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>
+        <span class="grow">
+          Blocked services
+          <span class="help">{count > 0 ? servicesText(count) : 'None'}</span>
+          {issue && <span class="issue">{issue}</span>}
+        </span>
+      </summary>
+      {open && <ServiceChoice path={path} />}
+    </details>
+  );
+}
+
+function ServiceChoice({ path }: { path: string }) {
+  const chosen = useStore((s) => s.value<string[]>(path));
+  const [catalog, setCatalog] = useState<Service[] | null>(null);
+  const [error, setError] = useState('');
+  const [search, setSearch] = useState('');
+  useEffect(() => {
+    get<Service[]>('/services')
+      .then((services) => {
+        // Those in use come first, and stay where they are when one is pressed.
+        const used = store.value<string[]>(path);
+        const unknown = used.filter((id) => !services.some((service) => service.id === id));
+        setCatalog([
+          ...unknown.map((id) => ({ id, name: `${id} (unknown service)`, group: '' })),
+          ...services.filter(({ id }) => used.includes(id)),
+          ...services.filter(({ id }) => !used.includes(id)),
+        ]);
+      })
+      .catch((failure) => setError(messageOf(failure)));
+  }, [path]);
+  const wanted = search.trim().toLowerCase();
+  const found = catalog?.filter(({ name, group }) =>
+    `${name}\n${group.replaceAll('_', ' ')}`.toLowerCase().includes(wanted),
+  );
+  return (
+    <div class="services">
+      <input
+        type="search"
+        aria-label="Search services"
+        placeholder="YouTube, gaming, social network"
+        value={search}
+        onInput={(e) => setSearch(e.currentTarget.value)}
+      />
+      {error && (
+        <p class="issue" role="alert">
+          {error}
+        </p>
+      )}
+      <div class="chips">
+        {found?.map(({ id, name }) => (
+          <Chip key={id} on={chosen.includes(id)} onClick={() => store.toggle(path, id)}>
+            {name}
+          </Chip>
+        ))}
+      </div>
+      {found?.length === 0 && <Empty>No service matches.</Empty>}
+      <p class="help">
+        Blocks the known domains of a service, for its website and its apps. A VPN or an app that does not use
+        this server for DNS gets past it.
+      </p>
+    </div>
+  );
+}
+
 function Policy({ index }: { index: number }) {
   const policy = useStore((s) => s.value<PolicyConfig | undefined>(`policy.${index}`));
   const lists = useStoreCopy((s) =>
@@ -447,6 +522,7 @@ function Policy({ index }: { index: number }) {
                   ? `${chosen.length} of ${lists.length} lists`
                   : 'All lists'
                 : 'Blocks nothing'}
+              {policy.blocking && policy.services.length > 0 && `, ${servicesText(policy.services.length)}`}
               {devices > 0 && `, ${devices} ${devices === 1 ? 'device' : 'devices'}`}
             </span>
           </span>
@@ -485,6 +561,7 @@ function Policy({ index }: { index: number }) {
             <Lines path={`${path}.allow`} label="Always allow" placeholder="school.example.com" />
           </div>
         </div>
+        <Services path={`${path}.services`} />
         <Details open={hasMore}>
           <summary>More settings</summary>
           <div class="grid">

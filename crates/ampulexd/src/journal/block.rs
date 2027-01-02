@@ -864,6 +864,24 @@ mod tests {
         assert!(places[0] == places[1] && places[1] == places[2], "places of the same name: {places:?}");
     }
 
+    /// Its name is a text of the shape, like those of the policy and of lists.
+    #[test]
+    fn a_blocked_service_takes_no_room_in_further_entries() {
+        let sizes = [&["policy:kids"][..], &["policy:kids", "service:YouTube"]].map(|lists| {
+            let lists: Vec<_> = lists.iter().map(|id| (*id).to_owned()).collect();
+            let reason = Reason { lists: lists.clone(), rule: "||youtube.com^".into() };
+            let sample =
+                Sample { domain: "www.youtube.com".into(), reason: Some(reason), ..Default::default() };
+            let [one, two] = [1, 2].map(|count| filled(&vec![sample.clone(); count]));
+            let mut file = Vec::new();
+            two.block.write_to(&mut file);
+            let received = all(&Block::read(two.block.first_id, &file).unwrap()).remove(1);
+            assert_eq!(received.reason.unwrap().lists, lists, "what a file gives back");
+            two.block.len() - one.block.len()
+        });
+        assert_eq!(sizes[0], sizes[1], "bytes of a second entry without and with a service");
+    }
+
     #[test]
     fn texts_beyond_fourteen_bits_are_written_again() {
         let long = Sample { url: Some("u".repeat(20_000)), ..Default::default() };

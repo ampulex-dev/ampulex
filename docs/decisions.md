@@ -81,6 +81,12 @@ minimal OpenWrt build, configurable limits, and an enrollment page served by Amp
 - **Domain sets** store 54-bit hashes with list bits in a memory-mapped file. Buckets stand for the first bits of a hash,
   so a domain takes about 5 bytes in sets of 200,000 domains, and one more when several lists share the set. A name that
   no list has matches such a set once in about 10 billion names. The secret seed keeps others from preparing such names.
+- **The catalog of services** is built in at a fixed version, so it works offline and changes what is blocked only with an
+  update of the program. It is compressed to 14 KB in the program and read only when a policy names services or the panel
+  asks. All 150 services together take less than 64 KiB of memory for a policy. `bun run services` in `ui` takes a new
+  version: it treats the download as untrusted, leaves out rules that Ampulex cannot apply, and names them in
+  `crates/ampulex-policy/src/services.txt`, whose diff is read before a commit. The data is GPL-3.0, so it stays out of
+  `ampulex-protocol`. That crate checks only the form of an id, and the daemon warns about unknown ones.
 - **The query log in memory** consists of encoded blocks of 16 KiB that need nothing from outside. The oldest block leaves
   as a whole. Full blocks never change, so statistics and searches share them and read without the lock that DNS needs. A
   block that leaves meanwhile stays in memory, outside `limits.log_memory`, until its last reader is done.

@@ -2069,6 +2069,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    /// The proxy resolves names itself, so it must not be a way around the
+    /// services that DNS blocks, whatever the level.
+    #[tokio::test]
+    async fn blocked_services_are_blocked_at_every_level() {
+        let directory = std::env::temp_dir().join(format!("ampulexd-services-{}", std::process::id()));
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        let services = vec!["youtube".into()];
+        config.policy = vec![PolicyConfig { name: "kids".into(), services, ..Default::default() }];
+        let devices = [
+            ("192.168.1.10", Level::Dns),
+            ("192.168.1.11", Level::Connection),
+            ("192.168.1.12", Level::Inspect),
+            ("fd00::10", Level::Dns),
+            ("fd00::12", Level::Inspect),
+        ];
+        config.device = devices
+            .iter()
+            .enumerate()
+            .map(|(n, (address, level))| DeviceConfig {
+                id: format!("d{n}"),
+                matches: vec![(*address).into()],
+                policy: "kids".into(),
+                level: Some(*level),
+                ..Default::default()
+            })
+            .collect();
+        let module = module_with(&directory, &config);
+        for (address, level) in devices {
+            let client = address.parse().unwrap();
+            let decision = module.decide(client, "www.youtube.com", true, true, true).await;
+            assert_eq!(decision.action, Action::Block, "{address} with {level:?}");
+        }
+        let entries =
+            module.journal.queries(&ampulex_api::QueryFilter { limit: 10, ..Default::default() }).entries;
+        assert_eq!(entries.len(), devices.len());
+        for entry in entries {
+            let lists = entry.reason.map(|reason| reason.lists).unwrap_or_default();
+            assert_eq!(lists, ["policy:kids", "service:YouTube"], "{}", entry.client);
+        }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     #[tokio::test]
     async fn a_paused_device_is_neither_blocked_nor_inspected() {
         let directory = std::env::temp_dir().join(format!("ampulexd-pause-{}", std::process::id()));

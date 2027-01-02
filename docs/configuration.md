@@ -413,7 +413,7 @@ that never arrived is tried again after 5 seconds. A saved list that lost its
 end, for example in a power loss, is downloaded again at the next start or change. Removing a list deletes its file; a
 disabled list keeps it, except on a RAM disk.
 
-The most specific source decides: the policy's own domains, then `filter.rules`, then the lists.
+The most specific source decides: the policy's own domains and services, then `filter.rules`, then the lists.
 
 ```toml
 [filter]
@@ -424,6 +424,7 @@ name = "kids"
 blocking = true
 lists = ["adguard-dns"]        # without this line: all lists; []: none
 block = ["video.example"]
+services = ["youtube", "tiktok"]
 allow = ["school.example"]
 refused_certificate = "block"  # default: "pass"
 safe_search = true             # default: false
@@ -482,6 +483,26 @@ A policy named `default` applies to every device without one. Networks are valid
 matched by MAC address is recognized on a new address within about a second of its first query there. Until then
 it counts as an unknown device, also in the log: with `log_queries = "off"` in its policy, a few names can still get there.
 If none may, match its addresses or the network that such devices are in.
+
+### Services
+
+`services` of a policy blocks well-known services by name, as if their domains were in `block`; `allow` still comes
+first. To block a service for the whole network, set it in the policy `default`. The panel has the names to choose from,
+and `GET /api/v1/services` lists them with their ids. The query log then says "YouTube, for policy kids".
+
+The catalog is part of the program and changes only with a new version. It comes from AdGuard's
+[HostlistsRegistry](https://github.com/AdguardTeam/HostlistsRegistry) and has 150 services. For a service that it lacks, use
+`block` or a list from a file. An id that it does not have, perhaps since an update, blocks nothing and gives a warning.
+Two of its rules are left out. Without the one for all of `amazonaws.com`, `amazon` blocks Amazon's own sites and not every
+site that is hosted there.
+
+This blocks names, so some ways around it stay open:
+
+- a VPN
+- DNS over HTTPS inside an app, or another DNS server that the device uses
+- an app that connects to fixed addresses without asking for a name
+
+A device also goes on using an address that it looked up before, until the TTL of that answer ends.
 
 ### Rules
 

@@ -298,6 +298,8 @@ config_types! {
         pub lists: Option<Vec<String>>,
         /// Domains always blocked, with their subdomains.
         pub block: Vec<String>,
+        /// Ids of well-known services that are blocked, such as `youtube`.
+        pub services: Vec<String>,
         /// Domains always allowed, with their subdomains.
         pub allow: Vec<String>,
         /// What happens to a host once an inspected device refuses the certificate for it.
@@ -652,6 +654,7 @@ impl Default for PolicyConfig {
             blocking: true,
             lists: None,
             block: Vec::new(),
+            services: Vec::new(),
             allow: Vec::new(),
             refused_certificate: RefusedCertificate::Pass,
             safe_search: false,
@@ -1158,6 +1161,11 @@ impl Config {
                     "invalid value: \"address\" | expected: another mode, or an address in dns.block.addresses",
                 );
             }
+            // Whether there is such a service is up to the daemon. One that left
+            // its catalog must not stop an update.
+            for service in &policy.services {
+                i.check(format!("{path}.services"), identifier(service));
+            }
             for (key, domains) in [("block", &policy.block), ("allow", &policy.allow)] {
                 for domain in domains {
                     i.check(format!("{path}.{key}"), host_name(domain));
@@ -1443,6 +1451,22 @@ mod tests {
         assert_eq!(issue_paths(&config), ["policy.0.block_mode"]);
         config.dns.block.addresses = vec!["192.168.1.2".into()];
         assert_eq!(issue_paths(&config), [""; 0]);
+    }
+
+    #[test]
+    fn services_of_a_policy_have_the_form_of_ids() {
+        let mut config = Config::default();
+        let services = |ids: &[&str]| PolicyConfig {
+            name: "kids".into(),
+            services: ids.iter().map(|id| (*id).to_owned()).collect(),
+            ..Default::default()
+        };
+        config.policy = vec![services(&["youtube", "9gag", "no_longer_known"])];
+        assert_eq!(config.validate(), []);
+        for invalid in ["", "You Tube", "youtube.com", "service:x"] {
+            config.policy = vec![services(&["youtube", invalid])];
+            assert_eq!(issue_paths(&config), ["policy.0.services"], "{invalid:?}");
+        }
     }
 
     #[test]

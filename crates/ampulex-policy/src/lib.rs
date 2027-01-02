@@ -2,6 +2,7 @@
 //! so the DNS core, the proxy and future clients decide alike.
 
 mod safe_search;
+mod services;
 
 use ampulex_filter::{Compiler, DomainSet, Hit, Rule, Scope, parse_line};
 use ampulex_protocol::{
@@ -12,7 +13,10 @@ use ampulex_protocol::{
     },
     net::{Cidr, canonical, parse_mac},
 };
+use services::BlockedServices;
 use std::{collections::HashMap, fmt, net::IpAddr, sync::Arc};
+
+pub use services::{services, unknown_services};
 
 const DEFAULT_EXCLUSIONS: &str = include_str!("exclusions.txt");
 /// Name shown for the user's own rules.
@@ -85,6 +89,7 @@ struct Policy {
     /// if that is all of the enabled ones.
     url_lists: Option<Vec<String>>,
     block: DomainSet,
+    services: BlockedServices,
     allow: DomainSet,
     choices: Choices,
     /// Hosts whose certificate a device refuses are inspected all the same.
@@ -153,6 +158,11 @@ pub enum Verdict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Policy(usize),
+    /// The services that a policy blocks, and which of their sets.
+    Services {
+        policy: usize,
+        set: u8,
+    },
     Custom,
     Lists,
 }
@@ -215,15 +225,18 @@ impl PolicyEngine {
                 all_url_lists.iter().copied().filter(|id| lists.contains(id)).cloned().collect();
             (chosen.len() < all_url_lists.len()).then_some(chosen)
         };
+        let services = BlockedServices::of_all(config.policy.iter().map(|p| &p.services[..]));
         let mut policies: Vec<Policy> = config
             .policy
             .iter()
-            .map(|p| Policy {
+            .zip(services)
+            .map(|(p, services)| Policy {
                 name: p.name.clone(),
                 blocking: p.blocking,
                 lists: p.lists.clone(),
                 url_lists: p.lists.as_ref().and_then(url_lists),
                 block: suffix_set(p.block.iter().map(String::as_str)),
+                services,
                 allow: suffix_set(p.allow.iter().map(String::as_str)),
                 choices: Choices::new(config, Some(p)),
                 blocks_refused: p.refused_certificate == RefusedCertificate::Block,
@@ -240,6 +253,7 @@ impl PolicyEngine {
                     lists: None,
                     url_lists: None,
                     block: DomainSet::default(),
+                    services: BlockedServices::default(),
                     allow: DomainSet::default(),
                     choices: Choices::new(config, None),
                     blocks_refused: false,
@@ -372,8 +386,8 @@ impl PolicyEngine {
         DomainRules { compiled, custom: custom.build().unwrap_or_default(), masks }
     }
 
-    /// The most specific source decides: policy domains, then custom rules, then lists.
-    /// `name` must be lowercase, without a trailing dot.
+    /// The most specific source decides: policy domains and services,
+    /// then custom rules, then lists. `name` must be lowercase, without a trailing dot.
     pub fn decide(&self, rules: &DomainRules, client: Client, name: &[u8]) -> Verdict {
         let policy = &self.policies[client.policy];
         if !policy.blocking {
@@ -386,6 +400,9 @@ impl PolicyEngine {
         }
         if let Some(hit) = policy.block.lookup(name, 1) {
             return Verdict::Blocked(own, hit);
+        }
+        if let Some((set, hit)) = policy.services.lookup(name) {
+            return Verdict::Blocked(Source::Services { policy: client.policy, set }, hit);
         }
         if let Some(hit) = rules.custom.lookup(name, 1) {
             return Verdict::from_hit(Source::Custom, hit);
@@ -427,18 +444,20 @@ impl PolicyEngine {
             }
             Verdict::Allowed(source, hit) | Verdict::Blocked(source, hit) => (source, hit),
         };
+        let policy_id = |index: usize| {
+            let name = self.policies.get(index).map_or("", |p| p.name.as_str());
+            format!("policy:{name}")
+        };
         let (set, lists) = match source {
-            Source::Policy(index) => {
-                let name = self.policies.get(index).map_or("", |p| p.name.as_str());
-                // Policies have plain names, whose rules any set can describe.
-                (&rules.custom, vec![format!("policy:{name}")])
+            // Policies have plain names, whose rules any set can describe.
+            Source::Policy(index) => (&rules.custom, vec![policy_id(index)]),
+            Source::Services { policy, set } => {
+                let (services, rule) = self.policies.get(policy)?.services.describe(set, &hit, name);
+                let lists = std::iter::once(policy_id(policy)).chain(services).collect();
+                return Some(Reason { lists, rule });
             }
             Source::Custom => (&rules.custom, vec![CUSTOM_LIST.into()]),
-            Source::Lists => {
-                let ids = rules.compiled.lists().iter().enumerate();
-                let own = ids.filter(|(bit, _)| hit.lists >> bit & 1 == 1).map(|(_, id)| id.clone());
-                (&*rules.compiled, own.collect())
-            }
+            Source::Lists => (&*rules.compiled, rules.compiled.lists_of(&hit)),
         };
         Some(Reason { lists, rule: set.rule(&hit, name) })
     }
@@ -622,6 +641,57 @@ mod tests {
         }
         let blocked = engine.decide(&rules, laptop, b"social.com");
         assert!(blocked.is_blocked() && !blocked.is_undecided(), "{blocked:?}");
+    }
+
+    #[test]
+    fn services_are_blocked_like_the_domains_of_the_policy() {
+        let mut config = config();
+        config.filter.rules.push("@@||youtube.com^".into());
+        config.policy[0].services = vec!["youtube".into(), "gone".into()];
+        config.policy[0].allow = vec!["music.youtube.com".into()];
+        // The network, apart from the devices with a policy of their own.
+        config.policy.push(PolicyConfig {
+            name: DEFAULT_POLICY.into(),
+            services: vec!["tiktok".into()],
+            ..Default::default()
+        });
+        config.device.push(device("phone", "fd00::7", "kids", Some(Level::Connection)));
+        config.device.push(device("console", "10.0.0.7", "kids", Some(Level::Inspect)));
+        let engine = PolicyEngine::new(&config);
+        let rules = rules(&engine);
+        let tablet = parse_mac("aa:bb:cc:dd:ee:ff");
+        let reason = |address: &str, mac, name: &str| {
+            let verdict = engine.decide(&rules, engine.identify(ip(address), mac), name.as_bytes());
+            let reason = engine.reason(&rules, verdict, name);
+            (verdict.is_blocked(), reason.map(|r| format!("{} {}", r.lists.join(","), r.rule)))
+        };
+        let text = |t: &str| Some(t.to_owned());
+        let youtube = (true, text("policy:kids,service:YouTube ||youtube.com^"));
+        for (address, mac) in [("192.168.0.2", tablet), ("fd00::7", None), ("10.0.0.7", None)] {
+            assert_eq!(reason(address, mac, "www.youtube.com"), youtube, "{address}");
+            let allowed = (false, text("policy:kids @@||music.youtube.com^"));
+            assert_eq!(reason(address, mac, "music.youtube.com"), allowed, "{address}");
+            assert_eq!(reason(address, mac, "www.tiktok.com"), (false, None), "{address}");
+        }
+        let tiktok = (true, text("policy:default,service:TikTok ||tiktok.com^"));
+        for address in ["192.168.0.2", "fd00::8"] {
+            assert_eq!(reason(address, None, "www.tiktok.com"), tiktok, "{address}");
+            let allowed = (false, text("custom @@||youtube.com^"));
+            assert_eq!(reason(address, None, "www.youtube.com"), allowed, "{address}");
+        }
+        assert_eq!(reason("10.0.0.9", None, "www.tiktok.com"), (false, None), "a policy without blocking");
+        // The proxy does the same at each level that it acts on.
+        for address in ["fd00::7", "10.0.0.7"] {
+            let client = engine.identify(ip(address), None);
+            let verdict = engine.decide(&rules, client, b"www.youtube.com");
+            assert_eq!(engine.connection(client, verdict, b"www.youtube.com", false), Action::Block);
+        }
+    }
+
+    /// Every query has one on its way.
+    #[test]
+    fn a_verdict_stays_small() {
+        assert_eq!(size_of::<Source>(), 2 * size_of::<usize>());
     }
 
     #[test]
