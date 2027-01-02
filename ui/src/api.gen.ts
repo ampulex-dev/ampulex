@@ -396,6 +396,8 @@ export interface PolicyConfig {
   refused_certificate: RefusedCertificate;
   /** Search engines answer with filtered results, if they offer a host name for that. */
   safe_search: boolean;
+  /** Ids of well-known services that are blocked, such as `youtube`. */
+  services: string[];
   youtube?: YoutubeMode | null;
 }
 
@@ -484,7 +486,7 @@ export interface RawConfig {
 
 /** Why a domain was blocked or allowed, or a connection not inspected. */
 export interface Reason {
-  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, `pause:device` while blocking is paused for the device, `policy.safe_search` for an answer with the addresses of the name in `rule`, `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection that the device ended, perhaps because of our certificate, and `proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon. */
+  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, followed by `service:<name>` for each service that has the rule, `dns.rebind_protection` for that setting, whose `rule` is the address, `pause:device` while blocking is paused for the device, `policy.safe_search` for an answer with the addresses of the name in `rule`, `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection that the device ended, perhaps because of our certificate, and `proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon. */
   lists: string[];
   rule: string;
 }
@@ -527,6 +529,15 @@ export interface ServerConfig {
   name: string;
   /** Worker threads; 0 means one, which is enough for a home network. */
   workers: number;
+}
+
+/** A well-known service that a policy can block. */
+export interface Service {
+  /** Its kind, such as `gaming` or `social_network`. */
+  group: string;
+  /** For `services` of a policy. */
+  id: string;
+  name: string;
 }
 
 export interface Session {

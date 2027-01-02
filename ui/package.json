@@ -6,6 +6,7 @@
   "scripts": {
     "api": "bun scripts/generate-api.ts",
     "check": "tsc --noEmit && biome check .",
+    "services": "bun scripts/update-services.ts",
     "dev": "vite",
     "build": "vite build",
     "test": "bun test"

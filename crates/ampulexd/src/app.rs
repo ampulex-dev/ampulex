@@ -101,7 +101,7 @@ pub struct App {
     trusted: RwLock<Trusted>,
     /// Held by the one search of the log that runs.
     searches: Arc<Mutex<()>>,
-    /// Own rules that do nothing, found when they were applied.
+    /// Own rules and chosen services that do nothing, found when they were applied.
     ignored_rules: RwLock<Arc<[String]>>,
     pub resolver: Arc<Resolver>,
     pub journal: Arc<Journal>,
@@ -176,7 +176,17 @@ fn filter(config: &Config, compiled: Arc<DomainSet>) -> Filter {
     Filter { policy, rules, enabled: config.filter.enabled }
 }
 
-/// Own rules that do nothing. The proxy knows more kinds of rules, so with it
+/// Chosen services that do nothing. Reads the catalog of services if there are
+/// any, so call it only for new settings.
+fn service_warnings(config: &Config) -> impl Iterator<Item = String> {
+    ampulex_policy::unknown_services(config).into_iter().map(|(policy, id)| {
+        format!(
+            "The service {id:?} of policy {policy:?} has no effect | expected: a service that this version knows"
+        )
+    })
+}
+
+/// Own rules and chosen services that do nothing. The proxy knows more kinds of rules, so with it
 /// this cannot tell for most. Parses every rule, so call it only for new settings.
 fn rule_warnings(config: &Config) -> Arc<[String]> {
     let expected = |rule: &str| {
@@ -191,6 +201,7 @@ fn rule_warnings(config: &Config) -> Arc<[String]> {
     let rules = config.filter.rules.iter();
     rules
         .filter_map(|rule| Some(format!("The rule {rule:?} has no effect | expected: {}", expected(rule)?)))
+        .chain(service_warnings(config))
         .collect()
 }
 
@@ -1004,6 +1015,10 @@ impl Backend for App {
         Ok(())
     }
 
+    fn services(&self) -> Vec<Service> {
+        ampulex_policy::services()
+    }
+
     fn check(&self, request: CheckRequest) -> ApiResult<CheckResult> {
         let domain = normalize_host(request.domain.trim());
         host_name(&domain).map_err(|error| ApiFailure::new(422, error))?;
@@ -1198,6 +1213,22 @@ mod tests {
         assert!(
             warnings.len() == 1 && warnings[0].contains("[[dns.record]]"),
             "warnings: {warnings:?} | expected: one that names dns.record, also with the proxy"
+        );
+    }
+
+    #[test]
+    fn services_that_the_catalog_lost_are_named() {
+        let mut config = Config::default();
+        let services = vec!["youtube".into(), "gone".into()];
+        config.policy = vec![ampulex_protocol::config::PolicyConfig {
+            name: "kids".into(),
+            services,
+            ..Default::default()
+        }];
+        let warnings = rule_warnings(&config);
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("\"gone\" of policy \"kids\""),
+            "warnings: {warnings:?} | expected: one for \"gone\""
         );
     }
 

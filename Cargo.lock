@@ -156,6 +156,7 @@ version = "0.1.0-rc.1"
 dependencies = [
  "ampulex-filter",
  "ampulex-protocol",
+ "flate2",
 ]
 
 [[package]]

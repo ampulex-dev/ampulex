@@ -148,6 +148,8 @@ into effect is in the bar after the save.
   in its row.
 - The settings that few policies need are under "More settings", which starts open when one of them is set, so that none
   is in effect unseen. "More" of an upstream server does not do that yet.
+- The services that a policy blocks show their number, and the panel asks for the catalog when that part opens. Those in
+  use come first and keep their places while they are pressed.
 - A policy says "As the network: …" with the present value for what it does not set itself.
 - "Use default" appears only when a value differs from a default that is not empty. On a list of own rules it would
   delete them.

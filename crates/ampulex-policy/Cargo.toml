@@ -10,3 +10,7 @@ license.workspace = true
 [dependencies]
 ampulex-filter.workspace = true
 ampulex-protocol.workspace = true
+flate2.workspace = true
+
+[build-dependencies]
+flate2.workspace = true

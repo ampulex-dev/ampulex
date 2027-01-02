@@ -180,6 +180,7 @@ api_types! {
     /// Why a domain was blocked or allowed, or a connection not inspected.
     pub struct Reason {
         /// List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,
+        /// followed by `service:<name>` for each service that has the rule,
         /// `dns.rebind_protection` for that setting, whose `rule` is the address,
         /// `pause:device` while blocking is paused for the device,
         /// `policy.safe_search` for an answer with the addresses of the name in `rule`,
@@ -253,6 +254,15 @@ api_types! {
         pub bytes: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub error: Option<String>,
+    }
+
+    /// A well-known service that a policy can block.
+    pub struct Service {
+        /// For `services` of a policy.
+        pub id: String,
+        pub name: String,
+        /// Its kind, such as `gaming` or `social_network`.
+        pub group: String,
     }
 
     pub struct CheckRequest {

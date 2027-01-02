@@ -63,6 +63,7 @@ pub trait Backend: Send + Sync + 'static {
     fn test_upstream(&self, test: UpstreamTest) -> impl Future<Output = UpstreamTestResult> + Send;
     fn lists(&self) -> Vec<ListStatus>;
     fn update_lists(&self, id: Option<String>) -> ApiResult<()>;
+    fn services(&self) -> Vec<Service>;
     fn check(&self, request: CheckRequest) -> ApiResult<CheckResult>;
     fn devices(&self) -> Vec<SeenDevice>;
     fn interfaces(&self) -> ApiResult<Vec<Interface>>;

@@ -600,6 +600,35 @@ fn configuration_changes_are_atomic() {
 }
 
 #[test]
+fn a_policy_blocks_services_and_the_log_names_them() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    let services = daemon.api("GET", "/services", None).json();
+    let youtube = json!({ "id": "youtube", "name": "YouTube", "group": "streaming" });
+    assert!(services.as_array().unwrap().contains(&youtube), "{services} | expected: {youtube} in it");
+
+    assert_eq!(daemon.resolve("www.youtube.com"), "192.0.2.1");
+    let mut document = daemon.api("GET", "/config", None).json();
+    document["config"]["policy"] = json!([{ "name": "default", "services": ["youtube", "gone"] }]);
+    let applied = daemon.api("PUT", "/config", Some(&document));
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    let names_the_unknown = |warnings: &Value| {
+        let warnings = warnings.as_array().unwrap().iter().filter_map(Value::as_str);
+        warnings.filter(|warning| warning.contains("The service \"gone\"")).count() == 1
+    };
+    assert!(names_the_unknown(&applied.json()["warnings"]), "{}", applied.body);
+    let status = daemon.api("GET", "/status", None);
+    assert!(names_the_unknown(&status.json()["warnings"]), "{}", status.body);
+    assert_eq!(daemon.resolve("www.youtube.com"), "0.0.0.0");
+    assert_eq!(daemon.resolve("www.tiktok.com"), "192.0.2.1");
+
+    let page = daemon.api("GET", "/queries?outcome=blocked", None).json();
+    let reason = json!({ "lists": ["policy:default", "service:YouTube"], "rule": "||youtube.com^" });
+    assert_eq!(page["entries"][0]["reason"], reason, "{page}");
+    assert_eq!(daemon.api("POST", "/config/reload", None).status, 200, "the unknown service stops a reload");
+}
+
+#[test]
 fn only_changes_of_dns_settings_empty_the_cache() {
     let upstream = FakeUpstream::start();
     let daemon = Daemon::start(&upstream, "");

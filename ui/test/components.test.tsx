@@ -145,6 +145,7 @@ const policy = (name: string, lists?: string[]) => ({
   blocking: true,
   lists,
   block: [],
+  services: [] as string[],
   allow: [],
   refused_certificate: 'pass' as const,
   safe_search: false,
@@ -723,6 +724,90 @@ describe('a list', () => {
   });
 });
 
+describe('the services of a policy', () => {
+  const catalog = [
+    { id: 'steam', name: 'Steam', group: 'gaming' },
+    { id: 'tiktok', name: 'TikTok', group: 'social_network' },
+    { id: 'youtube', name: 'YouTube', group: 'streaming' },
+  ];
+  const part = () => find<HTMLDetailsElement>(page.root, 'details[data-path="policy.0.services"]');
+  const chips = () => [...part().querySelectorAll('.chip')].map((chip) => chip.textContent);
+  const chosen = () => store.value<string[]>('policy.0.services');
+
+  async function open(...services: string[]) {
+    page.daemon.empty('/lists');
+    store.draft = store.saved = { ...config(), policy: [{ ...policy('kids'), services }] } as Config;
+    await show(page, <Filters />);
+    await toggle(true);
+  }
+
+  async function toggle(isOpen: boolean) {
+    await act(() => {
+      part().open = isOpen;
+      part().dispatchEvent(new Event('toggle'));
+    });
+    await settle();
+  }
+
+  const asked = () => page.daemon.requests.filter((request) => request === 'GET /services').length;
+
+  test('are loaded only once that part is opened', async () => {
+    page.daemon.on('GET /services', () => catalog);
+    page.daemon.empty('/lists');
+    store.draft = store.saved = {
+      ...config(),
+      policy: [{ ...policy('kids'), services: ['youtube'] }],
+    } as Config;
+    await show(page, <Filters />);
+    expect(asked()).toBe(0);
+    expect(part().querySelector('summary')?.textContent).toBe('Blocked services1 service');
+    expect(page.root.textContent).toContain('All lists, 1 service');
+    await toggle(true);
+    expect(asked()).toBe(1);
+    expect(chips()).toEqual(['YouTube', 'Steam', 'TikTok']);
+    await toggle(false);
+    expect(chips()).toEqual([]);
+  });
+
+  test('are found by name or kind, and chosen with a press', async () => {
+    page.daemon.on('GET /services', () => catalog);
+    await open();
+    expect(part().querySelector('summary')?.textContent).toBe('Blocked servicesNone');
+    for (const [text, expected] of [
+      ['TUBE', ['YouTube']],
+      ['social net', ['TikTok']],
+      ['nothing', []],
+      ['', ['Steam', 'TikTok', 'YouTube']],
+    ] as const) {
+      await type(find(part(), 'input'), text);
+      expect(chips()).toEqual([...expected]);
+      expect(part().textContent?.includes('No service matches.')).toBe(expected.length === 0);
+    }
+    await click(button(part(), 'TikTok'));
+    await click(button(part(), 'Steam'));
+    expect(chosen()).toEqual(['tiktok', 'steam']);
+    expect(button(part(), 'TikTok').getAttribute('aria-pressed')).toBe('true');
+    // They keep their places, or the next press would meet another one.
+    expect(chips()).toEqual(['Steam', 'TikTok', 'YouTube']);
+    await click(button(part(), 'TikTok'));
+    expect(chosen()).toEqual(['steam']);
+  });
+
+  test('that the catalog does not have can be removed', async () => {
+    page.daemon.on('GET /services', () => catalog);
+    await open('gone', 'youtube');
+    expect(chips()).toEqual(['gone (unknown service)', 'YouTube', 'Steam', 'TikTok']);
+    await click(button(part(), 'gone'));
+    expect(chosen()).toEqual(['youtube']);
+  });
+
+  test('say why they cannot be shown', async () => {
+    page.daemon.on('GET /services', () => new Refusal(500, 'no catalog'));
+    await open();
+    expect(find(part(), '[role="alert"]').textContent).toBe('no catalog');
+  });
+});
+
 test('the further settings of a policy are open when one is set', async () => {
   page.daemon.empty('/lists');
   store.draft = {
@@ -735,7 +820,8 @@ test('the further settings of a policy are open when one is set', async () => {
     ],
   } as Config;
   await show(page, <Filters />);
-  const further = [...page.root.querySelectorAll('details details')] as HTMLDetailsElement[];
+  const inner = [...page.root.querySelectorAll<HTMLDetailsElement>('details details')];
+  const further = inner.filter((details) => details.textContent?.startsWith('More settings'));
   expect(further.map((details) => details.open)).toEqual([false, true, true, true]);
 });
 
@@ -1378,7 +1464,9 @@ describe('what needs attention', () => {
   });
 
   test('Ctrl+S finishes the edit of a name first, so that what uses it follows', async () => {
-    const policies = [{ name: 'kids', blocking: true, block: [], allow: [], refused_certificate: 'pass' }];
+    const policies = [
+      { name: 'kids', blocking: true, block: [], services: [], allow: [], refused_certificate: 'pass' },
+    ];
     const device = [{ id: 'tv', name: 'TV', match: ['10.0.0.9'], policy: 'kids' }];
     store.draft = store.saved = { ...config(), policy: policies, device } as unknown as Config;
     let sent: { config?: Config } = {};

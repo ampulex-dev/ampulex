@@ -651,6 +651,7 @@ async fn api<B: Backend>(
             backend.update_lists(update.id)?;
             empty()
         }
+        RouteId::Services => ok(backend.services()),
         RouteId::Check => ok(backend.check(read(request, body).await?)?),
         RouteId::Devices => ok(backend.devices()),
         RouteId::Interfaces => ok(backend.interfaces()?),
@@ -869,6 +870,9 @@ mod tests {
             unimplemented!()
         }
         fn update_lists(&self, _: Option<String>) -> ApiResult<()> {
+            unimplemented!()
+        }
+        fn services(&self) -> Vec<Service> {
             unimplemented!()
         }
         fn check(&self, _: CheckRequest) -> ApiResult<CheckResult> {

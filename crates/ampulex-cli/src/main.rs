@@ -249,8 +249,9 @@ fn show_queries(page: &Value) -> String {
     entries.iter().rev().fold(String::new(), |out, entry| {
         let client = entry["device"].as_str().or(entry["client"].as_str()).unwrap_or_default();
         let rule = entry["reason"]["rule"].as_str().unwrap_or_default();
+        let service = service_source(&entry["reason"]).map(|s| format!(" ({s})")).unwrap_or_default();
         out + &format!(
-            "{}  {:<10} {:<6} {:<24} {} {rule}\n",
+            "{}  {:<10} {:<6} {:<24} {} {rule}{service}\n",
             utc(entry["time"].as_u64().unwrap_or(0)),
             text(&entry["outcome"]),
             text(&entry["kind"]),
@@ -258,6 +259,14 @@ fn show_queries(page: &Value) -> String {
             text(&entry["domain"])
         )
     })
+}
+
+/// "YouTube, for policy kids", if a policy blocks a service with the rule.
+fn service_source(reason: &Value) -> Option<String> {
+    let lists: Vec<_> = items(&reason["lists"]).filter_map(Value::as_str).collect();
+    let services: Vec<_> = lists.iter().filter_map(|id| id.strip_prefix("service:")).collect();
+    let policy = lists.iter().find_map(|id| id.strip_prefix("policy:"))?;
+    (!services.is_empty()).then(|| format!("{}, for policy {policy}", services.join(", ")))
 }
 
 /// Date and time of a moment in milliseconds since 1970. The command has no
@@ -284,7 +293,8 @@ fn show_check(check: &Value) -> String {
         Value::Null => "no rule matches".into(),
         reason => {
             let lists: Vec<_> = items(&reason["lists"]).map(text).collect();
-            format!("{} from {}", text(&reason["rule"]), lists.join(", "))
+            let source = service_source(reason).unwrap_or_else(|| lists.join(", "));
+            format!("{} from {source}", text(&reason["rule"]))
         }
     };
     format!("{verdict}: {reason} (policy {})\n", text(&check["policy"]))
@@ -405,6 +415,16 @@ mod tests {
     fn output_is_readable() {
         let check = json!({ "blocked": true, "policy": "default", "reason": { "lists": ["ads"], "rule": "||x.com^" } });
         assert_eq!(show_check(&check), "blocked: ||x.com^ from ads (policy default)\n");
+        let reason = json!({ "lists": ["policy:kids", "service:YouTube"], "rule": "||youtube.com^" });
+        let check = json!({ "blocked": true, "policy": "kids", "reason": reason });
+        let expected = "blocked: ||youtube.com^ from YouTube, for policy kids (policy kids)\n";
+        assert_eq!(show_check(&check), expected);
+        let page = json!({ "entries": [{ "time": 0, "domain": "youtube.com", "reason": reason }] });
+        let shown = show_queries(&page);
+        assert!(shown.ends_with("youtube.com ||youtube.com^ (YouTube, for policy kids)\n"), "{shown}");
+        for other in [json!(["policy:kids"]), json!(["ads"]), json!(null)] {
+            assert_eq!(service_source(&json!({ "lists": other })), None, "{other}");
+        }
         let status = json!({ "blocking": false, "paused_seconds": 30, "counters": { "queries": 4, "blocked": 1 },
             "memory": { "resident": 1048576 }, "blocked_domains": 5, "warnings": ["careful"], "listeners": [] });
         let shown = show_status(&status);

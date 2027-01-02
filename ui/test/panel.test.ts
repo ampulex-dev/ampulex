@@ -28,7 +28,7 @@ import {
   withArrivals,
   withRule,
 } from '../src/pages/queries.tsx';
-import { sourceName, sourceTitle } from '../src/sources.tsx';
+import { sourceName, sourceNames, sourceTitle } from '../src/sources.tsx';
 import { getPath, setPath } from '../src/store.ts';
 
 const root = join(import.meta.dir, '../..');
@@ -242,6 +242,10 @@ test('what decided has a name that people know', () => {
     sourceTitle(id, [{ id: 'oisd', name: 'oisd big' }] as ListConfig[]),
   );
   expect(titles).toEqual(['Policy “kids”', 'Your rules', 'oisd big']);
+  expect(sourceTitle('service:YouTube', [])).toBe('YouTube');
+  expect(sourceNames(['policy:kids', 'service:YouTube'], lists)).toBe('YouTube, for policy “kids”');
+  expect(sourceNames(['policy:kids', 'service:A', 'service:B'], lists)).toBe('A, B, for policy “kids”');
+  expect(sourceNames(['adguard-dns', 'custom'], lists)).toBe('AdGuard DNS filter, your rules');
 });
 
 test('custom rules replace their opposite', () => {

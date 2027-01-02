@@ -528,6 +528,13 @@ input[aria-invalid="true"] {
   border-color: var(--accent);
   color: var(--accent-text);
 }
+.services > .chips {
+  max-height: 15rem;
+  margin: 0.5rem 0;
+  /* Or the box would cut off the mark of the focus. */
+  padding: 4px;
+  overflow-y: auto;
+}
 input.chip-input {
   width: 11rem;
   border-radius: 999px;

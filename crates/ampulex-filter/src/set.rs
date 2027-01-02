@@ -351,6 +351,12 @@ impl DomainSet {
         self.bytes.len()
     }
 
+    /// Ids of the lists that have the rule of a hit.
+    pub fn lists_of(&self, hit: &Hit) -> Vec<String> {
+        let ids = self.lists.iter().enumerate();
+        ids.filter(|(bit, _)| hit.lists >> bit & 1 == 1).map(|(_, id)| id.clone()).collect()
+    }
+
     /// Bits of the lists whose id satisfies `keep`.
     pub fn mask(&self, keep: impl Fn(&str) -> bool) -> u64 {
         self.lists.iter().enumerate().filter(|(_, id)| keep(id)).fold(0, |mask, (bit, _)| mask | 1 << bit)
