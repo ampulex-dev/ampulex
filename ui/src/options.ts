@@ -1,5 +1,5 @@
 // Choices that several pages offer.
-import type { BlockMode, LogMode } from './api.gen.ts';
+import type { BlockMode, LogMode, TokenScope } from './api.gen.ts';
 
 export const BLOCK_MODES: [BlockMode, string][] = [
   ['null', '0.0.0.0 and :: (recommended)'],
@@ -7,6 +7,11 @@ export const BLOCK_MODES: [BlockMode, string][] = [
   ['nodata', 'An empty answer'],
   ['refused', 'A refusal'],
   ['address', 'Addresses of your choice'],
+];
+
+export const TOKEN_SCOPES: [TokenScope, string][] = [
+  ['full', 'Everything the panel can'],
+  ['metrics', 'Only read metrics'],
 ];
 
 export const LOG_MODES: [LogMode, string][] = [

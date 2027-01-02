@@ -607,6 +607,58 @@ says, so it needs the same `--data` as the daemon.
 
 A forgotten password: `echo 'new password' | sudo ampulexd set-password`, then restart.
 
+## Metrics
+
+`GET /api/v1/metrics` has the counters in the text format of Prometheus, on the address of the panel and with its access
+rules. The machine with Prometheus has to be in `panel.allow`, and a name that it uses for Ampulex in `panel.hosts`.
+Create a token on the Settings page that can only read metrics. Every other route that needs a login refuses it.
+
+The generated certificate names `localhost` and the names in `panel.hosts`, but no IP address. Save it on the machine with
+Prometheus. Do not copy `panel-tls.pem` from the data directory instead, because that file also has the key:
+
+```sh
+openssl s_client -connect 192.168.1.2:8053 </dev/null | openssl x509 > /etc/prometheus/ampulex.crt
+```
+
+```yaml
+scrape_configs:
+  - job_name: ampulex
+    scheme: https
+    metrics_path: /api/v1/metrics
+    authorization:
+      credentials_file: /etc/prometheus/ampulex.token
+    tls_config:
+      ca_file: /etc/prometheus/ampulex.crt
+      server_name: localhost
+    static_configs:
+      - targets: ["192.168.1.2:8053"]
+```
+
+`ampulex.token` contains only the token. Ampulex replaces the generated certificate after 790 days and when `panel.hosts`
+changes; save it again then. With a certificate of your own in `panel.cert`, set `ca_file` to its authority, or leave it
+out for a public one, and `server_name` to a name in the certificate.
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `ampulex_dns_queries_total` | `outcome` | Queries that were `blocked`, `cached`, `forwarded`, `local` or `failed`. Each counts once |
+| `ampulex_dns_refused_total` | | Queries refused by rate limits, access rules or a full queue. They are in no outcome |
+| `ampulex_dns_duration_seconds` | `outcome` | Histogram of the time to answer |
+| `ampulex_upstream_queries_total`, `ampulex_upstream_failures_total` | `pool`, `upstream` | Failures include failed health checks |
+| `ampulex_upstream_healthy` | `pool`, `upstream` | 0 after repeated failures, until a check succeeds |
+| `ampulex_list_domains`, `ampulex_list_updated_timestamp_seconds`, `ampulex_list_failed` | `list` | Lists that are on. The time is 0 before the first download |
+| `ampulex_limit_used`, `ampulex_limit` | `setting` | Bytes or a number, as in [Limits](#limits) |
+| `ampulex_proxy_connections`, `ampulex_proxy_inspected_total`, `ampulex_proxy_passed_total`, `ampulex_proxy_blocked_total` | | Only with the proxy on |
+| `ampulex_resident_memory_bytes`, `ampulex_blocking`, `ampulex_start_time_seconds` | | `ampulex_blocking` is 0 while blocking is off or paused |
+| `ampulex_build_info` | `version` | Always 1 |
+
+Counters start at 0 with the daemon. No label names a client, a device or a domain that somebody asked for. The label
+`upstream` is the address without its path, where some providers put an account id. A provider that puts the id in the host
+name shows it there. If upstreams of a pool differ only in the path, the later ones in the configuration get a number, as
+in `https://dns.example #2`. An upstream in several pools has the same counters in each.
+
+[`grafana-dashboard.json`](grafana-dashboard.json) is a dashboard for these metrics. Import it in Grafana and choose the
+data source.
+
 ## Files
 
 | Path | Option, variable | Content |

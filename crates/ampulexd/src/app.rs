@@ -5,8 +5,9 @@ use crate::{
     certificate::{self, Encrypted},
     config_file::{self, ConfigError, ConfigFile, Document},
     fetch::{self, Lookup},
-    journal::Journal,
+    journal::{Journal, unix_micros},
     lists::Lists,
+    metrics::{self, Snapshot},
     proxy::{self, Launcher, ProxyModule},
     services::{self, Services, Unbound},
 };
@@ -924,6 +925,21 @@ impl Backend for App {
             blocked_domains: self.resolver.filter().rules.compiled().len() as u64,
             memory,
         }
+    }
+
+    fn metrics(&self) -> String {
+        let config = self.settings();
+        metrics::render(&Snapshot {
+            dns: self.journal.dns_totals(),
+            upstreams: self.resolver.upstream_status(),
+            lists: self.lists.status(&config),
+            limits: self.limit_uses(&config),
+            proxy: (proxy::IS_BUILT && config.proxy.enabled).then(|| self.proxy.status()),
+            blocking: config.filter.enabled && self.resolver.paused_seconds() == 0,
+            resident: memory::resident(None),
+            // Not kept from the start, when the clock of a router is often wrong.
+            started: unix_micros().saturating_sub(self.started.elapsed().as_micros() as u64) / 1_000_000,
+        })
     }
 
     async fn stats(&self, minutes: u32) -> Stats {

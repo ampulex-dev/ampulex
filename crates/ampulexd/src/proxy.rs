@@ -250,8 +250,34 @@ struct State {
     /// Why the last replacement of the CA failed.
     ca_error: Option<String>,
     report: Report,
+    /// What earlier processes counted, each of which began at zero.
+    earlier: Totals,
     outgoing: Option<mpsc::Sender<ToProxy>>,
     redirecting: bool,
+}
+
+/// Connections since the start of the daemon.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Totals {
+    inspected: u64,
+    passed: u64,
+    blocked: u64,
+}
+
+impl State {
+    fn totals(&self) -> Totals {
+        let (earlier, report) = (self.earlier, &self.report);
+        Totals {
+            inspected: earlier.inspected + report.inspected,
+            passed: earlier.passed + report.passed,
+            blocked: earlier.blocked + report.blocked,
+        }
+    }
+
+    /// What is left when the process ended, perhaps because of an error.
+    fn ended(&self, error: Option<String>) -> Self {
+        Self { error, earlier: self.totals(), ..Self::default() }
+    }
 }
 
 pub struct ProxyModule {
@@ -619,7 +645,7 @@ impl ProxyModule {
         let (mut inspected, passthrough): (Vec<_>, _) = pairs.into_iter().partition(is_inspected);
         inspected.extend(refused.into_iter().filter(is_inspected));
         let state = lock(&self.state);
-        let report = &state.report;
+        let (report, totals) = (&state.report, state.totals());
         let mut error = state.error.clone();
         if error.is_none() {
             let problems: Vec<_> = report.failures.iter().chain(&state.ca_error).cloned().collect();
@@ -634,9 +660,9 @@ impl ProxyModule {
             pid: report.pid,
             resident: if state.connected { ampulex_platform::memory::resident(Some(report.pid)) } else { 0 },
             connections: report.connections,
-            inspected: report.inspected,
-            passed: report.passed,
-            blocked: report.blocked,
+            inspected: totals.inspected,
+            passed: totals.passed,
+            blocked: totals.blocked,
             rules: report.rules,
             scriptlets: report.scriptlets,
             ca: report.ca.clone(),
@@ -732,7 +758,7 @@ impl ProxyModule {
                 if let Some(error) = &error {
                     eprintln!("ampulexd: {error}");
                 }
-                *state = State { error, ..State::default() };
+                *state = state.ended(error);
             }
             self.resolver.set_redirected(&[]);
             if is_wanted {
@@ -1314,6 +1340,20 @@ mod tests {
     fn device(matches: &[&str], level: Option<Level>) -> DeviceConfig {
         let matches = matches.iter().map(ToString::to_string).collect();
         DeviceConfig { id: "a".into(), matches, level, ..DeviceConfig::default() }
+    }
+
+    #[test]
+    fn totals_go_on_when_another_process_starts_to_count() {
+        let report = || Report { inspected: 5, passed: 3, blocked: 1, connections: 2, ..Report::default() };
+        let mut state = State { report: report(), connected: true, ..State::default() };
+        for processes in 1..=3 {
+            let expected = Totals { inspected: 5 * processes, passed: 3 * processes, blocked: processes };
+            assert_eq!(state.totals(), expected, "while process {processes} runs");
+            state = state.ended(Some("it crashed".into()));
+            assert_eq!(state.totals(), expected, "after process {processes}");
+            assert_eq!((state.connected, state.report.connections), (false, 0), "nothing runs");
+            state.report = report();
+        }
     }
 
     #[tokio::test]

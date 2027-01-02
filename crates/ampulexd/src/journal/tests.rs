@@ -1131,6 +1131,56 @@ fn a_policy_decides_what_the_log_gets_of_its_devices() {
 }
 
 #[test]
+fn each_answer_is_counted_once_with_its_time() {
+    let test = TestJournal::new("totals", |_| {});
+    let policy = ampulex_policy::PolicyEngine::new(&test.config);
+    let filter = ampulex_dns::Filter { rules: policy.domain_rules(Arc::default()), policy, enabled: true };
+    let name: wire::Name = "example.com".parse().unwrap();
+    let answer = |outcome, micros| {
+        let client = IpAddr::from([10, 0, 0, 7]);
+        test.journal.query(&Event {
+            client,
+            who: filter.policy.identify(client, None),
+            name: &name,
+            qtype: 1,
+            outcome,
+            code: 0,
+            duration: Duration::from_micros(micros),
+            upstream: None,
+            verdict: ampulex_policy::Verdict::Default,
+            matched: &name,
+            filter: &filter,
+        });
+    };
+    // A step includes its longest time.
+    for micros in [0, 100, 101, 2_500_000, 2_500_001] {
+        answer(Outcome::Forwarded, micros);
+    }
+    for outcome in [Outcome::Blocked, Outcome::Cached, Outcome::Stale, Outcome::Local, Outcome::Failed] {
+        answer(outcome, 7);
+    }
+    answer(Outcome::Refused, 7);
+    test.journal.refused();
+
+    let totals = test.journal.dns_totals();
+    let mut steps = [0; DURATION_STEPS.len() + 1];
+    (steps[0], steps[1], steps[11], steps[12]) = (2, 1, 1, 1);
+    assert_eq!(totals.forwarded, Durations { steps, sum_us: 5_000_202 });
+    let counts = [totals.blocked, totals.cached, totals.local, totals.failed].map(|d| d.count());
+    assert_eq!((counts, totals.refused), ([1, 2, 1, 1], 2), "blocked, cached, local, failed and refused");
+    let expected = Counters {
+        queries: 11,
+        blocked: 1,
+        cached: 2,
+        forwarded: 5,
+        failed: 1,
+        refused: 2,
+        upstream_us: 1_000_040,
+    };
+    assert_eq!(test.journal.counters(), expected, "in the status");
+}
+
+#[test]
 fn counts_come_back_only_if_every_device_is_in_the_log() {
     let mut config = Config::default();
     assert!(logs_everything(&config));

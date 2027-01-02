@@ -70,7 +70,7 @@ device at the server's address. The panel's certificate is self-signed, so brows
 - **Proxy**, off by default: an explicit proxy with automatic configuration, or transparent on a Linux router. A page for
   devices to install the certificate comes with it. See [docs/proxy.md](docs/proxy.md).
 - **API** with an [OpenAPI description](crates/ampulex-protocol/openapi.json), and the `ampulex` command. Live logs and
-  statistics need no extra service.
+  statistics need no extra service. Prometheus can read [metrics](docs/configuration.md#metrics).
 
 | Level | Filters by | Needs on the device |
 |---|---|---|

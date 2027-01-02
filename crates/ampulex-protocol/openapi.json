@@ -31,6 +31,17 @@
           },
           "name": {
             "type": "string"
+          },
+          "scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TokenScope",
+                "description": "Absent when this version does not know the scope. Such a token is refused."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -1342,6 +1353,9 @@
         "properties": {
           "name": {
             "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/TokenScope"
           }
         },
         "required": [
@@ -2302,6 +2316,14 @@
         ],
         "type": "string"
       },
+      "TokenScope": {
+        "description": "What an API token may do.",
+        "enum": [
+          "full",
+          "metrics"
+        ],
+        "type": "string"
+      },
       "TransparentConfig": {
         "additionalProperties": false,
         "properties": {
@@ -3066,6 +3088,36 @@
           }
         ],
         "summary": "End the session"
+      }
+    },
+    "/api/v1/metrics": {
+      "get": {
+        "description": "Also for API tokens with the scope `metrics`.",
+        "operationId": "Metrics",
+        "responses": {
+          "200": {
+            "description": "Counters and gauges in the text format of Prometheus"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Counters and gauges in the text format of Prometheus"
       }
     },
     "/api/v1/password": {

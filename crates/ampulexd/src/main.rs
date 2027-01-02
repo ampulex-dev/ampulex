@@ -7,6 +7,7 @@ mod config_file;
 mod fetch;
 mod journal;
 mod lists;
+mod metrics;
 #[cfg(feature = "proxy")]
 mod proxy;
 #[cfg(not(feature = "proxy"))]

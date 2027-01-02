@@ -376,10 +376,15 @@ api_types! {
         pub id: String,
         pub name: String,
         pub created: u64,
+        /// Absent when this version does not know the scope. Such a token is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub scope: Option<TokenScope>,
     }
 
     pub struct NewToken {
         pub name: String,
+        #[serde(default)]
+        pub scope: TokenScope,
     }
 
     pub struct CreatedToken {
@@ -398,6 +403,15 @@ api_types! {
 }
 
 api_enums! {
+    /// What an API token may do.
+    pub enum TokenScope {
+        /// Everything that the panel can.
+        #[default]
+        Full,
+        /// Only read `/metrics`.
+        Metrics,
+    }
+
     /// Why a pair is not inspected.
     pub enum PassthroughReason {
         /// The client refused our certificate. Kept until inspection is tried again.
@@ -430,5 +444,35 @@ api_enums! {
         Degraded,
         Open,
         HalfOpen,
+    }
+}
+
+impl TokenScope {
+    /// Every scope but `full`.
+    pub const LIMITED: [Self; 1] = [Self::Metrics];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Metrics => "metrics",
+        }
+    }
+}
+
+impl std::fmt::Display for TokenScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scope_has_the_same_name_in_the_api_and_in_the_file() {
+        for scope in [TokenScope::Full].into_iter().chain(TokenScope::LIMITED) {
+            assert_eq!(serde_json::to_value(scope).unwrap(), scope.to_string());
+        }
     }
 }

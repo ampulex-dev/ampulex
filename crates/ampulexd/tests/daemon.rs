@@ -357,6 +357,40 @@ fn safe_search_is_in_the_log_and_the_check() {
 }
 
 #[test]
+fn metrics_count_what_was_answered_for_a_token_that_can_do_nothing_else() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    // The second answer comes from the cache.
+    for name in ["private.example", "private.example", "sub.ads.example"] {
+        daemon.resolve(name);
+    }
+    let new = json!({ "name": "prometheus", "scope": "metrics" });
+    let created = daemon.api("POST", "/tokens", Some(&new)).json();
+    assert_eq!(daemon.api("GET", "/tokens", None).json()[0]["scope"], "metrics");
+    let bearer = format!("Bearer {}", created["token"].as_str().unwrap());
+    let get = |path: &str| {
+        http(daemon.panel, "GET", &format!("/api/v1{path}"), &[("authorization", &bearer)], None)
+    };
+    for path in ["/status", "/events", "/config"] {
+        assert_eq!(get(path).status, 403, "{path}");
+    }
+    let answer = get("/metrics");
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let has = |line: &str| answer.body.lines().any(|found| found == line);
+    for outcome in ["forwarded", "cached", "blocked"] {
+        for metric in ["ampulex_dns_queries_total", "ampulex_dns_duration_seconds_count"] {
+            let line = format!("{metric}{{outcome=\"{outcome}\"}} 1");
+            assert!(has(&line), "expected: {line} | received:\n{}", answer.body);
+        }
+    }
+    let port = upstream.port;
+    assert!(has(&format!("ampulex_upstream_healthy{{pool=\"main\",upstream=\"udp://127.0.0.1:{port}\"}} 1")));
+    assert!(has("ampulex_list_domains{list=\"local\"} 1") && has("ampulex_blocking 1"), "{}", answer.body);
+    assert!(!answer.body.contains("private.example"), "a name from the log: {}", answer.body);
+    assert!(!answer.body.contains("ampulex_proxy_"), "the proxy is off: {}", answer.body);
+}
+
+#[test]
 fn a_health_check_is_not_a_query() {
     let upstream = FakeUpstream::start();
     let daemon = Daemon::start(&upstream, "");

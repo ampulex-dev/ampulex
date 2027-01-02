@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { ApiToken, CreatedToken, Status } from '../api.gen.ts';
+import type { ApiToken, CreatedToken, Status, TokenScope } from '../api.gen.ts';
 import { call, post, startSession } from '../api.ts';
 import { AccessHelp, Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, parseBytes } from '../format.ts';
 import { isSaveShortcut } from '../lead.ts';
-import { LOG_MODES } from '../options.ts';
+import { LOG_MODES, TOKEN_SCOPES } from '../options.ts';
 import { store, usePolling, useStore } from '../store.ts';
 import { Action, Card, Copy, Empty, Sections } from '../ui.tsx';
 
@@ -252,19 +252,22 @@ function Password() {
 function Tokens() {
   const { data, reload } = usePolling<ApiToken[]>('/tokens', 60);
   const [name, setName] = useState('');
+  const [scope, setScope] = useState<TokenScope>('full');
   const [created, setCreated] = useState('');
+  // A token of a later version can have a scope that this one does not know.
+  const allowed = (token: ApiToken) =>
+    TOKEN_SCOPES.find(([value]) => value === token.scope)?.[1] ?? 'Refused: unknown scope';
   return (
-    <Card
-      title="API tokens"
-      id="settings/tokens"
-      help="For scripts. A token can do everything the panel can."
-    >
+    <Card title="API tokens" id="settings/tokens" help="For scripts and monitoring.">
       {data?.length === 0 && <Empty>No tokens.</Empty>}
       <ul class="plain">
         {data?.map((token) => (
           <li key={token.id} class="row">
             <span class="grow">
-              {token.name} <span class="muted">since {calendarDate(token.created)}</span>
+              {token.name}{' '}
+              <span class="muted">
+                since {calendarDate(token.created)} · {allowed(token)}
+              </span>
             </span>
             <Action
               kind="danger"
@@ -288,11 +291,23 @@ function Tokens() {
           value={name}
           onInput={(e) => setName(e.currentTarget.value)}
         />
+        <select
+          aria-label="What the token may do"
+          value={scope}
+          onChange={(e) => setScope(e.currentTarget.value as TokenScope)}
+        >
+          {TOKEN_SCOPES.map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
         <Action
           disabled={!name.trim()}
           run={async () => {
-            setCreated((await post<CreatedToken>('/tokens', { name: name.trim() })).token);
+            setCreated((await post<CreatedToken>('/tokens', { name: name.trim(), scope })).token);
             setName('');
+            setScope('full');
             reload();
           }}
         >

@@ -47,6 +47,8 @@ pub trait Backend: Send + Sync + 'static {
     fn apply_profile(&self, profile: Profile) -> impl Future<Output = ApiResult<()>> + Send;
 
     fn status(&self) -> Status;
+    /// Counters and gauges in the text format of Prometheus.
+    fn metrics(&self) -> String;
     fn stats(&self, minutes: u32) -> impl Future<Output = Stats> + Send;
     /// New log entries, as they happen.
     fn subscribe(&self) -> broadcast::Receiver<Arc<QueryEntry>>;

@@ -359,7 +359,7 @@ fn asset(assets: &Assets, request: &Request<Incoming>) -> Response<Body> {
 enum Identity {
     Nobody,
     Cookie { value: String, csrf: String },
-    Token(String),
+    Token { value: String, scope: TokenScope },
 }
 
 impl Identity {
@@ -367,14 +367,17 @@ impl Identity {
         match self {
             Self::Nobody => false,
             Self::Cookie { value, .. } => auth.session(value).is_some(),
-            Self::Token(token) => auth.is_token(token),
+            Self::Token { value, .. } => auth.token_scope(value).is_some(),
         }
     }
 }
 
 fn identify(auth: &Auth, headers: &HeaderMap) -> Identity {
     if let Some(token) = bearer_token(headers) {
-        return if auth.is_token(token) { Identity::Token(token.into()) } else { Identity::Nobody };
+        return match auth.token_scope(token) {
+            Some(scope) => Identity::Token { value: token.into(), scope },
+            None => Identity::Nobody,
+        };
     }
     for value in session_cookies(headers) {
         if let Some(csrf) = auth.session(value) {
@@ -544,6 +547,10 @@ async fn api<B: Backend>(
             {
                 return Err(ApiFailure::new(403, "missing or wrong X-Ampulex-CSRF header"));
             }
+            Identity::Token { scope, .. } if !route.admits(*scope) => {
+                let message = format!("invalid token scope: {scope} | expected: full");
+                return Err(ApiFailure::new(403, message));
+            }
             _ => {}
         }
     }
@@ -602,6 +609,12 @@ async fn api<B: Backend>(
             session_response(session, connection, lifetime, None)
         }
         RouteId::Status => ok(backend.status()),
+        RouteId::Metrics => {
+            let mut response = Response::new(self::body(backend.metrics()));
+            let format = HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8");
+            response.headers_mut().insert(header::CONTENT_TYPE, format);
+            response
+        }
         RouteId::Stats => {
             let minutes = query_parameter(request, "minutes").and_then(|m| m.parse().ok()).unwrap_or(60);
             ok(backend.stats(minutes).await)
@@ -686,7 +699,7 @@ async fn api<B: Backend>(
         RouteId::Tokens => ok(auth.tokens()),
         RouteId::CreateToken => {
             let new: NewToken = read(request, body).await?;
-            let created = off_thread(auth, move |auth| auth.create_token(&new.name)).await?;
+            let created = off_thread(auth, move |auth| auth.create_token(&new.name, new.scope)).await?;
             ok(created.ok_or_else(|| ApiFailure::new(409, "too many API tokens; delete one first"))?)
         }
         RouteId::DeleteToken => {
@@ -832,6 +845,9 @@ mod tests {
         }
         fn status(&self) -> Status {
             unimplemented!()
+        }
+        fn metrics(&self) -> String {
+            "ampulex_blocking 1\n".into()
         }
         async fn stats(&self, _: u32) -> Stats {
             unimplemented!()
@@ -1032,7 +1048,7 @@ mod tests {
     async fn only_the_local_command_may_use_plain_http_where_tls_is_required() {
         let test = TestPanel::ready("local-command");
         let local = format!("\r\nauthorization: Bearer {}", test.panel.auth.local_token());
-        let api = test.panel.auth.create_token("script").unwrap().unwrap().token;
+        let api = test.panel.auth.create_token("script", TokenScope::Full).unwrap().unwrap().token;
         let path = format!("GET {API_PREFIX}/session HTTP/1.1");
         for (who, here, headers, status) in [
             ("the command", true, local.clone(), "200"),
@@ -1043,6 +1059,45 @@ mod tests {
             let answer = test.send(false, here, &format!("{path}{headers}"), "").await;
             assert!(answer.starts_with(&format!("HTTP/1.1 {status}")), "{who}: {answer}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_metrics_token_reads_the_metrics_and_nothing_else() {
+        let test = TestPanel::ready("metrics-scope");
+        let create = async |scope: &str| {
+            let bearer = format!("\r\nauthorization: Bearer {}", test.panel.auth.local_token());
+            let answer = test.post(true, "/tokens", &bearer, &format!("{{\"name\":\"x\"{scope}}}")).await;
+            let token = answer.split("\"token\":\"").nth(1).and_then(|rest| rest.split('"').next());
+            let token = token.unwrap_or_else(|| panic!("no token: {answer}"));
+            format!("\r\nauthorization: Bearer {token}")
+        };
+        let (limited, full) = (create(",\"scope\":\"metrics\"").await, create("").await);
+        for token in [&limited, &full] {
+            let answer = test.get(true, "/metrics", token).await;
+            assert!(
+                answer.starts_with("HTTP/1.1 200") && answer.ends_with("ampulex_blocking 1\n"),
+                "{answer}"
+            );
+            assert!(
+                answer.contains("content-type: text/plain; version=0.0.4; charset=utf-8\r\n"),
+                "{answer}"
+            );
+        }
+        assert!(test.get(true, "/tokens", &full).await.starts_with("HTTP/1.1 200"), "a full token");
+        for route in routes::ROUTES.iter().filter(|r| !r.public && r.id != RouteId::Metrics) {
+            let path = route.path.replace("{id}", "ab12");
+            let head = format!("{} {API_PREFIX}{path} HTTP/1.1{limited}", route.method.as_str());
+            let answer = test.send(true, true, &head, "{}").await;
+            assert!(
+                answer.starts_with("HTTP/1.1 403") && answer.contains("invalid token scope: metrics"),
+                "{} {path} | expected: 403 that names the scope | received: {answer}",
+                route.method.as_str()
+            );
+        }
+        assert!(test.get(true, "/metrics", "").await.starts_with("HTTP/1.1 401"), "without a token");
+        let bearer = format!("\r\nauthorization: Bearer {}", test.panel.auth.local_token());
+        let answer = test.post(true, "/tokens", &bearer, "{\"name\":\"x\",\"scope\":\"metric\"}").await;
+        assert!(answer.starts_with("HTTP/1.1 400"), "an unknown scope must not become full: {answer}");
     }
 
     /// Reads until `done` or until the connection closes.
