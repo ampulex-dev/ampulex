@@ -762,6 +762,52 @@ fn a_schedule_replaces_the_policy_of_a_device() {
     assert_eq!(daemon.resolve("news.example"), "192.0.2.1", "without the schedule");
 }
 
+/// The pool of a policy stays in use while both get other names in one save, and
+/// when a save is refused after the modules had its settings.
+#[test]
+fn a_policy_uses_its_pool() {
+    let (main, family) = (FakeUpstream::start(), FakeUpstream::start());
+    let daemon = Daemon::start(
+        &main,
+        &format!(
+            "[[dns.pool]]\nname = \"family\"\nupstreams = [\"udp://127.0.0.1:{}\"]\n\
+             [[policy]]\nname = \"kids\"\npool = \"family\"\n\
+             [[device]]\nid = \"tablet\"\nmatch = [\"127.0.0.1\"]\npolicy = \"kids\"\n",
+            family.port
+        ),
+    );
+    let received = |upstream: &FakeUpstream| upstream.received.load(Ordering::Relaxed);
+    let asked_family = |name: &str| {
+        let before = (received(&main), received(&family));
+        assert_eq!(daemon.resolve(name), "192.0.2.1");
+        assert_eq!(received(&main), before.0, "queries to the first pool for {name}");
+        assert!(received(&family) > before.1, "{name} did not reach the pool of the policy");
+    };
+    asked_family("one.example");
+
+    let missing = save(&daemon, daemon.panel, |config| config["policy"][0]["pool"] = json!("gone"));
+    assert_eq!((missing.status, &missing.json()["issues"][0]["path"]), (422, &json!("policy.0.pool")));
+
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let refused = save(&daemon, daemon.panel, |config| {
+        config["policy"] = json!([{ "name": "other" }]);
+        config["device"][0]["policy"] = json!("other");
+        config["dns"]["port"] = json!(port);
+    });
+    assert_eq!(refused.status, 422, "{}", refused.body);
+    asked_family("two.example");
+
+    let renamed = save(&daemon, daemon.panel, |config| {
+        config["dns"]["pool"][1]["name"] = json!("filtered");
+        config["policy"][0]["name"] = json!("children");
+        config["policy"][0]["pool"] = json!("filtered");
+        config["device"][0]["policy"] = json!("children");
+    });
+    assert_eq!(renamed.status, 200, "{}", renamed.body);
+    asked_family("three.example");
+}
+
 #[test]
 fn only_changes_of_dns_settings_empty_the_cache() {
     let upstream = FakeUpstream::start();

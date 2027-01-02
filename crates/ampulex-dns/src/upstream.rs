@@ -73,8 +73,8 @@ pub struct Upstream {
     health: Mutex<Health>,
     counts: Arc<Counts>,
     last_error: Mutex<Option<String>>,
-    /// Whether it is in the main pool, which has to resolve any public name.
-    is_main: AtomicBool,
+    /// Whether it is in a pool that has to resolve any public name.
+    is_general: AtomicBool,
 }
 
 impl Upstream {
@@ -85,7 +85,7 @@ impl Upstream {
             health: Mutex::default(),
             counts: Arc::default(),
             last_error: Mutex::new(None),
-            is_main: AtomicBool::new(false),
+            is_general: AtomicBool::new(false),
         }
     }
 
@@ -116,7 +116,7 @@ impl Upstream {
                 // own, refuses the question about the root. A pool for some
                 // names only needs it to be reachable.
                 Err(_)
-                    if !self.is_main.load(Ordering::Relaxed)
+                    if !self.is_general.load(Ordering::Relaxed)
                         && Answer::parse(&raw, &query, PROBE_LIMITS).is_ok() =>
                 {
                     return self.record(Outcome::Success { latency_us: micros(started) });
@@ -307,16 +307,18 @@ impl Upstreams {
             });
         }
         let timeout = Duration::from_millis(config.timeout_ms.into());
-        let upstreams = Self { pools, timeout, known, roots: resources.roots.clone() };
-        upstreams.mark_main();
-        Ok(upstreams)
+        Ok(Self { pools, timeout, known, roots: resources.roots.clone() })
     }
 
-    fn mark_main(&self) {
-        // The first pool comes last, so that it wins for an upstream in several.
-        for (index, pool) in self.pools.iter().enumerate().rev() {
-            for (upstream, _) in &pool.members {
-                upstream.is_main.store(index == 0, Ordering::Relaxed);
+    /// Notes which pools have to resolve any public name: the first one, and
+    /// those of policies. The others can be for some names only.
+    pub fn mark_general(&self, is_general: impl Fn(usize) -> bool) {
+        // These pools come last, so that they win for an upstream in several.
+        for wanted in [false, true] {
+            for (_, pool) in self.pools.iter().enumerate().filter(|(index, _)| is_general(*index) == wanted) {
+                for (upstream, _) in &pool.members {
+                    upstream.is_general.store(wanted, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -757,6 +759,12 @@ pub(crate) mod testing {
                 pool.name = (*name).into();
             }
         }
+
+        pub async fn probe_for_test(&self) {
+            for (upstream, _) in self.pools.iter().flat_map(|pool| &pool.members) {
+                upstream.probe().await;
+            }
+        }
     }
 
     /// Pools of fakes: `(strategy, servers, fallback)`.
@@ -779,7 +787,7 @@ pub(crate) mod testing {
             known: HashMap::new(),
             roots: rustls::RootCertStore::empty().into(),
         };
-        upstreams.mark_main();
+        upstreams.mark_general(|index| index == 0);
         upstreams
     }
 }

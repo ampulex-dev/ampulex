@@ -60,7 +60,8 @@ device at the server's address. The panel's certificate is self-signed, so brows
 ## What it does
 
 - **DNS upstreams** over UDP, TCP, TLS, HTTPS and QUIC, in pools with five strategies. By default the best upstream is
-  asked first and a second one only when it is unusually slow. Domains can have their own pool that is never left.
+  asked first and a second one only when it is unusually slow. Domains can have their own pool that is never left,
+  and a policy can use another pool than the network.
 - **Lists** in hosts, domain and AdBlock syntax. Every blocked query shows the list and rule responsible.
 - **Encrypted DNS for devices**, off by default: DNS over TLS and DNS over HTTPS. See
   [docs/configuration.md](docs/configuration.md#encrypted-queries).

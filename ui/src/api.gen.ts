@@ -504,6 +504,8 @@ export interface PolicyConfig {
   lists?: string[] | null;
   log_queries?: LogMode | null;
   name: string;
+  /** The pool that resolves names without a route. Without this setting, the first one. */
+  pool?: string | null;
   /** What happens to a host once an inspected device refuses the certificate for it. */
   refused_certificate: RefusedCertificate;
   /** Search engines answer with filtered results, if they offer a host name for that. */

@@ -332,6 +332,9 @@ config_types! {
         /// The restricted mode of YouTube. Without this setting, YouTube is unchanged.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub youtube: Option<YoutubeMode>,
+        /// The pool that resolves names without a route. Without this setting, the first one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub pool: Option<String>,
         /// Instead of `dns.block_ipv6`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub block_ipv6: Option<bool>,
@@ -729,6 +732,7 @@ impl Default for PolicyConfig {
             refused_certificate: RefusedCertificate::Pass,
             safe_search: false,
             youtube: None,
+            pool: None,
             block_ipv6: None,
             block_mode: None,
             block_private_relay: None,
@@ -1220,6 +1224,14 @@ impl Config {
                 }
             }
         }
+        for (n, policy) in self.policy.iter().enumerate() {
+            if let Some(pool) = policy.pool.as_deref().filter(|pool| !names.contains(pool)) {
+                i.add(
+                    format!("policy.{n}.pool"),
+                    format!("invalid pool: {pool:?} | expected: an existing pool"),
+                );
+            }
+        }
         for (n, record) in dns.record.iter().enumerate() {
             let path = format!("dns.record.{n}");
             i.check(
@@ -1669,6 +1681,22 @@ mod tests {
         for text in ["", "7:00", "07:0", "24:00", "21:60", "21", "21:00:00", "+1:00", "21.00", "é:00"] {
             let error = time_of_day(text).expect_err(text);
             assert!(error.contains(&format!("{text:?}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_pool_of_a_policy_exists() {
+        let mut config = Config::default();
+        for (pool, expected) in [
+            (None, &[][..]),
+            (Some("reserve"), &[]),
+            (Some("family"), &["policy.0.pool"]),
+            (Some("none"), &["policy.0.pool"]),
+            (Some(""), &["policy.0.pool"]),
+        ] {
+            let pool = pool.map(str::to_owned);
+            config.policy = vec![PolicyConfig { name: "kids".into(), pool, ..Default::default() }];
+            assert_eq!(issue_paths(&config), expected, "{:?}", config.policy[0].pool);
         }
     }
 

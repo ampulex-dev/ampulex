@@ -124,8 +124,51 @@ struct Settings {
     wildcards: HashMap<String, LocalRecord>,
     reverse: HashMap<IpAddr, Name>,
     local_names: HashSet<String>,
-    routes: HashMap<String, (usize, Fallback)>,
+    routes: HashMap<String, Destination>,
+    /// The pools of policies by the name of the policy, without the first pool,
+    /// which needs no mention.
+    policy_pools: HashMap<String, usize>,
+    /// What is known about destinations that serve any name: an outage of one
+    /// means that waiting is in vain. Others may serve a part of the network
+    /// that still works.
+    watches: Vec<(Destination, Watch)>,
     upstreams: Upstreams,
+}
+
+/// The pool to ask, and where to go when it fails.
+type Destination = (usize, Fallback);
+
+/// Whether the servers of a destination can be reached. It lives as long as the
+/// settings it belongs to, so new ones start without an outage.
+#[derive(Default)]
+struct Watch {
+    /// When the pool and its fallback last failed to give any answer. `None`
+    /// after the next one.
+    outage: Mutex<Option<tokio::time::Instant>>,
+    /// Resolutions that an upstream replied to.
+    replies: AtomicU64,
+}
+
+impl Watch {
+    fn is_outage(&self) -> bool {
+        lock(&self.outage).is_some_and(|since| since.elapsed() < RETRY_WAITING_AFTER)
+    }
+
+    fn replies(&self) -> u64 {
+        self.replies.load(Ordering::Relaxed)
+    }
+
+    /// Takes the end of a resolution that began after so many `replies`.
+    fn note(&self, is_unreachable: bool, replies: u64) {
+        let mut outage = lock(&self.outage);
+        if !is_unreachable {
+            self.replies.fetch_add(1, Ordering::Relaxed);
+            *outage = None;
+        } else if self.replies() == replies {
+            // Otherwise only this name got no reply, not the network.
+            *outage = Some(tokio::time::Instant::now());
+        }
+    }
 }
 
 fn lower(name: &str) -> String {
@@ -179,8 +222,18 @@ impl Settings {
             reverse: HashMap::new(),
             local_names: dns.local_names.iter().map(|n| lower(n)).collect(),
             routes: HashMap::new(),
+            policy_pools: HashMap::new(),
+            watches: Vec::new(),
             upstreams,
         };
+        for policy in &config.policy {
+            let pool = policy.pool.as_deref().and_then(|name| settings.upstreams.pool_index(name));
+            if let Some(pool) = pool.filter(|pool| *pool != 0) {
+                settings.policy_pools.insert(policy.name.clone(), pool);
+            }
+        }
+        let is_general = |pool: usize| pool == 0 || settings.policy_pools.values().any(|used| *used == pool);
+        settings.upstreams.mark_general(is_general);
         for route in &dns.route {
             let Some(pool) = settings.upstreams.pool_index(&route.pool) else { continue };
             let fallback = match route.fallback.as_deref() {
@@ -190,6 +243,14 @@ impl Settings {
             };
             for domain in &route.domains {
                 settings.routes.insert(lower(domain), (pool, fallback));
+            }
+        }
+        let to_first = settings.routes.values().copied().filter(|(pool, _)| *pool == 0);
+        let of_policies = settings.policy_pools.values().map(|pool| (*pool, Fallback::Pool));
+        let watched: Vec<Destination> = of_policies.chain([(0, Fallback::Pool)]).chain(to_first).collect();
+        for destination in watched {
+            if settings.watch(destination).is_none() {
+                settings.watches.push((destination, Watch::default()));
             }
         }
         for record in &dns.record {
@@ -250,7 +311,36 @@ impl Settings {
         choices.safe_name(name).filter(|_| self.record(name).is_none())
     }
 
-    fn route(&self, name: &str) -> Option<(usize, Fallback)> {
+    /// The pool that a client asks for names without a route. Every query asks
+    /// this, and most networks have no such policy.
+    #[inline]
+    fn pool_of(&self, filter: &Filter, who: Client) -> usize {
+        if self.policy_pools.is_empty() { 0 } else { self.pool_of_policy(filter.policy.policy_name(who)) }
+    }
+
+    #[cold]
+    fn pool_of_policy(&self, name: &str) -> usize {
+        self.policy_pools.get(name).copied().unwrap_or(0)
+    }
+
+    /// The pool by which answers for a name are kept apart, for a client that
+    /// uses `pool`. Those for names with a route are the same for everybody.
+    #[inline]
+    fn pool_in_key(&self, name: &Name, pool: usize) -> usize {
+        if pool == 0 || self.route(name.as_str()).is_some() { 0 } else { pool }
+    }
+
+    fn watch(&self, destination: Destination) -> Option<&Watch> {
+        self.watches.iter().find(|(watched, _)| *watched == destination).map(|(_, watch)| watch)
+    }
+
+    /// Whether the upstreams of a destination were unreachable a moment ago, so
+    /// that waiting for them would only delay an expired answer or an error.
+    fn is_outage(&self, destination: Destination) -> bool {
+        self.watch(destination).is_some_and(Watch::is_outage)
+    }
+
+    fn route(&self, name: &str) -> Option<Destination> {
         if self.routes.is_empty() {
             return None;
         }
@@ -281,15 +371,16 @@ impl Settings {
         code == rcode::NOERROR && is_useful && self.route(query.name.as_str()).is_none()
     }
 
-    /// Where to resolve a name, or `None` when it must stay on this network.
-    fn destination(&self, query: &Query) -> Option<(usize, Fallback)> {
+    /// Where to resolve a name for a client that uses `pool`, or `None` when it
+    /// must stay on this network.
+    fn destination(&self, query: &Query, pool: usize) -> Option<Destination> {
         let name = query.name.as_str();
         if let Some(route) = self.route(name) {
             return Some(route);
         }
         let may_be_machine = matches!(query.qtype, qtype::A | qtype::AAAA | qtype::HTTPS | qtype::SVCB);
         let local = may_be_machine && is_single_label(name) || self.is_local_name(name);
-        (!local).then_some((0, Fallback::Pool))
+        (!local).then_some((pool, Fallback::Pool))
     }
 
     fn is_local_name(&self, name: &str) -> bool {
@@ -352,7 +443,7 @@ enum Found {
 enum Lookup {
     Fresh(Vec<u8>),
     Wait {
-        query: Arc<Query>,
+        destination: Option<Destination>,
         flight: Option<Flight>,
         /// An answer that has expired.
         expired: Option<Vec<u8>>,
@@ -453,6 +544,7 @@ pub struct Pending {
     /// Taken when somebody waits for it.
     flight: Option<Flight>,
     stale: Option<Landed>,
+    destination: Destination,
     /// As in [`Delivery`].
     alias: bool,
     /// The reply is padded.
@@ -530,11 +622,6 @@ pub struct Resolver {
     waiting: AtomicU32,
     /// Whether [`BURST`] was reached since the last [`Resolver::take_burst`].
     had_burst: AtomicBool,
-    /// When the main pool and its fallback last failed to give any answer.
-    /// `None` after the next one.
-    outage: Mutex<Option<tokio::time::Instant>>,
-    /// Resolutions of the main pool that an upstream replied to.
-    replies: AtomicU64,
     limiter: Limiter,
     /// Milliseconds from `pause_clock` until which blocking is paused; 0 when
     /// it is not.
@@ -579,8 +666,6 @@ impl Resolver {
             inflight: AtomicU32::new(0),
             waiting: AtomicU32::new(0),
             had_burst: AtomicBool::new(false),
-            outage: Mutex::default(),
-            replies: AtomicU64::new(0),
             limiter: Limiter::default(),
             paused_until: AtomicU64::new(0),
             device_pauses: Mutex::default(),
@@ -597,8 +682,6 @@ impl Resolver {
         let previous = self.settings.load_full();
         let upstreams = Upstreams::new(&config.dns, resources, Some(&previous.upstreams))?;
         self.settings.store(Arc::new(Settings::new(config, upstreams)));
-        // Those that could not be reached may be gone.
-        *lock(&self.outage) = None;
         self.cache.resize(config.limits.dns_cache.as_usize());
         // Routes and TTL limits shape what is stored, so answers that the old
         // settings still bring must not get in either.
@@ -606,11 +689,12 @@ impl Resolver {
         Ok(())
     }
 
-    pub fn set_filter(&self, filter: Filter) {
+    pub fn set_filter(&self, filter: impl Into<Arc<Filter>>) {
+        let filter = filter.into();
         // Locked first, so that no device that leaves now gets a pause.
         let mut pauses = lock(&self.device_pauses);
         pauses.retain(|id, _| filter.policy.client_of(id).is_some());
-        self.filter.store(Arc::new(filter));
+        self.filter.store(filter);
         self.note_device_pauses(&pauses);
     }
 
@@ -766,17 +850,6 @@ impl Resolver {
     /// outage of the upstreams. Says so once for each such time.
     pub fn take_burst(&self) -> bool {
         self.inflight() < BURST && self.had_burst.swap(false, Ordering::Relaxed)
-    }
-
-    /// Whether the upstreams were unreachable a moment ago, so that waiting for
-    /// them would only delay an expired answer or an error. Only the main pool
-    /// tells: others may serve a part of the network that still works.
-    fn is_outage(&self, settings: &Settings, query: &Query) -> bool {
-        if settings.destination(query).is_none_or(|(pool, _)| pool != 0) {
-            return false;
-        }
-        let outage = lock(&self.outage);
-        outage.is_some_and(|since| since.elapsed() < RETRY_WAITING_AFTER)
     }
 
     pub fn upstream_status(&self) -> Vec<ampulex_protocol::api::UpstreamStatus> {
@@ -952,7 +1025,7 @@ impl Resolver {
                     return local(rcode::NOERROR, LocalData::Empty, record.ttl);
                 }
                 // A name without a dot is a machine here, unless a route says otherwise.
-                _ if settings.destination(query).is_none()
+                _ if settings.destination(query, 0).is_none()
                     || !name.contains('.') && settings.route(name).is_none() =>
                 {
                     return local(rcode::NOERROR, LocalData::Empty, record.ttl);
@@ -1017,7 +1090,8 @@ impl Resolver {
         }
 
         let resolved = alias.as_ref().unwrap_or(query);
-        let question = Question::new(resolved);
+        let pool = settings.pool_in_key(&resolved.name, settings.pool_of(filter, asked.who));
+        let question = Question::new(resolved, pool);
         // What the deliveries from the cache have in common.
         let is_alias = alias.is_some();
         let from_cache = |code, has_cname, age, outcome| Delivery {
@@ -1034,9 +1108,12 @@ impl Resolver {
         let wanted = Refresh { popular: settings.prefetch, expired: settings.stale_first_for > 0 };
         if let Some(cached) = self.cache.get(question.as_key(), settings.stale, wanted, out) {
             let Some(expired_for) = cached.expired else {
-                if cached.refresh {
+                if cached.refresh
+                    && let Some(destination) = settings.destination(resolved, pool)
+                {
                     // Dropping it lets it run on its own.
-                    drop(self.fly(settings, &question, Arc::new(*resolved), asked.client, true));
+                    let query = Arc::new(*resolved);
+                    drop(self.fly(settings, &question, destination, query, asked.client, true));
                 }
                 let age = Age::Fresh(cached.age);
                 let delivery = from_cache(cached.code, cached.has_cname, age, Outcome::Cached);
@@ -1057,11 +1134,10 @@ impl Resolver {
         let shared = Arc::new(*query);
         let asked_upstream = || alias.map_or_else(|| shared.clone(), Arc::new);
         let is_cached = stale.is_some();
-        let flight = if is_full {
-            None
-        } else {
-            self.fly(settings, &question, asked_upstream(), asked.client, is_cached)
-        };
+        let destination = settings.destination(resolved, pool);
+        let flight = destination.filter(|_| !is_full).and_then(|destination| {
+            self.fly(settings, &question, destination, asked_upstream(), asked.client, is_cached)
+        });
         if matches!(flight, Some(Flight::Failed)) {
             self.fail(filter, &asked, verdict, out);
             return Step::Reply;
@@ -1070,10 +1146,10 @@ impl Resolver {
         // client gets the expired one first: until a refresh succeeds, the others
         // wait for it as long as `finish` lets them, so that a failed validation
         // is not hidden from them.
-        let flight =
-            flight.filter(|_| !is_stale_first && (!is_cached || !self.is_outage(settings, resolved)));
-        let Some(flight) = flight else {
-            let local = settings.destination(resolved).is_none();
+        let is_awaited =
+            |destination: &Destination| !is_stale_first && (!is_cached || !settings.is_outage(*destination));
+        let (Some(flight), Some(destination)) = (flight, destination.filter(is_awaited)) else {
+            let local = destination.is_none();
             if let Some(cached) = stale.filter(|_| !local) {
                 let age = Age::Stale(STALE_TTL);
                 let delivery = from_cache(cached.code, cached.has_cname, age, Outcome::Stale);
@@ -1099,6 +1175,7 @@ impl Resolver {
             limit,
             flight: Some(flight),
             stale,
+            destination,
             alias: alias.is_some(),
             // `begin` knows the channel.
             padded: false,
@@ -1110,17 +1187,17 @@ impl Resolver {
 
     /// Joins the resolution already running for this question, or prepares one
     /// that runs when the caller waits for it or drops it. `None` means that
-    /// the name is local or that too many queries wait. `is_cached` tells that
-    /// there is an earlier answer, expired or not.
+    /// too many queries wait. `is_cached` tells that there is an earlier answer,
+    /// expired or not.
     fn fly(
         self: &Arc<Self>,
         settings: &Arc<Settings>,
         question: &Question,
+        destination: Destination,
         query: Arc<Query>,
         client: IpAddr,
         is_cached: bool,
     ) -> Option<Flight> {
-        let (pool, fallback) = settings.destination(&query)?;
         let mut flights = lock(&self.flights);
         // After a change of the settings, an upstream or route may be another.
         if let Some(running) = flights.running.get(question.as_key())
@@ -1149,24 +1226,12 @@ impl Resolver {
         let client_hash = self.client_hash(&settings, client);
         Some(Flight::Own(OwnFlight(Some(Box::pin(async move {
             let upstreams = &settings.upstreams;
-            let replies = guard.resolver.replies.load(Ordering::Relaxed);
+            let watch = settings.watch(destination).map(|watch| (watch, watch.replies()));
+            let (pool, fallback) = destination;
             let result =
                 upstreams.resolve(pool, fallback, &query, client_hash, settings.limits, is_cached).await;
-            // Other pools may serve only a part of the network that is down.
-            if pool == 0 {
-                let is_unreachable = matches!(result, Err(ResolveError::Exhausted));
-                let mut outage = lock(&guard.resolver.outage);
-                // Replaced settings tell nothing about the upstreams of the new
-                // ones. Asked under the lock, after which `configure` clears.
-                if Arc::ptr_eq(&settings, &guard.resolver.settings.load()) {
-                    if !is_unreachable {
-                        guard.resolver.replies.fetch_add(1, Ordering::Relaxed);
-                        *outage = None;
-                    } else if guard.resolver.replies.load(Ordering::Relaxed) == replies {
-                        // Otherwise only this name got no reply, not the network.
-                        *outage = Some(tokio::time::Instant::now());
-                    }
-                }
+            if let Some((watch, replies)) = watch {
+                watch.note(matches!(result, Err(ResolveError::Exhausted)), replies);
             }
             let has_failed = match &result {
                 Ok(resolved) => resolved.answer.code == rcode::SERVFAIL,
@@ -1218,8 +1283,7 @@ impl Resolver {
                         break result;
                     }
                     // Another query may notice the outage while this one waits.
-                    let is_outage = || !pending.alias && self.is_outage(&pending.settings, &pending.query);
-                    if pending.stale.is_some() || is_outage() {
+                    if pending.stale.is_some() || pending.settings.is_outage(pending.destination) {
                         break None;
                     }
                 }
@@ -1430,7 +1494,8 @@ impl Resolver {
         let settings = self.settings.load_full();
         let choices = filter.policy.choices(who);
         let safe = settings.safe_name(choices, name.as_str()).and_then(|safe| safe.parse().ok());
-        let answers = match self.look_up(&settings, safe.unwrap_or(name), choices.block_ipv6).await {
+        let pool = settings.pool_of(filter, who);
+        let answers = match self.look_up(&settings, safe.unwrap_or(name), pool, choices.block_ipv6).await {
             // Like DNS, which answers these itself.
             Found::Record(addresses) => return Ok(addresses),
             Found::Answers(answers) => answers,
@@ -1445,14 +1510,15 @@ impl Resolver {
         Ok(addresses_of(&answers))
     }
 
-    /// Resolves a host for the server itself, without policy or logging.
+    /// Resolves a host for the server itself, without policy or logging, and with
+    /// the first pool.
     pub async fn addresses(self: &Arc<Self>, host: &str) -> Vec<IpAddr> {
         if let Ok(ip) = host.parse() {
             return vec![ip];
         }
         let Ok(name) = lower(host).parse::<Name>() else { return Vec::new() };
         let settings = self.settings.load_full();
-        match self.look_up(&settings, name, settings.block_ipv6).await {
+        match self.look_up(&settings, name, 0, settings.block_ipv6).await {
             Found::Record(addresses) => addresses,
             Found::Answers(answers) => addresses_of(&answers),
         }
@@ -1485,18 +1551,27 @@ impl Resolver {
         if is_neighbor { mdns::name_of(address).await } else { None }
     }
 
-    /// Finds what a name leads to, for a lookup of the server.
-    async fn look_up(self: &Arc<Self>, settings: &Arc<Settings>, name: Name, block_ipv6: bool) -> Found {
+    /// Finds what a name leads to, for a lookup of the server with this pool.
+    async fn look_up(
+        self: &Arc<Self>,
+        settings: &Arc<Settings>,
+        name: Name,
+        pool: usize,
+        block_ipv6: bool,
+    ) -> Found {
         let name = match settings.lead(&name) {
             Ok(record) => return Found::Record(record.addresses.clone()),
             Err(target) => *target,
         };
+        let pool = settings.pool_in_key(&name, pool);
         // What the cache has for one family, and the flight that may bring more.
         let look_up = |qtype: u16| {
             let query = Arc::new(Query::new(name, qtype));
-            let question = Question::new(&query);
+            let question = Question::new(&query, pool);
             let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
-            let fly = |is_cached| self.fly(settings, &question, query.clone(), client, is_cached);
+            let destination = settings.destination(&query, pool);
+            let fly =
+                |is_cached| self.fly(settings, &question, destination?, query.clone(), client, is_cached);
             let mut message = Vec::new();
             // Clients may need an expired answer too, so the cache has to keep it.
             // The first client that asks gets it early, so leave it that.
@@ -1511,7 +1586,7 @@ impl Resolver {
                 }
                 expired => {
                     let flight = fly(expired.is_some());
-                    Lookup::Wait { query, flight, expired: expired.map(|_| message) }
+                    Lookup::Wait { destination, flight, expired: expired.map(|_| message) }
                 }
             }
         };
@@ -1520,9 +1595,9 @@ impl Resolver {
         let has_old_address = v4.has_old_address() || v6.as_ref().is_some_and(Lookup::has_old_address);
         let settle = |lookup: Lookup| {
             async move {
-                let (query, flight, expired) = match lookup {
+                let (destination, flight, expired) = match lookup {
                     Lookup::Fresh(message) => return Some(message),
-                    Lookup::Wait { query, flight, expired } => (query, flight, expired),
+                    Lookup::Wait { destination, flight, expired } => (destination, flight, expired),
                 };
                 // The same limits as for a client in `finish`: with an expired
                 // answer at hand, not long, and not at all in a known outage. An
@@ -1530,7 +1605,7 @@ impl Resolver {
                 // other. A dropped flight goes on.
                 let result = match flight {
                     Some(flight) if expired.is_some() || has_old_address => {
-                        if self.is_outage(settings, &query) {
+                        if destination.is_some_and(|destination| settings.is_outage(destination)) {
                             None
                         } else {
                             timeout(STALE_AFTER, flight.land()).await.ok().flatten()
@@ -1625,8 +1700,9 @@ mod tests {
     };
     use ampulex_filter::Compiler;
     use ampulex_policy::Phase;
-    use ampulex_protocol::config::{
-        DeviceConfig, PolicyConfig, RecordConfig, RouteConfig, ScheduleConfig, Strategy, Weekday,
+    use ampulex_protocol::{
+        api::HealthState,
+        config::{DeviceConfig, PolicyConfig, RecordConfig, RouteConfig, ScheduleConfig, Strategy, Weekday},
     };
 
     /// Remembers `(name, outcome)` of every query, and the last verdict.
@@ -1889,6 +1965,21 @@ mod tests {
         set_phase(&bench, Some(0), 3600);
         bench.resolver.finish(pending, &mut out).await;
         assert_eq!(wire::freshness(&out), 10, "TTL of an answer under the earlier policy");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_schedule_also_changes_the_pool() {
+        let bench = bench(|c| {
+            let pool = Some("router".into());
+            kids_and_night(c, PolicyConfig { pool, ..PolicyConfig::default() });
+        });
+        // The second round comes from the cache.
+        for round in 1..=2 {
+            for (window, expected) in [(None, "10.0.0.1"), (Some(0), "10.0.0.2")] {
+                set_phase(&bench, window, 3600);
+                assert_eq!(bench.address("example.com").await, expected, "{window:?} in round {round}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2316,9 +2407,9 @@ mod tests {
         let mut flights = Flights::default();
         for n in 0..=FAILURE_LIMIT {
             let query = Query::new(format!("{n}.com").parse().unwrap(), qtype::A);
-            flights.remember_failure(Key::from(&Question::new(&query)));
+            flights.remember_failure(Key::from(&Question::new(&query, 0)));
             assert!(flights.failed.len() <= FAILURE_LIMIT, "{} remembered", flights.failed.len());
-            assert!(flights.has_failed(Question::new(&query).as_key()), "the newest, {n}");
+            assert!(flights.has_failed(Question::new(&query, 0).as_key()), "the newest, {n}");
         }
 
         bench.main.set(Behavior::Bogus);
@@ -3273,6 +3364,291 @@ mod tests {
         assert!(missed(&bench.resolver).await, "expected: a new table for an unknown client");
     }
 
+    /// The child, by IPv4 and IPv6, and a guest use the pool "router", each by
+    /// a policy of its own. A policy with the first pool is as one without.
+    fn policy_pool_bench(change: impl FnOnce(&mut Config)) -> Bench {
+        safe_search_bench(|c| {
+            c.policy[0].pool = Some("router".into());
+            for (name, pool, address) in [("guests", "router", GUEST), ("adults", "main", ADULT)] {
+                c.policy.push(ampulex_protocol::config::PolicyConfig {
+                    name: name.into(),
+                    pool: Some(pool.into()),
+                    ..Default::default()
+                });
+                c.device.push(DeviceConfig { policy: name.into(), ..device(name, &[address]) });
+            }
+            change(c);
+        })
+    }
+
+    const GUEST: &str = "192.168.1.8";
+    const ADULT: &str = "192.168.1.7";
+
+    impl Bench {
+        /// The address that a client gets, or the response code, and how the
+        /// query ended.
+        async fn outcome_for(&self, client: &str, name: &str) -> (String, Outcome) {
+            let answer = self.ask_from(client, name, qtype::A).await.unwrap();
+            let address = answer.addresses().first().map(ToString::to_string);
+            (address.unwrap_or_else(|| wire::code_name(answer.code).into()), self.last_outcome())
+        }
+
+        fn received(&self) -> (u64, u64) {
+            (self.main.received(), self.router.received())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn policies_with_the_same_pool_share_its_answers_and_no_others() {
+        let bench = policy_pool_bench(|_| {});
+        let order = [CLIENT, CHILD[0], ADULT, CHILD[1], GUEST, CLIENT];
+        for (n, client) in order.into_iter().enumerate() {
+            let address = if [CLIENT, ADULT].contains(&client) { "10.0.0.1" } else { "10.0.0.2" };
+            let outcome = if n < 2 { Outcome::Forwarded } else { Outcome::Cached };
+            assert_eq!(bench.outcome_for(client, "example.com").await, (address.into(), outcome), "{client}");
+        }
+        assert_eq!(bench.received(), (1, 1), "queries to each pool");
+        let (main, router) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        for (client, expected) in [(CLIENT, main), (CHILD[0], router), (CHILD[1], router), (GUEST, router)] {
+            assert_eq!(bench.proxied(client, "proxied.com").await, Ok(vec![expected]), "the proxy, {client}");
+        }
+        assert_eq!(bench.resolver.addresses("server.com").await, [main], "a lookup of the server itself");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_policy_default_can_have_a_pool() {
+        let bench = bench(|c| {
+            c.policy = vec![ampulex_protocol::config::PolicyConfig {
+                name: "default".into(),
+                pool: Some("router".into()),
+                ..Default::default()
+            }];
+        });
+        assert_eq!(bench.address("example.com").await, "10.0.0.2");
+        let main: IpAddr = "10.0.0.1".parse().unwrap();
+        assert_eq!(bench.resolver.addresses("example.com").await, [main], "the server itself has no policy");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routes_and_local_names_come_before_the_pool_of_a_policy() {
+        let bench = policy_pool_bench(|c| {
+            let route = |domain: &str, pool: &str| RouteConfig {
+                domains: vec![domain.into()],
+                pool: pool.into(),
+                fallback: Some("none".into()),
+            };
+            c.dns.route = vec![route("corp.example", "main"), route("home.example", "router")];
+        });
+        for (name, address) in [("a.corp.example", "10.0.0.1"), ("a.home.example", "10.0.0.2")] {
+            for (client, outcome) in
+                [(CHILD[0], Outcome::Forwarded), (CLIENT, Outcome::Cached), (GUEST, Outcome::Cached)]
+            {
+                assert_eq!(
+                    bench.outcome_for(client, name).await,
+                    (address.into(), outcome),
+                    "{name}, {client}"
+                );
+            }
+        }
+        let before = bench.received();
+        for name in ["printer", "nas.lan"] {
+            let expected = ("NXDOMAIN".into(), Outcome::Local);
+            assert_eq!(bench.outcome_for(CHILD[0], name).await, expected, "{name}");
+        }
+        assert_eq!(bench.received(), before, "queries for names that stay on this network");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn names_that_lead_elsewhere_are_asked_from_the_pool_of_the_policy() {
+        let bench = policy_pool_bench(|c| c.dns.record = vec![record("cloud.example", "dyn.example")]);
+        for (client, address) in [(CLIENT, "10.0.0.1"), (CHILD[0], "10.0.0.2"), (CHILD[1], "10.0.0.2")] {
+            for name in ["cloud.example", "www.google.com"] {
+                assert_eq!(bench.outcome_for(client, name).await.0, address, "{name} for {client}");
+                let proxied = bench.proxied(client, name).await.unwrap();
+                assert_eq!(proxied, [address.parse::<IpAddr>().unwrap()], "{name} for {client}, the proxy");
+            }
+        }
+        assert_eq!(bench.last_safe_name(), Some(SAFE_GOOGLE));
+        // Of another device without safe search, but with the same pool.
+        let expected = ("10.0.0.2".into(), Outcome::Cached);
+        assert_eq!(bench.outcome_for(GUEST, SAFE_GOOGLE).await, expected);
+        assert_eq!(bench.outcome_for(CLIENT, SAFE_GOOGLE).await, ("10.0.0.1".into(), Outcome::Forwarded));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_answer_of_another_pool_is_not_used() {
+        let bench = policy_pool_bench(|_| {});
+        bench.outcome_for(CLIENT, "example.com").await;
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        bench.router.set(Behavior::Refuse);
+        bench.main.set(Behavior::Refuse);
+        let failed = ("SERVFAIL".into(), Outcome::Failed);
+        assert_eq!(bench.outcome_for(CHILD[0], "example.com").await, failed);
+        assert_eq!(bench.proxied(CHILD[0], "example.com").await, Ok(Vec::new()), "the proxy");
+        assert_eq!(bench.outcome_for(CLIENT, "example.com").await, ("10.0.0.1".into(), Outcome::Stale));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_query_joins_only_one_to_the_same_pool() {
+        let bench = policy_pool_bench(|_| {});
+        bench.router.set(Behavior::Reply { after_ms: 10 });
+        let ask = |client: &'static str| bench.ask_from(client, "example.com", qtype::A);
+        let answers = tokio::join!(ask(CLIENT), ask(CHILD[0]), ask(CHILD[1]), ask(GUEST), ask(ADULT));
+        let (client, v4, v6, guest, adult) = answers;
+        let addresses =
+            [client, v4, v6, guest, adult].map(|answer| answer.unwrap().addresses()[0].to_string());
+        assert_eq!(addresses, ["10.0.0.1", "10.0.0.2", "10.0.0.2", "10.0.0.2", "10.0.0.1"]);
+        assert_eq!(bench.received(), (1, 1), "queries to each pool");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_is_remembered_for_its_pool_only() {
+        let bench = policy_pool_bench(|_| {});
+        bench.main.set(Behavior::Bogus);
+        assert_eq!(bench.outcome_for(CLIENT, "example.com").await.0, "SERVFAIL");
+        assert_eq!(bench.outcome_for(CHILD[0], "example.com").await.0, "10.0.0.2");
+        bench.router.set(Behavior::Bogus);
+        for client in [CHILD[0], CHILD[1], GUEST] {
+            assert_eq!(bench.outcome_for(client, "broken.com").await.0, "SERVFAIL", "{client}");
+        }
+        assert_eq!(bench.received(), (1, 2), "the pool of the child was asked once for broken.com");
+        bench.main.set(Behavior::Reply { after_ms: 1 });
+        assert_eq!(bench.outcome_for(CLIENT, "broken.com").await.0, "10.0.0.1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_asks_the_pool_of_the_answer() {
+        for stale_first in [false, true] {
+            let bench = policy_pool_bench(|c| c.dns.cache.stale_first = stale_first);
+            for _ in 0..5 {
+                bench.outcome_for(CHILD[0], "example.com").await;
+            }
+            // Popular and soon to expire, or expired a moment ago.
+            tokio::time::sleep(Duration::from_secs(if stale_first { 400 } else { 290 })).await;
+            assert_eq!(bench.outcome_for(CHILD[0], "example.com").await.0, "10.0.0.2");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(bench.received(), (0, 2), "queries, with stale_first = {stale_first}");
+            let refreshed = bench.ask_from(CHILD[1], "example.com", qtype::A).await.unwrap();
+            assert!(refreshed.ttl > 290, "TTL {} | expected: that of the refresh", refreshed.ttl);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_of_the_pool_of_a_policy_shortens_the_wait_for_it_alone() {
+        let bench = policy_pool_bench(|c| {
+            c.dns.record = vec![record("cloud.example", "dyn.example")];
+            // The pool may still have a fallback when names with this route fail.
+            c.dns.route = vec![RouteConfig {
+                domains: vec!["corp.example".into()],
+                pool: "router".into(),
+                fallback: Some("none".into()),
+            }];
+        });
+        let waited = async |client: &str, name: &str| {
+            let started = tokio::time::Instant::now();
+            let (_, outcome) = bench.outcome_for(client, name).await;
+            (outcome, started.elapsed())
+        };
+        for name in ["one.com", "two.com"] {
+            bench.outcome_for(CHILD[0], name).await;
+            bench.outcome_for(CLIENT, name).await;
+        }
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        bench.router.set(Behavior::Silent);
+        bench.main.set(Behavior::Reply { after_ms: 600 });
+        for name in ["a.corp.example", "first.com"] {
+            let (outcome, wait) = waited(CHILD[0], name).await;
+            assert!(
+                outcome == Outcome::Failed && wait > Duration::from_secs(1),
+                "{name}: {outcome:?} after {wait:?} | expected: failed after the whole timeout"
+            );
+        }
+        assert_eq!(waited(GUEST, "second.com").await, (Outcome::Failed, STALE_AFTER));
+        assert_eq!(waited(CHILD[0], "cloud.example").await, (Outcome::Failed, STALE_AFTER), "a record");
+        assert_eq!(waited(CHILD[0], "www.google.com").await, (Outcome::Failed, STALE_AFTER), "safe search");
+        assert_eq!(waited(CHILD[1], "one.com").await, (Outcome::Stale, Duration::ZERO));
+        let slow = Duration::from_millis(600);
+        assert_eq!(waited(CLIENT, "third.com").await, (Outcome::Forwarded, slow), "the first pool works");
+        assert_eq!(waited(CLIENT, "one.com").await, (Outcome::Stale, STALE_AFTER), "the first pool is slow");
+
+        bench.router.set(Behavior::Reply { after_ms: 1 });
+        waited(CHILD[0], "two.com").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        bench.router.set(Behavior::Reply { after_ms: 600 });
+        assert_eq!(waited(CHILD[0], "fourth.com").await, (Outcome::Forwarded, slow), "the outage is over");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_that_leads_elsewhere_fails_fast_in_a_known_outage() {
+        let bench = safe_search_bench(|c| {
+            c.dns.record =
+                vec![record("cloud.lan", "dyn.example"), record("fast.example", "nas.corp.example")];
+            c.dns.route = vec![RouteConfig {
+                domains: vec!["corp.example".into()],
+                pool: "router".into(),
+                fallback: Some("none".into()),
+            }];
+        });
+        silent_failure(&bench, "one.com").await;
+        assert_eq!(silent_failure(&bench, "cloud.lan").await, STALE_AFTER, "a record");
+        let started = tokio::time::Instant::now();
+        assert_eq!(bench.outcome_for(CHILD[0], "www.google.com").await.0, "SERVFAIL");
+        assert_eq!(started.elapsed(), STALE_AFTER, "safe search");
+        // The pool of the target counts, not that of the name.
+        bench.router.set(Behavior::Reply { after_ms: 600 });
+        assert_eq!(bench.address("fast.example").await, "10.0.0.2", "a record that leads to another pool");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_destination_of_a_policy_is_watched_once() {
+        let settings = |change: fn(&mut Config)| {
+            let bench = policy_pool_bench(change);
+            bench.resolver.settings.load_full()
+        };
+        let watched = |settings: &Settings| {
+            let mut pools: Vec<_> = settings.watches.iter().map(|((pool, _), _)| *pool).collect();
+            pools.sort_unstable();
+            pools
+        };
+        let two = settings(|_| {});
+        assert_eq!(watched(&two), [0, 1], "two policies share the second pool");
+        assert!(!two.policy_pools.contains_key("adults"), "the first pool needs no mention");
+        let many = settings(|c| {
+            c.policy.clear();
+            for n in 0..100 {
+                let domains = vec![format!("{n}.example")];
+                c.dns.route.push(RouteConfig { domains, pool: "main".into(), fallback: Some("none".into()) });
+            }
+        });
+        assert_eq!(watched(&many), [0, 0], "with and without the fallback");
+        assert!(many.policy_pools.is_empty());
+    }
+
+    /// A server for single zones refuses the question about the root, and that is
+    /// fine for a pool with a route, but not for one that has to resolve any name.
+    #[tokio::test(start_paused = true)]
+    async fn the_pool_of_a_policy_has_to_resolve_public_names() {
+        for (is_used, expected) in [(false, HealthState::Healthy), (true, HealthState::Open)] {
+            let bench = policy_pool_bench(|c| {
+                if !is_used {
+                    c.policy.iter_mut().for_each(|policy| policy.pool = None);
+                }
+                c.dns.route = vec![RouteConfig {
+                    domains: vec!["corp.example".into()],
+                    pool: "router".into(),
+                    fallback: None,
+                }];
+            });
+            bench.ask("a.corp.example", qtype::A).await;
+            bench.router.set(Behavior::Code { code: rcode::REFUSED, after_ms: 1 });
+            for _ in 0..5 {
+                bench.resolver.settings.load().upstreams.probe_for_test().await;
+            }
+            let status = bench.resolver.upstream_status();
+            assert_eq!(status[1].state, expected, "used by a policy: {is_used}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_proxy_gets_no_address_that_dns_keeps_from_its_client() {
         let bench = bench(|c| {
@@ -3320,9 +3696,11 @@ mod tests {
             bench.resolver.settings.store(Arc::new(Settings::new(&Config::default(), upstreams)));
             bench.resolver.flush_cache();
             let noted = old_reply.then(tokio::time::Instant::now);
-            *bench.resolver.outage.lock().unwrap() = noted;
+            let settings = bench.resolver.settings.load_full();
+            let outage = &settings.watch((0, Fallback::Pool)).unwrap().outage;
+            *outage.lock().unwrap() = noted;
             bench.finish(old).await;
-            let outage = *bench.resolver.outage.lock().unwrap();
+            let outage = *outage.lock().unwrap();
             assert_eq!(outage, noted, "after an old resolution with a reply: {old_reply}");
         }
     }
