@@ -4,7 +4,7 @@ import { get, listen, post, whileVisible } from '../api.ts';
 import { QueryChart } from '../chart.tsx';
 import { bytes, compact, duration, isLoopback, milliseconds, number, percent, queries } from '../format.ts';
 import { sourceTitle } from '../sources.tsx';
-import { usePolling } from '../store.ts';
+import { useClientNames, usePolling } from '../store.ts';
 import { Action, Badge, Card, Empty, Meter, PauseButtons } from '../ui.tsx';
 
 const RANGES: [minutes: number, label: string][] = [
@@ -49,17 +49,18 @@ export function Overview() {
     () => stats && <QueryChart buckets={stats.buckets} bucketSeconds={stats.bucket_seconds} />,
     [stats],
   );
+  const names = useClientNames();
   const rankings = useMemo(
     () =>
       stats && (
         <div class="columns">
           <Top title="Blocked domains" counts={stats.top_blocked} link="domain" color="blocked" />
           <Top title="Allowed domains" counts={stats.top_domains} link="domain" color="allowed" />
-          <Top title="Clients" counts={stats.top_clients} link="client" />
+          <Top title="Clients" counts={stats.top_clients} link="client" alsoKnown={names} />
           <Top title="What blocked" counts={stats.top_lists} nameOf={sourceTitle} color="blocked" />
         </div>
       ),
-    [stats],
+    [stats, names],
   );
   if (!status) return null;
   const { counters, memory } = status;
@@ -256,6 +257,8 @@ function Top(props: {
   counts: Count[];
   link?: 'domain' | 'client';
   nameOf?: (id: string) => string;
+  /** Names to show beside those of the entries. */
+  alsoKnown?: Map<string, string>;
   /** As in the chart. Without one, the counts have both kinds. */
   color?: 'allowed' | 'blocked';
 }) {
@@ -271,6 +274,9 @@ function Top(props: {
               {props.link ? (
                 <a href={`#queries/${props.link}=${encodeURIComponent(item.name)}`} title={item.name}>
                   {item.name}
+                  {props.alsoKnown?.has(item.name) && (
+                    <span class="muted"> {props.alsoKnown.get(item.name)}</span>
+                  )}
                 </a>
               ) : (
                 <span title={item.name}>{props.nameOf?.(item.name) ?? item.name}</span>

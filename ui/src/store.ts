@@ -1,7 +1,7 @@
 // The configuration being edited. Every page changes one shared draft, and the
 // save bar sends all changes together.
-import { useEffect, useRef, useState } from 'preact/hooks';
-import type { Applied, Config, ConfigDocument, ConfigIssue, RawConfig } from './api.gen.ts';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import type { Applied, Config, ConfigDocument, ConfigIssue, RawConfig, SeenDevice } from './api.gen.ts';
 import { ApiFailure, call, get, post, whileVisible } from './api.ts';
 
 /** Whether the path of an issue is that of a setting, or of a line or an entry inside it. */
@@ -373,4 +373,17 @@ export function usePolling<T>(
     [path, seconds, turn, changes],
   );
   return { data, reload: () => setTurn((n) => n + 1) };
+}
+
+/**
+ * What the network calls the addresses of clients now. Empty while the log
+ * keeps only their networks, whose addresses could be those of a device.
+ */
+export function useClientNames(): Map<string, string> {
+  const { data } = usePolling<SeenDevice[]>('/devices', 15);
+  const isAnonymized = useStore((s) => s.saved?.log.anonymize);
+  const named = isAnonymized ? [] : (data ?? []).filter((client) => client.name);
+  const text = JSON.stringify(named.map(({ address, name }) => [address, name]));
+  // The same map while no name changes, or each answer would render the page again.
+  return useMemo(() => new Map<string, string>(JSON.parse(text)), [text]);
 }

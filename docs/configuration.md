@@ -504,6 +504,37 @@ This blocks names, so some ways around it stay open:
 
 A device also goes on using an address that it looked up before, until the TTL of that answer ends.
 
+### Names of devices
+
+The panel shows the name of a client beside its address when your network knows one. Ampulex asks for it with a reverse
+lookup, and only over a route, so the address of a device never goes to a public server. Most routers
+know the names that devices gave them over DHCP. This asks a router at `192.168.1.1`; the [setup with port 53 of an OpenWrt
+router](#openwrt) has the same for dnsmasq:
+
+```toml
+[[dns.pool]]
+name = "router"
+upstreams = ["udp://192.168.1.1"]
+
+[[dns.route]]
+domains = ["lan", "168.192.in-addr.arpa"]
+pool = "router"
+fallback = "none"
+```
+
+If that gives no name, Ampulex asks the device itself with multicast DNS, in a packet to UDP port 5353 of its address
+alone. It does so only for private addresses on a network that this machine is attached to. Many printers, televisions
+and computers answer, and phones often do not.
+
+An own `[[dns.record]]` for the address comes first. The fallback of a route is not asked for these names. Ampulex asks
+only while a page that shows them is open, four addresses at a time, and again after the TTL of the answer, at least a
+minute. The lookups are not in the query log or the counters of queries.
+
+A device can claim any name. So a name is only shown, and never decides which policy or device applies. Names that are
+longer than 63 characters or not valid for a host are left out. `tv.lan` becomes `tv` if its domain is in
+`dns.local_names` and no other client would then have the same name. The log does not store names: the panel shows the one
+that the address has now, and none with `log.anonymize`.
+
 ### Rules
 
 `filter.rules` and lists take the same rules. A bare name in `filter.rules` includes its subdomains. Lines of a hosts

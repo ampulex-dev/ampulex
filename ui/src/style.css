@@ -704,6 +704,13 @@ td.domain {
   overflow-wrap: anywhere;
   min-width: 12rem;
 }
+td.client .muted {
+  display: inline-block;
+  max-width: 10rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
 td.domain .link {
   color: var(--text);
 }

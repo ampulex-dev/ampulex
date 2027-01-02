@@ -8,6 +8,7 @@ use crate::{
     journal::{Journal, unix_micros},
     lists::Lists,
     metrics::{self, Snapshot},
+    names::{self, Names},
     proxy::{self, Launcher, ProxyModule},
     services::{self, Services, Unbound},
 };
@@ -107,6 +108,7 @@ pub struct App {
     pub resolver: Arc<Resolver>,
     pub journal: Arc<Journal>,
     pub lists: Arc<Lists>,
+    names: Arc<Names>,
     proxy: Arc<ProxyModule>,
     pub auth: Arc<Auth>,
     panel: OnceLock<Arc<Panel<App>>>,
@@ -275,6 +277,7 @@ impl App {
             resolver,
             journal,
             lists: Arc::new(lists),
+            names: Arc::default(),
             proxy,
             auth: Arc::new(auth),
             panel: OnceLock::new(),
@@ -522,6 +525,7 @@ impl App {
         if is_new_resolver {
             let resources = resources(config, &trusted.authorities);
             self.resolver.configure(config, &resources).map_err(|e| ApiFailure::new(422, e))?;
+            self.names.forget();
         }
         let unbound_before = read(&self.unbound);
         let bound = self.bind(&mut services, config).await.map(|unbound| {
@@ -778,6 +782,27 @@ impl App {
         self.journal.flush();
         self.write_local_access(None);
         self.write_dns_address(None);
+    }
+
+    /// What to call these clients in the panel. The user's own record comes
+    /// first. Other names that are not known yet are there at a later call.
+    fn device_names(&self, clients: impl Iterator<Item = IpAddr>) -> HashMap<IpAddr, Box<str>> {
+        let mut recorded = HashMap::new();
+        let mut others = Vec::new();
+        for client in clients {
+            match self.resolver.recorded_name(client) {
+                Some(name) => drop(recorded.insert(client, name.as_str().into())),
+                None => others.push(client),
+            }
+        }
+        let resolver = self.resolver.clone();
+        let mut names = self.names.look(&others, move |client| {
+            let resolver = resolver.clone();
+            async move { names::find(resolver.reverse_lookup(client), resolver.ask_device(client)).await }
+        });
+        names.extend(recorded);
+        names::shorten(&mut names, &self.settings().dns.local_names);
+        names
     }
 
     fn limit_uses(&self, config: &Config) -> Vec<LimitUse> {
@@ -1060,16 +1085,17 @@ impl Backend for App {
         let filter = self.resolver.filter();
         let table = neighbors::table();
         let pauses: HashMap<_, _> = self.resolver.paused_devices().into_iter().collect();
-        let mut devices: Vec<_> = self
-            .journal
-            .seen()
-            .into_iter()
+        let mut seen = self.journal.seen();
+        seen.sort_by_key(|(_, seen)| std::cmp::Reverse(seen.last));
+        let names = self.device_names(seen.iter().map(|(ip, _)| *ip));
+        seen.into_iter()
             .map(|(ip, seen)| {
                 let mac = table.get(&ip).copied();
                 let who = filter.policy.identify(ip, mac);
                 let device = filter.policy.device_id(who);
                 SeenDevice {
                     address: ip.to_string(),
+                    name: names.get(&ip).map(|name| name.as_ref().into()),
                     mac: mac.map(format_mac),
                     device: device.map(str::to_owned),
                     paused_seconds: device.and_then(|id| pauses.get(id)).copied().unwrap_or(0),
@@ -1079,9 +1105,7 @@ impl Backend for App {
                     blocked: seen.blocked,
                 }
             })
-            .collect();
-        devices.sort_by_key(|d| std::cmp::Reverse(d.last_seen));
-        devices
+            .collect()
     }
 
     fn interfaces(&self) -> ApiResult<Vec<Interface>> {

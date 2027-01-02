@@ -88,3 +88,12 @@ export function moment(unixMs: number, now = Date.now()): string {
   if (date.toDateString() === new Date(now).toDateString()) return time;
   return `${DAY.format(date)}, ${time}`;
 }
+
+/** The name with which a reverse lookup asks about an address, as the daemon writes addresses. */
+export function reverseName(address: string): string {
+  if (!address.includes(':')) return `${address.split('.').reverse().join('.')}.in-addr.arpa`;
+  const [head = [], tail = []] = address.split('::').map((part) => part.split(':').filter(Boolean));
+  const zeros = Array(8 - head.length - tail.length).fill('0');
+  const digits = [...head, ...zeros, ...tail].map((group) => group.padStart(4, '0')).join('');
+  return `${[...digits].reverse().join('.')}.ip6.arpa`;
+}

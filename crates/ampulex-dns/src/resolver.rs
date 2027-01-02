@@ -4,6 +4,7 @@ use crate::{
     cache::{Cache, Generation, Key, Question, RETRY_WAITING_AFTER, Refresh, STALE_AFTER, STALE_TTL},
     health::mix,
     limiter::Limiter,
+    mdns,
     transport::{Resources, random},
     upstream::{Fallback, ResolveError, Upstreams},
     wire::{self, Age, Answer, LocalData, MAX_MESSAGE, Name, Query, TtlLimits, qtype, rcode},
@@ -1417,6 +1418,33 @@ impl Resolver {
         }
     }
 
+    /// The name of the user's own record for an address.
+    pub fn recorded_name(&self, address: IpAddr) -> Option<Name> {
+        self.settings.load().reverse.get(&canonical(address)).copied()
+    }
+
+    /// Asks the servers that a route names for the name of an address, and
+    /// returns it with its TTL. Without a route for it nobody is asked, and the
+    /// fallback of the route is not either, because it may be a public server.
+    /// Does not appear in the log, the counters or the cache.
+    pub async fn reverse_lookup(&self, address: IpAddr) -> (Option<Name>, u32) {
+        let settings = self.settings.load_full();
+        let query = Arc::new(Query::new(wire::reverse_name(address), qtype::PTR));
+        let Some((pool, _)) = settings.route(query.name.as_str()) else { return (None, 0) };
+        let client = self.client_hash(&settings, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let upstreams = &settings.upstreams;
+        match upstreams.resolve(pool, Fallback::Never, &query, client, settings.limits, false).await {
+            Ok(resolved) => (wire::pointer(&resolved.answer.message, &query.name), resolved.answer.ttl),
+            Err(_) => (None, 0),
+        }
+    }
+
+    /// Asks a device on a network of this machine for its own name.
+    pub async fn ask_device(&self, address: IpAddr) -> Option<(Name, u32)> {
+        let is_neighbor = mdns::is_neighbor(address, &self.on_link.load());
+        if is_neighbor { mdns::name_of(address).await } else { None }
+    }
+
     /// Finds what a name leads to, for a lookup of the server.
     async fn look_up(self: &Arc<Self>, settings: &Arc<Settings>, name: Name, block_ipv6: bool) -> Found {
         let name = match settings.lead(&name) {
@@ -2270,6 +2298,44 @@ mod tests {
             bench.ask(name, qtype).await;
             assert_eq!(bench.last_outcome(), Outcome::Forwarded, "{name}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn names_of_addresses_come_from_the_servers_of_a_route_only() {
+        // `tv.lan` in the form of the wire.
+        const NAME: Behavior = Behavior::Records(&[(qtype::PTR, b"\x02tv\x03lan\0")]);
+        let bench = bench(|c| {
+            c.dns.route = vec![RouteConfig {
+                domains: vec!["168.192.in-addr.arpa".into(), "d.f.ip6.arpa".into()],
+                pool: "router".into(),
+                fallback: Some("main".into()),
+            }];
+            c.dns.record = vec![record("nas.lan", "192.168.1.9"), record("*.apps.lan", "192.168.1.8")];
+        });
+        bench.main.set(NAME);
+        bench.router.set(NAME);
+        let look_up = async |address: &str| {
+            let (name, ttl) = bench.resolver.reverse_lookup(address.parse().unwrap()).await;
+            (name.map(|name| name.as_str().to_owned()), ttl)
+        };
+        for address in ["10.0.0.5", "172.16.0.5", "fe80::5", "127.0.0.1", "9.9.9.9", "2001:db8::5"] {
+            assert_eq!(look_up(address).await, (None, 0), "{address}, without a route");
+        }
+        assert_eq!(bench.router.received(), 0, "queries to the router without a route");
+        for address in ["192.168.1.5", "::ffff:192.168.1.5", "fd00::5"] {
+            assert_eq!(look_up(address).await, (Some("tv.lan".into()), 300), "{address}");
+        }
+        bench.router.set(Behavior::Refuse);
+        assert_eq!(look_up("192.168.1.5").await, (None, 0), "expected: no fallback");
+        bench.router.set(Behavior::Silent);
+        assert_eq!(look_up("192.168.1.5").await, (None, 0), "expected: no fallback");
+        assert_eq!(bench.main.received(), 0, "queries that left this network");
+        assert!(bench.observer.0.lock().unwrap().is_empty(), "lookups of the server in the log");
+
+        let recorded = |address: &str| bench.resolver.recorded_name(address.parse().unwrap());
+        assert_eq!(recorded("192.168.1.9").unwrap().as_str(), "nas.lan");
+        assert_eq!(recorded("::ffff:192.168.1.9").unwrap().as_str(), "nas.lan");
+        assert!(recorded("192.168.1.8").is_none(), "the parent of a wildcard is no name of its address");
     }
 
     #[tokio::test(start_paused = true)]

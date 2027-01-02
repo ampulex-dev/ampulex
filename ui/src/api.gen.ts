@@ -519,6 +519,8 @@ export interface SeenDevice {
   last_seen: number;
   level: Level;
   mac?: string | null;
+  /** What the network or a `[[dns.record]]` calls the address. A device can claim any name, so this only helps people to recognize it. */
+  name?: string | null;
   /** Seconds until blocking resumes for the configured device alone; 0 when it is not paused. */
   paused_seconds?: number;
   queries: number;

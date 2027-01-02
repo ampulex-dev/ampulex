@@ -108,6 +108,9 @@ async function choose(select: HTMLElement, value: string) {
   await act(() => void select.dispatchEvent(new Event('change', { bubbles: true })));
 }
 
+/** A client as the daemon reports it. */
+const client = (address: string, name?: string) => ({ address, name, last_seen: 1, queries: 1, blocked: 0 });
+
 /** What the settings page asks for besides the configuration. */
 function emptySettings() {
   page.daemon.on('GET /status', never);
@@ -1693,6 +1696,69 @@ test('a panel opened while the daemon is down keeps trying', async () => {
   expect(asked).toBe(4);
 });
 
+describe('names that the network knows', () => {
+  const showClients = async (...clients: unknown[]) => {
+    page.daemon.on('GET /devices', () => clients);
+    await show(page, <Devices key={clients.length} capabilities={{} as Capabilities} />);
+    return page.root.textContent ?? '';
+  };
+
+  test('are beside the address and fill in a new device', async () => {
+    expect(await showClients(client('10.0.0.7', 'tv'))).toContain('10.0.0.7 tv');
+    await click(button(page.root, 'Configure'));
+    expect(store.value('device.0')).toMatchObject({ id: 'tv', name: 'tv', match: ['10.0.0.7'] });
+  });
+
+  test('without any, the page says which route is missing', async () => {
+    const route = (...domains: string[]) => {
+      const dns = { ...config().dns, route: [{ domains, pool: 'main' }] };
+      store.draft = store.saved = { ...config(), dns } as Config;
+    };
+    const hint = 'Your router may know the names';
+    const text = await showClients(client('127.0.0.1'), client('192.168.1.7'));
+    expect(text).toContain(hint);
+    expect(text).toContain('168.192.in-addr.arpa');
+    expect(await showClients(client('fd12:3456:789a::7'))).toContain(' a.9.8.7.6.5.4.3.2.1.d.f.ip6.arpa');
+    expect(await showClients(client('192.168.1.7', 'tv'), client('10.0.0.1'), client('::1'))).not.toContain(
+      hint,
+    );
+    expect(await showClients(client('127.0.0.1'))).not.toContain(hint);
+    expect(await showClients()).not.toContain(hint);
+    // Another network has a route, and then this one.
+    route('lan', '10.in-addr.arpa');
+    expect(await showClients(client('127.0.0.1'), client('192.168.1.7'))).toContain(hint);
+    route('168.192.IN-ADDR.arpa.');
+    expect(await showClients(client('192.168.1.7'))).not.toContain(hint);
+  });
+
+  test('are in the log beside an address that is not hidden', async () => {
+    let clients = [client('10.0.0.2')];
+    page.daemon.on('GET /devices', () => clients);
+    page.daemon.on('GET /queries', () => ({
+      entries: [entry(3), entry(2, { device: 'Phone' }), entry(1, { client: '10.0.1.0' })],
+    }));
+    await show(page, <Queries />);
+    await settle(200);
+    const cells = () => [...page.root.querySelectorAll('td.client')].map((cell) => cell.textContent);
+    expect(cells()).toEqual(['10.0.0.2', 'Phone', '10.0.1.0']);
+    // The router has answered when the page looks again.
+    clients = [client('10.0.0.2', 'tv'), client('10.0.1.0', 'nas')];
+    await settle(15_000);
+    expect(cells()).toEqual(['10.0.0.2 tv', 'Phone', '10.0.1.0']);
+    await click(find(page.root, 'td.domain button'));
+    expect(page.root.querySelector('tr.details')?.textContent).toContain('10.0.0.2, now called tv');
+  });
+
+  test('are not looked at while the log is anonymized', async () => {
+    store.draft = store.saved = { ...config(), log: { exclude: [], anonymize: true } } as unknown as Config;
+    page.daemon.on('GET /devices', () => [client('10.0.0.2', 'tv')]);
+    page.daemon.on('GET /queries', () => ({ entries: [entry(1)] }));
+    await show(page, <Queries />);
+    await settle(200);
+    expect(page.root.querySelector('td.client')?.textContent).toBe('10.0.0.2');
+  });
+});
+
 describe('the query log', () => {
   /** The page with a log that holds `entries`. */
   async function showLog(...entries: QueryEntry[]) {
@@ -2195,12 +2261,13 @@ describe('work that is not needed', () => {
       filter: { ...config().filter, list: [{ id: 'ads', name: 'All ads' }] },
     } as Config;
     const count = (name: string) => [{ name, count: 1 }];
+    page.daemon.on('GET /devices', () => [client('10.0.0.2', 'desk')]);
     page.daemon.on('GET /stats', () => ({
       bucket_seconds: 60,
       buckets: [],
       top_blocked: count('ads.example'),
       top_domains: count('good.example'),
-      top_clients: count('TV'),
+      top_clients: [...count('TV'), ...count('10.0.0.2')],
       top_lists: [...count('ads'), ...count('custom')],
     }));
     await show(page, <Overview />);
@@ -2213,6 +2280,7 @@ describe('work that is not needed', () => {
       ['ads.example', 'blocked'],
       ['good.example', 'allowed'],
       ['TV', ''],
+      ['10.0.0.2 desk', ''],
       ['All ads', 'blocked'],
       ['Your rules', 'blocked'],
     ]);

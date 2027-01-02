@@ -8,6 +8,7 @@ mod fetch;
 mod journal;
 mod lists;
 mod metrics;
+mod names;
 #[cfg(feature = "proxy")]
 mod proxy;
 #[cfg(not(feature = "proxy"))]

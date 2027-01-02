@@ -6,6 +6,7 @@ mod health;
 #[cfg(feature = "https")]
 mod https;
 mod limiter;
+mod mdns;
 pub mod resolver;
 pub mod server;
 pub mod transport;
