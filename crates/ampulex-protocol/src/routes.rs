@@ -79,7 +79,8 @@ routes! {
     Check Post "/check" private ("CheckRequest") -> ("CheckResult") [] "Explain what happens to a domain";
     Devices Get "/devices" private ("") -> ("SeenDevice[]") [] "Clients seen recently";
     Interfaces Get "/interfaces" private ("") -> ("Interface[]") [] "Network interfaces that listeners can use";
-    Pause Post "/pause" private ("PauseRequest") -> ("Empty") [] "Pause or resume blocking";
+    Pauses Get "/pause" private ("") -> ("Pauses") [] "How long blocking is still paused";
+    Pause Post "/pause" private ("PauseRequest") -> ("Empty") [] "Pause or resume blocking, for the network or one device";
     FlushCache Post "/cache/flush" private ("") -> ("Empty") [] "Empty the DNS cache";
     Proxy Get "/proxy" private ("") -> ("ProxyStatus") [] "Proxy process, CA and passthrough pairs";
     ProxyCa Get "/proxy/ca" private ("") -> ("") [] "Root certificate in PEM format";

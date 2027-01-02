@@ -146,6 +146,13 @@ export interface DeviceConfig {
   policy: string;
 }
 
+export interface DevicePause {
+  /** Id of the configured device. */
+  device: string;
+  /** Seconds until blocking resumes for it. */
+  seconds: number;
+}
+
 export interface DnsConfig {
   /** Client networks that get answers: `private`, `onlink`, `any` or a CIDR. */
   allow: string[];
@@ -354,7 +361,17 @@ export interface PasswordRequest {
 }
 
 export interface PauseRequest {
+  /** Id of a configured device. Without it, this is for the whole network. */
+  device?: string | null;
   /** 0 resumes blocking now. */
+  seconds: number;
+}
+
+/** Where blocking is paused now. */
+export interface Pauses {
+  /** Devices with a pause of their own, seen or not. */
+  devices: DevicePause[];
+  /** Seconds until blocking resumes for the network; 0 when not paused. */
   seconds: number;
 }
 
@@ -462,7 +479,7 @@ export interface RawConfig {
 
 /** Why a domain was blocked or allowed, or a connection not inspected. */
 export interface Reason {
-  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection that the device ended, perhaps because of our certificate, and `proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon. */
+  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, `pause:device` while blocking is paused for the device, `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection that the device ended, perhaps because of our certificate, and `proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon. */
   lists: string[];
   rule: string;
 }
@@ -493,6 +510,8 @@ export interface SeenDevice {
   last_seen: number;
   level: Level;
   mac?: string | null;
+  /** Seconds until blocking resumes for the configured device alone; 0 when it is not paused. */
+  paused_seconds?: number;
   queries: number;
 }
 

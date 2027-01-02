@@ -719,6 +719,31 @@ test('the further settings of a policy are open when one is set', async () => {
   expect(further.map((details) => details.open)).toEqual([false, true]);
 });
 
+test('a device is paused and resumed, also one that was never seen', async () => {
+  page.daemon.empty('/devices');
+  const device = [{ id: 'tv', name: 'TV', match: ['10.0.0.9'], policy: 'default', level: null }];
+  store.draft = store.saved = { ...config(), device } as unknown as Config;
+  const sent: unknown[] = [];
+  let seconds = 0;
+  page.daemon.on('GET /pause', () => ({ seconds: 0, devices: seconds ? [{ device: 'tv', seconds }] : [] }));
+  page.daemon.on('POST /pause', (body) => {
+    sent.push(body);
+    seconds = (body as { seconds: number }).seconds;
+    return {};
+  });
+  await show(page, <Devices capabilities={{} as never} />);
+  await click(button(page.root, '5 min'));
+  await settle();
+  expect(find(page.root, 'summary').textContent).toContain('Paused for 5 min');
+  await click(button(page.root, 'Resume blocking'));
+  await settle();
+  expect(find(page.root, 'summary').textContent).not.toContain('Paused');
+  expect(sent).toEqual([300, 0].map((seconds) => ({ seconds, device: 'tv' })));
+  // The daemon does not know a device that is not saved.
+  await act(() => store.set('device.0.id', 'television'));
+  expect(page.root.textContent).not.toContain('Pause for');
+});
+
 test('a device says what its level still needs', async () => {
   page.daemon.empty('/devices');
   const device = [{ id: 'tv', name: 'TV', match: ['10.0.0.9'], policy: 'default', level: 'inspect' }];

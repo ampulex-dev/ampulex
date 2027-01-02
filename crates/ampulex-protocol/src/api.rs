@@ -181,6 +181,7 @@ api_types! {
     pub struct Reason {
         /// List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,
         /// `dns.rebind_protection` for that setting, whose `rule` is the address,
+        /// `pause:device` while blocking is paused for the device,
         /// `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection
         /// that the device ended, perhaps because of our certificate, and
         /// `proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon.
@@ -280,6 +281,10 @@ api_types! {
         pub last_seen: u64,
         pub queries: u64,
         pub blocked: u64,
+        /// Seconds until blocking resumes for the configured device alone; 0
+        /// when it is not paused.
+        #[serde(default)]
+        pub paused_seconds: u64,
     }
 
     pub struct Interface {
@@ -291,6 +296,24 @@ api_types! {
 
     pub struct PauseRequest {
         /// 0 resumes blocking now.
+        pub seconds: u64,
+        /// Id of a configured device. Without it, this is for the whole network.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub device: Option<String>,
+    }
+
+    /// Where blocking is paused now.
+    pub struct Pauses {
+        /// Seconds until blocking resumes for the network; 0 when not paused.
+        pub seconds: u64,
+        /// Devices with a pause of their own, seen or not.
+        pub devices: Vec<DevicePause>,
+    }
+
+    pub struct DevicePause {
+        /// Id of the configured device.
+        pub device: String,
+        /// Seconds until blocking resumes for it.
         pub seconds: u64,
     }
 

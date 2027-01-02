@@ -126,6 +126,16 @@ export function Action(props: {
   );
 }
 
+/** How long blocking can be paused, for the network or a device. */
+export const PauseButtons = ({ pause }: { pause: (seconds: number) => () => Promise<unknown> }) => (
+  <>
+    <span class="muted">Pause for</span>
+    <Action run={pause(300)}>5 min</Action>
+    <Action run={pause(1800)}>30 min</Action>
+    <Action run={pause(7200)}>2 h</Action>
+  </>
+);
+
 /** Copies a text, where the browser lets a page do that: not without encryption. */
 export function Copy({ text }: { text: string }) {
   const [copied, setCopied] = useState('');

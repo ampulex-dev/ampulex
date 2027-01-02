@@ -307,6 +307,35 @@ fn resolves_blocks_explains_and_pauses() {
 }
 
 #[test]
+fn pauses_blocking_for_one_device() {
+    let upstream = FakeUpstream::start();
+    let device = |id: &str, address: &str| format!("[[device]]\nid = \"{id}\"\nmatch = [\"{address}\"]\n");
+    let daemon =
+        Daemon::start(&upstream, &(device("laptop", "127.0.0.1") + &device("tablet", "192.168.1.40")));
+    let pause = |device: &str, seconds: u64| {
+        daemon.api("POST", "/pause", Some(&json!({ "seconds": seconds, "device": device })))
+    };
+    assert_eq!(pause("tablet", 60).status, 200, "a device that was never seen");
+    assert_eq!(daemon.resolve("ads.example"), "0.0.0.0");
+    assert_eq!(pause("laptop", 60).status, 200);
+    assert_eq!(daemon.resolve("ads.example"), "192.0.2.1");
+    let entry = &daemon.api("GET", "/queries", None).json()["entries"][0];
+    assert_eq!(entry["reason"]["lists"], json!(["pause:device"]));
+    assert_eq!(daemon.api("GET", "/status", None).json()["blocking"], true, "the network goes on");
+    let pauses = daemon.api("GET", "/pause", None).json();
+    let ids: Vec<_> = pauses["devices"].as_array().unwrap().iter().map(|d| &d["device"]).collect();
+    assert_eq!((&pauses["seconds"], ids), (&json!(0), vec![&json!("laptop"), &json!("tablet")]));
+    let seen = daemon.api("GET", "/devices", None).json()[0]["paused_seconds"].as_u64();
+    assert!(seen.is_some_and(|left| (1..=60).contains(&left)), "left: {seen:?} | expected: 1 to 60");
+
+    let refused = pause("phone", 60);
+    let error = refused.json()["error"].as_str().unwrap_or_default().to_owned();
+    assert!(refused.status == 404 && error.contains("\"phone\""), "{}: {error}", refused.status);
+    assert_eq!(pause("laptop", 0).status, 200);
+    assert_eq!(daemon.resolve("ads.example"), "0.0.0.0");
+}
+
+#[test]
 fn a_health_check_is_not_a_query() {
     let upstream = FakeUpstream::start();
     let daemon = Daemon::start(&upstream, "");

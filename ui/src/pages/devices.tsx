@@ -1,10 +1,11 @@
-import type { DeviceConfig, Level, PolicyConfig, SeenDevice } from '../api.gen.ts';
+import type { DeviceConfig, Level, Pauses, PolicyConfig, SeenDevice } from '../api.gen.ts';
+import { post } from '../api.ts';
 import type { PageProps } from '../app.tsx';
 import { Lines, Select, Text } from '../fields.tsx';
-import { percent, queries } from '../format.ts';
+import { duration, percent, queries } from '../format.ts';
 import { useAdding } from '../lead.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
-import { Ago, Card, Details, Empty } from '../ui.tsx';
+import { Action, Ago, Badge, Card, Details, Empty, PauseButtons } from '../ui.tsx';
 import { DEFAULT_POLICY, uniqueId } from './filters.tsx';
 
 export const LEVELS: [Level, string][] = [
@@ -27,6 +28,8 @@ function addDevice(matches: string[], name: string) {
 export function Devices({ capabilities }: PageProps) {
   const count = useStore((s) => s.value<DeviceConfig[]>('device').length);
   const { data } = usePolling<SeenDevice[]>('/devices', 5);
+  // It also has the devices that were not seen yet.
+  const { data: pauses, reload } = usePolling<Pauses>('/pause', 5);
   const [list, adding] = useAdding<HTMLUListElement>(count);
   const add = (matches: string[], name: string) => adding(() => addDevice(matches, name));
   return (
@@ -43,7 +46,14 @@ export function Devices({ capabilities }: PageProps) {
         {count === 0 && <Empty>No devices configured. Every client uses the default policy.</Empty>}
         <ul class="items" ref={list}>
           {Array.from({ length: count }, (_, index) => (
-            <Device key={index} index={index} seen={data} proxy={capabilities.proxy} />
+            <Device
+              key={index}
+              index={index}
+              seen={data}
+              proxy={capabilities.proxy}
+              pauses={pauses}
+              reloadPauses={reload}
+            />
           ))}
         </ul>
       </Card>
@@ -52,15 +62,29 @@ export function Devices({ capabilities }: PageProps) {
   );
 }
 
+/** Seconds until blocking resumes for a device; 0 when it is not paused. */
+const pausedFor = (pauses: Pauses | null, id: string) =>
+  pauses?.devices.find((pause) => pause.device === id)?.seconds ?? 0;
+
 /** One line about a device, which follows its name as it is typed. */
-function DeviceSummary({ index, seen }: { index: number; seen: SeenDevice[] | null }) {
+function DeviceSummary({
+  index,
+  seen,
+  pauses,
+}: {
+  index: number;
+  seen: SeenDevice[] | null;
+  pauses: Pauses | null;
+}) {
   const device = useStore((s) => s.value<DeviceConfig | undefined>(`device.${index}`));
   if (!device) return null;
   const last = seen?.find((d) => d.device === device.id);
+  const paused = pausedFor(pauses, device.id);
   return (
     <summary>
       <span class="grow">
         <strong>{device.name || device.id}</strong>
+        {paused > 0 && <Badge kind="warning">Paused for {duration(paused)}</Badge>}
         <span class="help">
           Policy {device.policy}
           {device.level &&
@@ -99,20 +123,45 @@ function LevelHelp({ path }: { path: string }) {
   return isRedirected ? null : <>The device has to use the proxy.</>;
 }
 
-function Device({ index, seen, proxy }: { index: number; seen: SeenDevice[] | null; proxy: boolean }) {
+/** Pauses blocking for a device that the daemon knows, so not for one that is not saved yet. */
+function DevicePause({ id, pauses, reload }: { id: string; pauses: Pauses | null; reload: () => void }) {
+  const isSaved = useStore((s) => s.saved?.device.some((d) => d.id === id) ?? false);
+  if (!isSaved) return null;
+  const pause = (seconds: number) => async () => {
+    await post('/pause', { seconds, device: id });
+    reload();
+  };
+  return pausedFor(pauses, id) > 0 ? (
+    <Action run={pause(0)}>Resume blocking</Action>
+  ) : (
+    <PauseButtons pause={pause} />
+  );
+}
+
+function Device({
+  index,
+  seen,
+  proxy,
+  pauses,
+  reloadPauses,
+}: {
+  index: number;
+  seen: SeenDevice[] | null;
+  proxy: boolean;
+  pauses: Pauses | null;
+  reloadPauses: () => void;
+}) {
   const names = useStoreCopy((s) => [
     ...new Set([DEFAULT_POLICY, ...s.value<PolicyConfig[]>('policy').map((p) => p.name)]),
   ]);
   const path = `device.${index}`;
   // The log has the name that was saved.
-  const name = useStore((s) => {
-    const id = s.value<string>(`${path}.id`);
-    return s.saved?.device.find((d) => d.id === id)?.name || id;
-  });
+  const id = useStore((s) => s.value<string>(`${path}.id`));
+  const name = useStore((s) => s.saved?.device.find((d) => d.id === id)?.name || id);
   return (
     <li>
       <Details open={store.value<string[] | undefined>(`${path}.match`)?.length === 0}>
-        <DeviceSummary index={index} seen={seen} />
+        <DeviceSummary index={index} seen={seen} pauses={pauses} />
         <div class="grid">
           <Text path={`${path}.name`} label="Name" />
           <Select path={`${path}.policy`} label="Policy" options={names.map((n) => [n, n])} />
@@ -129,6 +178,9 @@ function Device({ index, seen, proxy }: { index: number; seen: SeenDevice[] | nu
         </div>
         <div class="halves">
           <Lines path={`${path}.match`} label="Addresses" placeholder={'192.168.1.20\naa:bb:cc:dd:ee:ff'} />
+        </div>
+        <div class="actions">
+          <DevicePause id={id} pauses={pauses} reload={reloadPauses} />
         </div>
         <div class="actions">
           <a class="button" href={`#queries/client=${encodeURIComponent(name)}`}>

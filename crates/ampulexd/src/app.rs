@@ -23,6 +23,7 @@ use ampulex_protocol::{
     paths::{DNS_ADDRESS, LOCAL_ACCESS, program_data},
 };
 use std::{
+    collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -1025,6 +1026,7 @@ impl Backend for App {
     fn devices(&self) -> Vec<SeenDevice> {
         let filter = self.resolver.filter();
         let table = neighbors::table();
+        let pauses: HashMap<_, _> = self.resolver.paused_devices().into_iter().collect();
         let mut devices: Vec<_> = self
             .journal
             .seen()
@@ -1032,10 +1034,12 @@ impl Backend for App {
             .map(|(ip, seen)| {
                 let mac = table.get(&ip).copied();
                 let who = filter.policy.identify(ip, mac);
+                let device = filter.policy.device_id(who);
                 SeenDevice {
                     address: ip.to_string(),
                     mac: mac.map(format_mac),
-                    device: filter.policy.device_id(who).map(str::to_owned),
+                    device: device.map(str::to_owned),
+                    paused_seconds: device.and_then(|id| pauses.get(id)).copied().unwrap_or(0),
                     level: who.level,
                     last_seen: seen.last,
                     queries: seen.queries,
@@ -1066,8 +1070,25 @@ impl Backend for App {
         Ok(found)
     }
 
-    fn pause(&self, seconds: u64) {
-        self.resolver.pause(seconds);
+    fn pauses(&self) -> Pauses {
+        let devices = self.resolver.paused_devices().into_iter();
+        Pauses {
+            seconds: self.resolver.paused_seconds(),
+            devices: devices.map(|(device, seconds)| DevicePause { device, seconds }).collect(),
+        }
+    }
+
+    fn pause(&self, PauseRequest { seconds, device }: PauseRequest) -> ApiResult<()> {
+        let Some(id) = device else {
+            self.resolver.pause(seconds);
+            return Ok(());
+        };
+        if self.resolver.pause_device(&id, seconds) {
+            Ok(())
+        } else {
+            let error = format!("no such device: {id:?} | expected: the id of a configured device");
+            Err(ApiFailure::new(404, error))
+        }
     }
 
     fn flush_cache(&self) {

@@ -6,6 +6,7 @@ const SETTINGS: Record<string, string> = {
   custom: 'your rules',
   'dns.rebind_protection': 'the protection against DNS rebinding',
   'proxy.url_rules': 'the URL rules of your lists',
+  'pause:device': 'a pause for the device',
 };
 
 /** The name of a list by its id, or words for what is not a list. */
@@ -24,11 +25,12 @@ export function sourceTitle(id: string, lists = currentLists()): string {
   return isList ? name : name.charAt(0).toUpperCase() + name.slice(1);
 }
 
+/** Sources that say in place of a rule what happened. */
+const EVENTS = ['proxy.refused_certificate', 'proxy.client_certificate', 'pause:device'];
+
 /** The rule that decided and where it is from. */
 export function Why({ reason: { rule, lists } }: { reason: Reason }) {
-  // These two say what happened, and no rule did it.
-  if (lists.includes('proxy.refused_certificate') || lists.includes('proxy.client_certificate'))
-    return <>{rule}</>;
+  if (lists.some((id) => EVENTS.includes(id))) return <>{rule}</>;
   return (
     <>
       <code>{rule}</code> from {lists.map((id) => sourceName(id, currentLists())).join(', ')}
