@@ -1396,6 +1396,8 @@ fn a_second_instance_follows_the_first_and_works_without_it() {
     fs::write(second.directory.join("ampulex.toml"), text).unwrap();
     assert_eq!(second.api("POST", "/config/reload", None).status, 200);
     second.wait("the correction", |d| d.resolve("later.example") == "0.0.0.0");
+    // DNS uses it a moment before the file has it.
+    second.wait("the correction in the file", |d| d.config_text().contains("||later.example^"));
 
     // The second one starts and works while the first one is away.
     first.kill();
