@@ -45,6 +45,9 @@ fn local_v6() -> String {
 pub struct Plan {
     pub interfaces: Vec<String>,
     pub port: u16,
+    /// The machine of the paired proxy, as in [`DeviceRule::matches`]. What it
+    /// sends has been filtered, and it could not trust certificates from here.
+    pub other_proxy: Option<String>,
     pub rules: Vec<DeviceRule>,
     pub others: bool,
     /// Networks of this machine's interfaces that have public addresses, such
@@ -114,6 +117,9 @@ pub fn script(plan: &Plan) -> Result<String, String> {
         let _ = writeln!(attached, "    {} return", address_match("daddr", network));
     }
     let mut devices = String::new();
+    if let Some(other) = &plan.other_proxy {
+        let _ = writeln!(devices, "    {} return", condition(other)?);
+    }
     for rule in &plan.rules {
         let action = if rule.redirect { "goto redirected" } else { "return" };
         let _ = writeln!(devices, "    {} {action}", condition(&rule.matches)?);
@@ -280,6 +286,7 @@ mod tests {
         Plan {
             interfaces: vec!["br-lan".into()],
             port: 8082,
+            other_proxy: Some("aa:bb:cc:00:11:33".into()),
             rules: vec![rule("192.168.1.5", true), rule("AA:BB:CC:00:11:22", false), rule("fd00::/64", true)],
             others: false,
             attached: vec!["203.0.113.0/24".into(), "2001:db8:0:1::/64".into()],
@@ -300,6 +307,18 @@ mod tests {
             "active { \"br-lan\" }",
         ] {
             assert!(script.contains(expected), "expected: {expected} | received:\n{script}");
+        }
+    }
+
+    #[test]
+    fn the_other_proxy_is_left_alone_before_any_device() {
+        let all = vec![DeviceRule { matches: "0.0.0.0/0".into(), redirect: true }];
+        let script = script(&Plan { rules: all, ..plan() }).unwrap();
+        for (chain, action) in [("chain connections", "redirected"), ("chain quic", "rejected")] {
+            let rules = script.split(chain).nth(1).unwrap();
+            let expected =
+                format!("ether saddr aa:bb:cc:00:11:33 return\n    ip saddr 0.0.0.0/0 goto {action}\n");
+            assert!(rules.contains(&expected), "{chain} | expected: {expected} | received:\n{rules}");
         }
     }
 

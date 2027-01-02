@@ -131,6 +131,9 @@ and QUIC to them is not rejected: your firewall rules between networks keep work
 change. An explicit proxy, too, connects to such addresses only in the client's own network. That is judged by addresses:
 a device that reaches the proxy by IPv4 cannot reach a public IPv6 address of the local network through it.
 
+The machine of a [paired instance](configuration.md#two-instances) is not redirected either while its proxy runs, whatever the
+level of its device: what it sends has been filtered already.
+
 A public network behind another router is not attached to this one, so it counts as the internet.
 
 A connection that the daemon does not decide on within 10 seconds is closed.
