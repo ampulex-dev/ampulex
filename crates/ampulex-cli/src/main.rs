@@ -167,7 +167,7 @@ fn empty_optional(path: &str) -> Option<Value> {
         ["dns", "pool" | "route", _, "fallback"] | ["device", _, "level"] | ["filter", "list", _, "name"] => {
             Some(json!(""))
         }
-        ["policy", _, "block_mode" | "log_queries"] => Some(json!("")),
+        ["policy", _, "block_mode" | "log_queries" | "youtube"] => Some(json!("")),
         ["policy", _, "block_ipv6" | "block_private_relay"] => Some(json!(false)),
         ["dns", "pool", _, "upstreams", _, "addresses"] | ["policy", _, "lists"] => Some(json!([])),
         _ => None,
@@ -355,6 +355,7 @@ mod tests {
             ("policy.0.block_private_relay", "false", json!(false)),
             ("policy.0.log_queries", "off", json!("off")),
             ("policy.0.lists", "[\"ads\"]", json!(["ads"])),
+            ("policy.0.youtube", "moderate", json!("moderate")),
             ("dns.pool.0.upstreams.0.addresses", "[\"10.0.0.1\"]", json!(["10.0.0.1"])),
         ] {
             let mut config = serde_json::to_value(&unset_config).unwrap();

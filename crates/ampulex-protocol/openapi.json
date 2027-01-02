@@ -268,6 +268,13 @@
                 "type": "null"
               }
             ]
+          },
+          "safe_name": {
+            "description": "The name whose addresses the client gets instead, because of safe search.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1600,6 +1607,23 @@
             "$ref": "#/components/schemas/RefusedCertificate",
             "default": "pass",
             "description": "What happens to a host once an inspected device refuses the certificate for it."
+          },
+          "safe_search": {
+            "default": false,
+            "description": "Search engines answer with filtered results, if they offer a host name for that.",
+            "type": "boolean"
+          },
+          "youtube": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/YoutubeMode",
+                "description": "The restricted mode of YouTube. Without this setting, YouTube is unchanged."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object"
@@ -1931,7 +1955,7 @@
         "description": "Why a domain was blocked or allowed, or a connection not inspected.",
         "properties": {
           "lists": {
-            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address,\n`pause:device` while blocking is paused for the device,\n`proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection\nthat the device ended, perhaps because of our certificate, and\n`proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon.",
+            "description": "List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,\n`dns.rebind_protection` for that setting, whose `rule` is the address,\n`pause:device` while blocking is paused for the device,\n`policy.safe_search` for an answer with the addresses of the name in `rule`,\n`proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection\nthat the device ended, perhaps because of our certificate, and\n`proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon.",
             "items": {
               "type": "string"
             },
@@ -2403,6 +2427,13 @@
           "latency_us"
         ],
         "type": "object"
+      },
+      "YoutubeMode": {
+        "enum": [
+          "strict",
+          "moderate"
+        ],
+        "type": "string"
       }
     },
     "securitySchemes": {

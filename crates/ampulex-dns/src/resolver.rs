@@ -9,7 +9,7 @@ use crate::{
     wire::{self, Age, Answer, LocalData, MAX_MESSAGE, Name, Query, TtlLimits, qtype, rcode},
 };
 use ampulex_platform::lock;
-use ampulex_policy::{Client, DomainRules, PolicyEngine, Verdict};
+use ampulex_policy::{Choices, Client, DomainRules, PolicyEngine, Verdict};
 use ampulex_protocol::{
     api::Outcome,
     config::{BlockMode, Config, Level, NO_FALLBACK},
@@ -219,6 +219,18 @@ impl Settings {
         Ok(&ALIAS_LOOP)
     }
 
+    /// Where the addresses of a name come from: a local record, or the name to
+    /// ask an upstream for.
+    fn lead<'a>(&'a self, name: &'a Name) -> Result<&'a LocalRecord, &'a Name> {
+        self.record(name.as_str()).map_or(Err(name), |record| self.follow(record))
+    }
+
+    /// The name whose addresses a client with these `choices` gets instead,
+    /// because of safe search. An own record comes first.
+    fn safe_name(&self, choices: Choices, name: &str) -> Option<&'static str> {
+        choices.safe_name(name).filter(|_| self.record(name).is_none())
+    }
+
     fn route(&self, name: &str) -> Option<(usize, Fallback)> {
         if self.routes.is_empty() {
             return None;
@@ -280,7 +292,8 @@ struct Landed {
 /// How a stored answer goes to one client.
 struct Delivery<'a> {
     verdict: Verdict,
-    /// The answer belongs to this local record and gets its name.
+    /// The answer is for another name, where a record or safe search leads, and
+    /// gets the name of the question.
     alias: bool,
     code: u8,
     has_cname: bool,
@@ -410,7 +423,7 @@ pub struct Pending {
     /// Taken when somebody waits for it.
     flight: Option<Flight>,
     stale: Option<Landed>,
-    /// The answer belongs to this local record and gets its name.
+    /// As in [`Delivery`].
     alias: bool,
     /// The reply is padded.
     padded: bool,
@@ -791,6 +804,12 @@ impl Resolver {
         if has_record { Verdict::Default } else { self.decide(filter, who, host.as_bytes()) }
     }
 
+    /// The name whose addresses a client gets for `host`, because of safe search.
+    /// Blocking does not matter here: a blocked host has no address at all.
+    pub fn safe_name(&self, filter: &Filter, who: Client, host: &str) -> Option<&'static str> {
+        self.settings.load().safe_name(filter.policy.choices(who), host)
+    }
+
     /// Counts one unit of work against the rate limit of a client. `false`
     /// means that none is left, which counts as a refused query.
     fn within_rate(&self, settings: &Settings, client: IpAddr, now_ms: u64) -> bool {
@@ -936,6 +955,30 @@ impl Resolver {
             return Step::Reply;
         }
 
+        // After the rules, so that a blocked name stays blocked. Other types, such
+        // as MX, lead to no search page.
+        if matches!(query.qtype, qtype::A | qtype::AAAA | qtype::CNAME | qtype::HTTPS | qtype::SVCB)
+            && let Some(safe) = settings.safe_name(choices, name)
+            && let Ok(target) = safe.parse::<Name>()
+        {
+            verdict = verdict.with_safe_search(safe);
+            let (data, ttl) = match (query.qtype, settings.lead(&target)) {
+                (qtype::A | qtype::AAAA, Ok(record)) => (LocalData::Addresses(&record.addresses), record.ttl),
+                (qtype::A | qtype::AAAA, Err(target)) => {
+                    alias = Some(Query { name: *target, ..*query });
+                    (LocalData::Empty, 0)
+                }
+                (qtype::CNAME, _) => (LocalData::Name(&target), LOCAL_TTL),
+                // HTTPS and SVCB could lead past the safe name.
+                _ => (LocalData::Empty, LOCAL_TTL),
+            };
+            if alias.is_none() {
+                wire::write_local(out, request, query, rcode::NOERROR, data, ttl, limit);
+                self.report(filter, &asked, Outcome::Local, rcode::NOERROR, None, verdict, &query.name);
+                return Step::Reply;
+            }
+        }
+
         let resolved = alias.as_ref().unwrap_or(query);
         let question = Question::new(resolved);
         // What the deliveries from the cache have in common.
@@ -1001,7 +1044,7 @@ impl Resolver {
                 self.deliver(settings, filter, &asked, &delivery, out);
                 return Step::Reply;
             }
-            // The alias of a record exists, even if its target does not.
+            // A name that leads elsewhere exists, even if its target does not.
             let missing = if alias.is_some() { rcode::NOERROR } else { rcode::NXDOMAIN };
             let (outcome, code) =
                 if local { (Outcome::Local, missing) } else { (Outcome::Refused, rcode::SERVFAIL) };
@@ -1265,7 +1308,7 @@ impl Resolver {
     ) -> Option<(Verdict, Name)> {
         // A first-party name can be an alias of a tracker. An explicit
         // exception for the name itself covers its aliases too.
-        if has_cname && verdict == Verdict::Default {
+        if has_cname && verdict.is_undecided() {
             let blocked = wire::cname_targets(message).find_map(|target| {
                 let verdict = self.decide(filter, who, target.as_bytes());
                 verdict.is_blocked().then_some((verdict, target))
@@ -1281,7 +1324,7 @@ impl Resolver {
             servers
         });
         // Many names of one operation can share a server.
-        if verdict == Verdict::Default && code == rcode::NOERROR && filter.rules.has_address_rules() {
+        if verdict.is_undecided() && code == rcode::NOERROR && filter.rules.has_address_rules() {
             let mut blocked =
                 servers.iter().map(|&server| (server, self.decide_address(filter, who, server)));
             if let Some((server, verdict)) = blocked.find(|(_, verdict)| verdict.is_blocked()) {
@@ -1344,7 +1387,9 @@ impl Resolver {
             return Err((verdict, name.as_str().into()));
         }
         let settings = self.settings.load_full();
-        let answers = match self.look_up(&settings, name, filter.policy.choices(who).block_ipv6).await {
+        let choices = filter.policy.choices(who);
+        let safe = settings.safe_name(choices, name.as_str()).and_then(|safe| safe.parse().ok());
+        let answers = match self.look_up(&settings, safe.unwrap_or(name), choices.block_ipv6).await {
             // Like DNS, which answers these itself.
             Found::Record(addresses) => return Ok(addresses),
             Found::Answers(answers) => answers,
@@ -1374,10 +1419,9 @@ impl Resolver {
 
     /// Finds what a name leads to, for a lookup of the server.
     async fn look_up(self: &Arc<Self>, settings: &Arc<Settings>, name: Name, block_ipv6: bool) -> Found {
-        let name = match settings.record(name.as_str()).map(|record| settings.follow(record)) {
-            Some(Ok(record)) => return Found::Record(record.addresses.clone()),
-            Some(Err(target)) => *target,
-            None => name,
+        let name = match settings.lead(&name) {
+            Ok(record) => return Found::Record(record.addresses.clone()),
+            Err(target) => *target,
         };
         // What the cache has for one family, and the flight that may bring more.
         let look_up = |qtype: u16| {
@@ -1514,13 +1558,14 @@ mod tests {
     use ampulex_filter::Compiler;
     use ampulex_protocol::config::{DeviceConfig, RecordConfig, RouteConfig, Strategy};
 
-    /// Remembers `(name, outcome)` of every query.
+    /// Remembers `(name, outcome)` of every query, and the last verdict.
     #[derive(Default)]
-    struct RecordingObserver(Mutex<Vec<(String, Outcome)>>);
+    struct RecordingObserver(Mutex<Vec<(String, Outcome)>>, Mutex<Option<Verdict>>);
 
     impl Observer for RecordingObserver {
         fn query(&self, event: &Event<'_>) {
             self.0.lock().unwrap().push((event.name.as_str().into(), event.outcome));
+            *self.1.lock().unwrap() = Some(event.verdict);
         }
         fn refused(&self) {
             self.0.lock().unwrap().push((String::new(), Outcome::Refused));
@@ -2583,6 +2628,279 @@ mod tests {
             }
             // One each of A, AAAA and HTTPS, and A for a name of Private Relay.
             assert_eq!(bench.main.received(), 4, "queries to the upstream");
+        }
+    }
+
+    /// In the policy "kids" with safe search, by IPv4 and by IPv6.
+    const CHILD: [&str; 2] = ["192.168.1.9", "fd00::9"];
+    const SAFE_GOOGLE: &str = "forcesafesearch.google.com";
+
+    fn safe_search_bench(change: impl FnOnce(&mut Config)) -> Bench {
+        bench(|c| {
+            c.policy = vec![ampulex_protocol::config::PolicyConfig {
+                name: "kids".into(),
+                safe_search: true,
+                youtube: Some(ampulex_protocol::config::YoutubeMode::Moderate),
+                ..Default::default()
+            }];
+            c.device = vec![DeviceConfig {
+                id: "tablet".into(),
+                matches: CHILD.map(Into::into).into(),
+                policy: "kids".into(),
+                ..Default::default()
+            }];
+            change(c);
+        })
+    }
+
+    impl Bench {
+        fn last_safe_name(&self) -> Option<&'static str> {
+            match *self.observer.1.lock().unwrap() {
+                Some(Verdict::SafeSearch { name, .. }) => Some(name),
+                _ => None,
+            }
+        }
+
+        /// The addresses that the proxy uses for a client.
+        async fn proxied(&self, client: &str, host: &str) -> Result<Vec<IpAddr>, Verdict> {
+            let who = self.resolver.identify(client.parse().unwrap());
+            let found = self.resolver.addresses_for_client(&self.resolver.filter(), who, host).await;
+            found.map_err(|(verdict, _)| verdict)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn safe_search_gives_the_addresses_of_the_safe_name() {
+        const USUAL: &[(u16, &[u8])] = &[(qtype::A, &[9, 9, 9, 9]), (qtype::AAAA, &[0x20; 16])];
+        const SAFE: &[(u16, &[u8])] = &[(qtype::A, &[8, 8, 8, 8]), (qtype::AAAA, &[0x26; 16])];
+        for (host, safe_name) in
+            [("www.google.com", SAFE_GOOGLE), ("www.youtube.com", "restrictmoderate.youtube.com")]
+        {
+            let bench = safe_search_bench(|_| {});
+            let ask = async |client, name, qtype| {
+                let answer = bench.ask_from(client, name, qtype).await.unwrap();
+                assert_eq!(answer.code, rcode::NOERROR, "{name} for {client}");
+                answer.addresses()
+            };
+            for (qtype, usual, safe) in [
+                (qtype::A, "9.9.9.9", "8.8.8.8"),
+                (
+                    qtype::AAAA,
+                    "2020:2020:2020:2020:2020:2020:2020:2020",
+                    "2626:2626:2626:2626:2626:2626:2626:2626",
+                ),
+            ] {
+                let (usual, safe): (IpAddr, IpAddr) = (usual.parse().unwrap(), safe.parse().unwrap());
+                bench.main.set(Behavior::Records(USUAL));
+                assert_eq!(ask(CLIENT, host, qtype).await, [usual], "{host} without safe search");
+                assert_eq!(bench.last_safe_name(), None);
+                bench.main.set(Behavior::Records(SAFE));
+                for (client, outcome) in [(CHILD[0], Outcome::Forwarded), (CHILD[1], Outcome::Cached)] {
+                    assert_eq!(ask(client, host, qtype).await, [safe], "{host} for {client}");
+                    assert_eq!((bench.last_outcome(), bench.last_safe_name()), (outcome, Some(safe_name)));
+                }
+                // Everybody shares the answer under its own name.
+                assert_eq!(ask(CLIENT, safe_name, qtype).await, [safe]);
+                assert_eq!(bench.last_outcome(), Outcome::Cached, "{safe_name}");
+                assert_eq!(ask(CLIENT, host, qtype).await, [usual], "{host} without safe search, again");
+            }
+            let both = |v6: &str, v4: &str| Ok(vec![v6.parse().unwrap(), v4.parse().unwrap()]);
+            for client in CHILD {
+                let expected = both("2626:2626:2626:2626:2626:2626:2626:2626", "8.8.8.8");
+                assert_eq!(bench.proxied(client, host).await, expected, "the proxy for {client}");
+            }
+            let expected = both("2020:2020:2020:2020:2020:2020:2020:2020", "9.9.9.9");
+            assert_eq!(bench.proxied(CLIENT, host).await, expected, "the proxy without safe search");
+            assert_eq!(bench.main.received(), 4, "A and AAAA of two names");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn safe_search_leaves_no_way_past_it_in_other_types() {
+        let bench = safe_search_bench(|_| {});
+        for client in CHILD {
+            for qtype in [qtype::HTTPS, qtype::SVCB] {
+                let answer = bench.ask_from(client, "www.google.com", qtype).await.unwrap();
+                // The number of answers in the header.
+                let got = (answer.code, &answer.message[6..8]);
+                assert_eq!(got, (rcode::NOERROR, &[0, 0][..]), "{}", wire::type_name(qtype));
+                assert_eq!(bench.last_safe_name(), Some(SAFE_GOOGLE));
+            }
+            let alias = bench.ask_from(client, "www.google.com", qtype::CNAME).await.unwrap();
+            assert!(alias.message.windows(16).any(|part| part == b"\x0fforcesafesearch"), "{alias:?}");
+        }
+        assert_eq!(bench.main.received(), 0, "types for connecting that reached the upstream");
+        bench.ask_from(CHILD[0], "www.google.com", qtype::MX).await.unwrap();
+        assert_eq!((bench.last_outcome(), bench.last_safe_name()), (Outcome::Forwarded, None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_the_safe_name_the_query_fails() {
+        let bench = safe_search_bench(|_| {});
+        // The usual answer is at hand.
+        assert_eq!(bench.address("www.google.com").await, "10.0.0.1");
+        for (behavior, code) in [
+            (Behavior::Code { code: rcode::NXDOMAIN, after_ms: 1 }, rcode::NXDOMAIN),
+            (Behavior::Code { code: rcode::SERVFAIL, after_ms: 1 }, rcode::SERVFAIL),
+            (Behavior::Refuse, rcode::SERVFAIL),
+            (Behavior::Bogus, rcode::SERVFAIL),
+        ] {
+            bench.resolver.flush_cache();
+            bench.main.set(Behavior::Reply { after_ms: 1 });
+            assert_eq!(bench.address("www.google.com").await, "10.0.0.1");
+            let case = format!("{behavior:?}");
+            bench.main.set(behavior);
+            for client in CHILD {
+                let answer = bench.ask_from(client, "www.google.com", qtype::A).await.unwrap();
+                assert_eq!((answer.code, answer.addresses().len()), (code, 0), "{case}, {client}");
+                assert_eq!(bench.last_safe_name(), Some(SAFE_GOOGLE), "{case}, {client}");
+                assert_eq!(bench.proxied(client, "www.google.com").await, Ok(vec![]), "{case}, {client}");
+            }
+            assert_eq!(bench.address("www.google.com").await, "10.0.0.1", "{case}, without safe search");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_answer_for_safe_search_is_that_of_the_safe_name() {
+        const SAFE: &[(u16, &[u8])] = &[(qtype::A, &[8, 8, 8, 8])];
+        let bench = safe_search_bench(|c| c.dns.cache.max_ttl = 60);
+        bench.address("www.google.com").await;
+        bench.main.set(Behavior::Records(SAFE));
+        bench.ask_from(CHILD[0], "www.google.com", qtype::A).await.unwrap();
+        tokio::time::advance(Duration::from_secs(90)).await;
+        bench.main.set(Behavior::Refuse);
+        let answer = bench.ask_from(CHILD[0], "www.google.com", qtype::A).await.unwrap();
+        assert_eq!(answer.addresses(), ["8.8.8.8".parse::<IpAddr>().unwrap()]);
+        assert_eq!((bench.last_outcome(), bench.last_safe_name()), (Outcome::Stale, Some(SAFE_GOOGLE)));
+        assert_eq!(bench.address("www.google.com").await, "10.0.0.1", "without safe search");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocking_and_own_records_come_before_safe_search() {
+        let bench = safe_search_bench(|c| {
+            c.filter.rules = vec!["||www.bing.com^".into(), "@@||duckduckgo.com^".into()];
+            c.dns.record = vec![
+                record("www.ecosia.org", "192.168.1.2"),
+                record("pixabay.com", "other.example"),
+                record("safesearch.brave.com", "192.168.1.3"),
+                record(SAFE_GOOGLE, "google.example"),
+            ];
+        });
+        for client in CHILD {
+            for (name, expected, safe_name) in [
+                ("www.bing.com", "0.0.0.0", None),
+                ("duckduckgo.com", "10.0.0.1", Some("safe.duckduckgo.com")),
+                ("www.ecosia.org", "192.168.1.2", None),
+                ("pixabay.com", "10.0.0.1", None),
+                // Records also count for where safe search leads.
+                ("search.brave.com", "192.168.1.3", Some("safesearch.brave.com")),
+                ("www.google.com", "10.0.0.1", Some(SAFE_GOOGLE)),
+            ] {
+                let answer = bench.ask_from(client, name, qtype::A).await.unwrap();
+                let got = (answer.addresses()[0].to_string(), bench.last_safe_name());
+                assert_eq!(got, (expected.into(), safe_name), "{name} for {client}");
+            }
+            for qtype in [qtype::HTTPS, qtype::CNAME] {
+                bench.ask_from(client, "www.bing.com", qtype).await.unwrap();
+                assert_eq!(bench.last_outcome(), Outcome::Blocked, "{}", wire::type_name(qtype));
+            }
+            assert!(bench.proxied(client, "www.bing.com").await.unwrap_err().is_blocked());
+            let brave = bench.proxied(client, "search.brave.com").await;
+            assert_eq!(brave, Ok(vec!["192.168.1.3".parse().unwrap()]));
+        }
+        bench.ask(SAFE_GOOGLE, qtype::A).await;
+        assert_eq!(bench.ask("google.example", qtype::A).await.addresses().len(), 1);
+        assert_eq!(bench.last_outcome(), Outcome::Cached, "the name that the record leads to");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn safe_search_does_not_depend_on_blocking() {
+        let safe_name = async |bench: &Bench| {
+            bench.ask_from(CHILD[0], "www.google.com", qtype::A).await.unwrap();
+            bench.last_safe_name()
+        };
+        let paused = safe_search_bench(|_| {});
+        paused.resolver.pause(60);
+        assert_eq!(safe_name(&paused).await, Some(SAFE_GOOGLE), "during a pause");
+        let unblocked = safe_search_bench(|c| c.policy[0].blocking = false);
+        assert_eq!(safe_name(&unblocked).await, Some(SAFE_GOOGLE), "with blocking = false");
+        let disabled = Filter {
+            policy: PolicyEngine::new(&Config {
+                policy: vec![ampulex_protocol::config::PolicyConfig {
+                    name: "default".into(),
+                    safe_search: true,
+                    ..Default::default()
+                }],
+                ..Config::default()
+            }),
+            rules: DomainRules::default(),
+            enabled: false,
+        };
+        unblocked.resolver.set_filter(disabled);
+        assert_eq!(safe_name(&unblocked).await, Some(SAFE_GOOGLE), "with the filter off");
+        let everybody = unblocked.resolver.identify(CLIENT.parse().unwrap());
+        let filter = unblocked.resolver.filter();
+        let found = unblocked.resolver.safe_name(&filter, everybody, "www.google.com");
+        assert_eq!(found, Some(SAFE_GOOGLE), "the policy default is for every device");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_of_safe_search_pass_the_usual_checks() {
+        // The fake answers with 10.0.0.1.
+        let bench = safe_search_bench(|c| {
+            c.dns.rebind_protection = true;
+            c.policy[0].block_ipv6 = Some(true);
+        });
+        for client in CHILD {
+            let answer = bench.ask_from(client, "www.google.com", qtype::A).await.unwrap();
+            assert_eq!((answer.code, answer.addresses().len()), (rcode::NOERROR, 0), "rebinding, {client}");
+            assert_eq!(bench.last_outcome(), Outcome::Blocked, "{client}");
+            let refused = bench.proxied(client, "www.google.com").await;
+            assert_eq!(refused, Err(Verdict::Rebinding("10.0.0.1".parse().unwrap())), "{client}");
+            let answer = bench.ask_from(client, "www.google.com", qtype::AAAA).await.unwrap();
+            assert_eq!((answer.code, answer.addresses().len()), (rcode::NOERROR, 0), "IPv6, {client}");
+        }
+        assert_eq!(bench.main.received(), 1, "AAAA stays here");
+
+        // An exception for the name covers the alias behind the safe name.
+        let bench = safe_search_bench(|c| c.filter.rules = vec!["@@||www.bing.com^".into()]);
+        bench.main.set(Behavior::Alias { target: "track.ads.com" });
+        for (name, outcome) in [("www.google.com", Outcome::Blocked), ("www.bing.com", Outcome::Forwarded)] {
+            bench.ask_from(CHILD[0], name, qtype::A).await.unwrap();
+            assert_eq!(bench.last_outcome(), outcome, "{name}");
+            assert_eq!(bench.proxied(CHILD[0], name).await.is_err(), outcome == Outcome::Blocked, "{name}");
+        }
+    }
+
+    /// One that is no name would leave the usual address in place.
+    #[test]
+    fn safe_names_are_names() {
+        let mut policy = ampulex_protocol::config::PolicyConfig {
+            name: "default".into(),
+            safe_search: true,
+            ..Default::default()
+        };
+        use ampulex_protocol::config::YoutubeMode::{Moderate, Strict};
+        for mode in [Strict, Moderate] {
+            policy.youtube = Some(mode);
+            let config = Config { policy: vec![policy.clone()], ..Config::default() };
+            let engine = PolicyEngine::new(&config);
+            let choices = engine.choices(engine.identify(CLIENT.parse().unwrap(), None));
+            for host in [
+                "www.google.com",
+                "www.bing.com",
+                "duckduckgo.com",
+                "search.brave.com",
+                "www.ecosia.org",
+                "pixabay.com",
+                "api.qwant.com",
+                "yandex.ru",
+                "ya.ru",
+                "www.youtube.com",
+            ] {
+                let safe = choices.safe_name(host).unwrap_or_else(|| panic!("{host}: expected a safe name"));
+                assert!(safe.parse::<Name>().is_ok(), "{host}: invalid name: {safe}");
+            }
         }
     }
 

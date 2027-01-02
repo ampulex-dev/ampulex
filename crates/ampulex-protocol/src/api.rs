@@ -182,6 +182,7 @@ api_types! {
         /// List ids; `custom` for the user's own rules, `policy:<name>` for policy domains,
         /// `dns.rebind_protection` for that setting, whose `rule` is the address,
         /// `pause:device` while blocking is paused for the device,
+        /// `policy.safe_search` for an answer with the addresses of the name in `rule`,
         /// `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection
         /// that the device ended, perhaps because of our certificate, and
         /// `proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon.
@@ -266,6 +267,9 @@ api_types! {
         pub policy: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub reason: Option<Reason>,
+        /// The name whose addresses the client gets instead, because of safe search.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub safe_name: Option<String>,
     }
 
     /// A client seen recently, configured or not.

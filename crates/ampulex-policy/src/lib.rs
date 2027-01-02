@@ -1,12 +1,14 @@
 //! `(device, host, state) -> action`. Nothing here does I/O or reads a clock,
 //! so the DNS core, the proxy and future clients decide alike.
 
+mod safe_search;
+
 use ampulex_filter::{Compiler, DomainSet, Hit, Rule, Scope, parse_line};
 use ampulex_protocol::{
     api::Reason,
     config::{
         BlockMode, Config, DEFAULT_POLICY, Level, ListConfig, ListKind, LogMode, PolicyConfig,
-        RefusedCertificate,
+        RefusedCertificate, YoutubeMode,
     },
     net::{Cidr, canonical, parse_mac},
 };
@@ -20,6 +22,8 @@ pub const CUSTOM_LIST: &str = "custom";
 pub const REBIND_PROTECTION: &str = "dns.rebind_protection";
 /// The same for [`Verdict::DevicePaused`].
 pub const DEVICE_PAUSE: &str = "pause:device";
+/// The same for [`Verdict::SafeSearch`].
+pub const SAFE_SEARCH: &str = "policy.safe_search";
 
 /// Lowercases a host and drops the trailing dot.
 pub fn normalize_host(host: &str) -> String {
@@ -35,13 +39,16 @@ fn suffix_set<'a>(domains: impl IntoIterator<Item = &'a str>) -> DomainSet {
     compiler.build().unwrap_or_default()
 }
 
-/// Settings of the network that a policy can have for itself.
+/// What a policy says about answers: settings of the network that it can have for
+/// itself, and safe search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Choices {
     pub block_ipv6: bool,
     pub block_mode: BlockMode,
     pub block_private_relay: bool,
     pub log_queries: LogMode,
+    pub safe_search: bool,
+    pub youtube: Option<YoutubeMode>,
 }
 
 impl Choices {
@@ -56,7 +63,16 @@ impl Choices {
                 .and_then(|p| p.block_private_relay)
                 .unwrap_or(dns.block_private_relay),
             log_queries: policy.and_then(|p| p.log_queries).unwrap_or(config.log.queries),
+            safe_search: policy.is_some_and(|p| p.safe_search),
+            youtube: policy.and_then(|p| p.youtube),
         }
+    }
+
+    /// The name whose addresses devices get instead of those of `host`, which
+    /// must be lowercase, without a trailing dot.
+    pub fn safe_name(&self, host: &str) -> Option<&'static str> {
+        let search = if self.safe_search { safe_search::search_name(host) } else { None };
+        search.or_else(|| safe_search::youtube_name(host, self.youtube?))
     }
 }
 
@@ -126,6 +142,12 @@ pub enum Verdict {
     Rebinding(IpAddr),
     /// Blocking is paused for the device that asks.
     DevicePaused,
+    /// Not blocked, and answered with the addresses of this name.
+    SafeSearch {
+        name: &'static str,
+        /// A rule allows the name that was asked for, or blocking is paused.
+        is_allowed: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +160,17 @@ pub enum Source {
 impl Verdict {
     pub fn is_blocked(&self) -> bool {
         matches!(self, Self::Blocked(..) | Self::Rebinding(_))
+    }
+
+    /// The same for a name that is answered with the addresses of `name`.
+    pub fn with_safe_search(self, name: &'static str) -> Self {
+        Self::SafeSearch { name, is_allowed: matches!(self, Self::Allowed(..) | Self::DevicePaused) }
+    }
+
+    /// Whether no rule decided about the name, so that those about the aliases
+    /// and addresses in its answer count.
+    pub fn is_undecided(&self) -> bool {
+        matches!(self, Self::Default | Self::SafeSearch { is_allowed: false, .. })
     }
 
     fn from_hit(source: Source, hit: Hit) -> Self {
@@ -389,6 +422,9 @@ impl PolicyEngine {
                 let rule = "blocking is paused for this device".into();
                 return Some(Reason { lists: vec![DEVICE_PAUSE.into()], rule });
             }
+            Verdict::SafeSearch { name, .. } => {
+                return Some(Reason { lists: vec![SAFE_SEARCH.into()], rule: name.into() });
+            }
             Verdict::Allowed(source, hit) | Verdict::Blocked(source, hit) => (source, hit),
         };
         let (set, lists) = match source {
@@ -528,6 +564,8 @@ mod tests {
             block_mode: BlockMode::Nodata,
             block_private_relay: true,
             log_queries: LogMode::Blocked,
+            safe_search: false,
+            youtube: None,
         };
         let choices = |config: &Config, address: &str| {
             let engine = PolicyEngine::new(config);
@@ -538,16 +576,52 @@ mod tests {
         let work = &mut config.policy[2];
         (work.block_ipv6, work.block_private_relay) = (Some(false), Some(false));
         (work.block_mode, work.log_queries) = (Some(BlockMode::Nxdomain), Some(LogMode::All));
+        (work.safe_search, work.youtube) = (true, Some(YoutubeMode::Moderate));
         let own = Choices {
             block_ipv6: false,
             block_mode: BlockMode::Nxdomain,
             block_private_relay: false,
             log_queries: LogMode::All,
+            safe_search: true,
+            youtube: Some(YoutubeMode::Moderate),
         };
         assert_eq!(choices(&config, "10.0.0.5"), own);
         assert_eq!(choices(&config, "192.168.0.2"), network);
         config.policy[2].name = DEFAULT_POLICY.into();
         assert_eq!(choices(&config, "192.168.0.2"), own, "the default policy");
+    }
+
+    #[test]
+    fn safe_search_and_youtube_are_separate_choices() {
+        let safe_names = |safe_search, youtube| {
+            let policy = PolicyConfig { safe_search, youtube, ..Default::default() };
+            let choices = Choices::new(&Config::default(), Some(&policy));
+            ["www.google.com", "www.youtube.com", "example.com"].map(|host| choices.safe_name(host))
+        };
+        let (google, strict) = (Some("forcesafesearch.google.com"), Some("restrict.youtube.com"));
+        assert_eq!(safe_names(false, None), [None; 3]);
+        assert_eq!(safe_names(true, None), [google, None, None]);
+        assert_eq!(safe_names(false, Some(YoutubeMode::Strict)), [None, strict, None]);
+        assert_eq!(safe_names(true, Some(YoutubeMode::Strict)), [google, strict, None]);
+    }
+
+    #[test]
+    fn safe_search_is_a_reason_and_keeps_what_the_rules_say() {
+        let engine = PolicyEngine::new(&config());
+        let rules = rules(&engine);
+        let laptop = engine.identify(ip("10.0.0.5"), None);
+        let allowed = engine.decide(&rules, laptop, b"ads.com");
+        for (verdict, is_undecided) in
+            [(Verdict::Default, true), (allowed, false), (Verdict::DevicePaused, false)]
+        {
+            assert_eq!(verdict.is_undecided(), is_undecided, "{verdict:?}");
+            let safe = verdict.with_safe_search("strict.bing.com");
+            assert_eq!((safe.is_undecided(), safe.is_blocked()), (is_undecided, false), "{safe:?}");
+            let reason = engine.reason(&rules, safe, "www.bing.com").unwrap();
+            assert_eq!((reason.lists, &*reason.rule), (vec![SAFE_SEARCH.to_owned()], "strict.bing.com"));
+        }
+        let blocked = engine.decide(&rules, laptop, b"social.com");
+        assert!(blocked.is_blocked() && !blocked.is_undecided(), "{blocked:?}");
     }
 
     #[test]
