@@ -84,6 +84,8 @@ export interface CheckResult {
   blocked: boolean;
   policy: string;
   reason?: Reason | null;
+  /** The name whose addresses the client gets instead, because of safe search. */
+  safe_name?: string | null;
 }
 
 export interface Config {
@@ -392,6 +394,9 @@ export interface PolicyConfig {
   name: string;
   /** What happens to a host once an inspected device refuses the certificate for it. */
   refused_certificate: RefusedCertificate;
+  /** Search engines answer with filtered results, if they offer a host name for that. */
+  safe_search: boolean;
+  youtube?: YoutubeMode | null;
 }
 
 export interface PoolConfig {
@@ -479,7 +484,7 @@ export interface RawConfig {
 
 /** Why a domain was blocked or allowed, or a connection not inspected. */
 export interface Reason {
-  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, `pause:device` while blocking is paused for the device, `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection that the device ended, perhaps because of our certificate, and `proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon. */
+  /** List ids; `custom` for the user's own rules, `policy:<name>` for policy domains, `dns.rebind_protection` for that setting, whose `rule` is the address, `pause:device` while blocking is paused for the device, `policy.safe_search` for an answer with the addresses of the name in `rule`, `proxy.url_rules` for a rule about URLs, `proxy.refused_certificate` for a connection that the device ended, perhaps because of our certificate, and `proxy.client_certificate` for one passed through because the site asks for one. No list id has a dot or a colon. */
   lists: string[];
   rule: string;
 }
@@ -610,3 +615,5 @@ export interface UpstreamTestResult {
   latency_us: number;
   ok: boolean;
 }
+
+export type YoutubeMode = "strict" | "moderate";

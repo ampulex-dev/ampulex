@@ -147,6 +147,7 @@ const policy = (name: string, lists?: string[]) => ({
   block: [],
   allow: [],
   refused_certificate: 'pass' as const,
+  safe_search: false,
 });
 
 const entry = (id: number, over: Partial<QueryEntry> = {}) =>
@@ -633,6 +634,20 @@ describe('lists that policies use', () => {
     expect([shown('Hide IPv6 addresses'), own()?.block_ipv6]).toEqual(['As the network: Yes', null]);
   });
 
+  test('a policy turns on safe search and the restricted mode of YouTube', async () => {
+    await filters(undefined);
+    const own = () => store.value<{ safe_search: boolean; youtube: unknown }[]>('policy')[0];
+    await click(control('Safe search'));
+    expect(own()?.safe_search).toBe(true);
+    for (const [value, expected] of [
+      ['strict', 'strict'],
+      ['', null],
+    ] as const) {
+      await choose(control('Restricted mode of YouTube'), value);
+      expect(own()?.youtube).toBe(expected);
+    }
+  });
+
   test('a policy that blocks refused certificates warns about devices without one', async () => {
     await filters(undefined);
     const warning = 'loses all inspected HTTPS sites';
@@ -712,11 +727,16 @@ test('the further settings of a policy are open when one is set', async () => {
   page.daemon.empty('/lists');
   store.draft = {
     ...config(),
-    policy: [policy('default'), { ...policy('kids'), block_ipv6: true }],
+    policy: [
+      policy('default'),
+      { ...policy('kids'), block_ipv6: true },
+      { ...policy('teens'), safe_search: true },
+      { ...policy('guests'), youtube: 'strict' },
+    ],
   } as Config;
   await show(page, <Filters />);
   const further = [...page.root.querySelectorAll('details details')] as HTMLDetailsElement[];
-  expect(further.map((details) => details.open)).toEqual([false, true]);
+  expect(further.map((details) => details.open)).toEqual([false, true, true, true]);
 });
 
 test('a device is paused and resumed, also one that was never seen', async () => {
@@ -1645,6 +1665,13 @@ describe('the query log', () => {
     expect(page.root.textContent).toContain('Saved. Devices may remember the old answer for up to 10 s.');
   });
 
+  test('an entry says that safe search changed the answer', async () => {
+    const reason = { rule: 'strict.bing.com', lists: ['policy.safe_search'] };
+    await showLog(entry(1, { reason }));
+    await click(button(page.root, 'd1.example'));
+    expect(page.root.textContent).toContain('safe search, with the address of strict.bing.com');
+  });
+
   test('a domain check names the policy once', async () => {
     let answer: object = {
       blocked: true,
@@ -1663,6 +1690,10 @@ describe('the query log', () => {
     expect(await checked()).toBe('✕ Blocked by ||a.example^ from policy “kids”');
     answer = { blocked: false, policy: 'kids' };
     expect(await checked()).toContain('because no rule matches (policy kids)');
+    answer = { blocked: false, policy: 'kids', safe_name: 'strict.bing.com' };
+    expect(await checked()).toContain(
+      'because no rule matches, with the address of strict.bing.com for safe search (policy kids)',
+    );
   });
 
   test('says what still decides when a rule changes nothing', async () => {

@@ -995,14 +995,24 @@ impl ProxyModule {
         }
         let lists = if action == Action::Inspect { filter.policy.url_lists(who).clone() } else { None };
         let matched = matched.as_deref().unwrap_or(&host);
-        let (outcome, reason) = match action {
-            Action::Block => (Outcome::Blocked, filter.policy.reason(&filter.rules, verdict, matched)),
-            Action::Pass if verdict == Verdict::DevicePaused => {
-                (Outcome::Passed, filter.policy.reason(&filter.rules, verdict, matched))
-            }
-            Action::Pass => (Outcome::Passed, None),
-            Action::Inspect => (Outcome::Inspected, None),
+        if resolve
+            && action != Action::Block
+            && let Some(name) = self.resolver.safe_name(&filter, who, &host)
+        {
+            verdict = verdict.with_safe_search(name);
+        }
+        let outcome = match action {
+            Action::Block => Outcome::Blocked,
+            Action::Pass => Outcome::Passed,
+            Action::Inspect => Outcome::Inspected,
         };
+        // What passes has a reason only if it leads elsewhere or blocking is paused.
+        let is_reason = match action {
+            Action::Block => true,
+            Action::Pass if verdict == Verdict::DevicePaused => true,
+            _ => matches!(verdict, Verdict::SafeSearch { .. }),
+        };
+        let reason = if is_reason { filter.policy.reason(&filter.rules, verdict, matched) } else { None };
         let duration = started.elapsed().as_micros() as u32;
         let kind = if secure { ProxyKind::Tls } else { ProxyKind::Http };
         self.log(client, host, kind, outcome, duration, reason, None);
@@ -2080,6 +2090,42 @@ mod tests {
         let logged = module.journal.queries(&ampulex_api::QueryFilter { limit: 1, ..Default::default() });
         let reason = logged.entries[0].reason.as_ref().expect("a reason in the log");
         assert_eq!(reason.lists, [ampulex_policy::DEVICE_PAUSE]);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn safe_search_counts_for_the_proxy_at_every_level() {
+        let directory = std::env::temp_dir().join(format!("ampulexd-safe-search-{}", std::process::id()));
+        let safe: Vec<IpAddr> = vec!["93.184.215.14".parse().unwrap(), "2001:db8::14".parse().unwrap()];
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        // So that the test needs no upstream.
+        config.dns.record = safe
+            .iter()
+            .map(|address| ampulex_protocol::config::RecordConfig {
+                name: "forcesafesearch.google.com".into(),
+                value: address.to_string(),
+                ttl: 60,
+            })
+            .collect();
+        config.policy = vec![ampulex_protocol::config::PolicyConfig {
+            name: "default".into(),
+            safe_search: true,
+            ..Default::default()
+        }];
+        let client = IpAddr::from([192, 168, 1, 9]);
+        for (level, action) in
+            [(Level::Dns, Action::Pass), (Level::Connection, Action::Pass), (Level::Inspect, Action::Inspect)]
+        {
+            config.proxy.default_level = level;
+            let module = module_with(&directory, &config);
+            let decision = module.decide(client, "www.google.com", true, true, true).await;
+            assert_eq!((decision.action, &decision.addresses), (action, &safe), "{level:?}");
+            let filter = ampulex_api::QueryFilter { limit: 1, ..Default::default() };
+            let reason = module.journal.queries(&filter).entries.remove(0).reason.unwrap();
+            let expected = ("policy.safe_search", "forcesafesearch.google.com");
+            assert_eq!((reason.lists[0].as_str(), reason.rule.as_str()), expected, "in the log, {level:?}");
+        }
         let _ = std::fs::remove_dir_all(directory);
     }
 

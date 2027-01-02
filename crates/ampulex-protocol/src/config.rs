@@ -302,6 +302,11 @@ config_types! {
         pub allow: Vec<String>,
         /// What happens to a host once an inspected device refuses the certificate for it.
         pub refused_certificate: RefusedCertificate,
+        /// Search engines answer with filtered results, if they offer a host name for that.
+        pub safe_search: bool,
+        /// The restricted mode of YouTube. Without this setting, YouTube is unchanged.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub youtube: Option<YoutubeMode>,
         /// Instead of `dns.block_ipv6`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub block_ipv6: Option<bool>,
@@ -418,6 +423,13 @@ config_enums! {
         Pass,
         /// Inspection goes on, so the app connects only if it accepts the certificate.
         Block,
+    }
+
+    pub enum YoutubeMode {
+        #[default]
+        Strict,
+        /// Shows more videos than `strict`.
+        Moderate,
     }
 
     #[derive(PartialOrd, Ord)]
@@ -642,6 +654,8 @@ impl Default for PolicyConfig {
             block: Vec::new(),
             allow: Vec::new(),
             refused_certificate: RefusedCertificate::Pass,
+            safe_search: false,
+            youtube: None,
             block_ipv6: None,
             block_mode: None,
             block_private_relay: None,

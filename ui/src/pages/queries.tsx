@@ -535,6 +535,11 @@ function Check() {
             </>
           ) : (
             'because no rule matches'
+          )}
+          {result.safe_name && (
+            <>
+              , with the address of <code>{result.safe_name}</code> for safe search
+            </>
           )}{' '}
           {/* A rule of the policy names it already. */}
           {!result.reason?.lists.includes(`policy:${result.policy}`) && (

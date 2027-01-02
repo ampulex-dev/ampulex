@@ -426,7 +426,9 @@ lists = ["adguard-dns"]        # without this line: all lists; []: none
 block = ["video.example"]
 allow = ["school.example"]
 refused_certificate = "block"  # default: "pass"
-block_mode = "nxdomain"        # these four: without the line, as for the network
+safe_search = true             # default: false
+youtube = "strict"             # or "moderate"; without this line, unchanged
+block_mode = "nxdomain"        # this and the next three: without the line, as for the network
 block_ipv6 = true
 block_private_relay = false
 log_queries = "off"
@@ -443,6 +445,29 @@ Four settings of a policy take the place of one for the network, for its devices
 `block_ipv6` of `dns.block_ipv6`, `block_private_relay` of `dns.block_private_relay` and `log_queries` of `log.queries`.
 They count for connections of the proxy, too. Addresses for the mode `address` and the TTL of blocked answers are always
 those in `[dns.block]`. Without blocking (`blocking = false`), the other settings still apply.
+
+**Safe search.** Some services have a host name that always hides adult results. With `safe_search` and `youtube`, devices get
+the addresses of that name instead of the usual ones, which works without a certificate on the device:
+
+| Setting | Names | Lead to |
+|---|---|---|
+| `safe_search` | `www.google.com` and the country domains of Google | `forcesafesearch.google.com` |
+| | `www.bing.com`, `edgeservices.bing.com` | `strict.bing.com` |
+| | `duckduckgo.com`, `www.duckduckgo.com`, `start.duckduckgo.com` | `safe.duckduckgo.com` |
+| | `search.brave.com` | `safesearch.brave.com` |
+| | `www.ecosia.org` | `strict-safe-search.ecosia.org` |
+| | `pixabay.com` | `safesearch.pixabay.com` |
+| | `api.qwant.com` | `safeapi.qwant.com` |
+| | `ya.ru`, `yandex.ru` and its country domains, also with `www.` | `familysearch.yandex.ru` |
+| `youtube` | `www.youtube.com`, `m.youtube.com`, `www.youtube-nocookie.com`, `youtube.googleapis.com`, `youtubei.googleapis.com` | `restrict.youtube.com` with `strict`, `restrictmoderate.youtube.com` with `moderate` |
+
+- HTTPS and SVCB queries for these names get no data. If the safe name cannot be resolved, the query fails.
+- A blocked name stays blocked, and a name with a `[[dns.record]]` leads where the record says.
+- Both settings also work with `blocking = false` and during a pause. In the policy `default`, they are for every device
+  without another policy.
+- The query log gives safe search as the reason, and the name whose address the device got. The proxy uses the same addresses.
+- Other search engines are not covered. Add their domains to `block` of the policy.
+- A VPN, or DNS over HTTPS in the browser, gets past both settings, as it does past all DNS filtering.
 
 `refused_certificate` says what happens to a host once an inspected device refuses Ampulex's certificate for it, see
 [proxy.md](proxy.md#set-up-a-device).

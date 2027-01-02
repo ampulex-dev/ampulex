@@ -336,6 +336,27 @@ fn pauses_blocking_for_one_device() {
 }
 
 #[test]
+fn safe_search_is_in_the_log_and_the_check() {
+    let upstream = FakeUpstream::start();
+    let policy = "[[policy]]\nname = \"default\"\nsafe_search = true\nyoutube = \"strict\"";
+    let daemon = Daemon::start(&upstream, policy);
+    for (name, safe_name) in [
+        ("www.google.com", Some("forcesafesearch.google.com")),
+        ("www.youtube.com", Some("restrict.youtube.com")),
+        ("example.com", None),
+    ] {
+        assert_eq!(daemon.resolve(name), "192.0.2.1");
+        let entry = daemon.api("GET", "/queries?limit=1", None).json()["entries"][0].clone();
+        assert_eq!(entry["domain"], name);
+        let reason = safe_name.map(|safe| json!({ "lists": ["policy.safe_search"], "rule": safe }));
+        assert_eq!(entry.get("reason"), reason.as_ref(), "{name}");
+        let check = daemon.api("POST", "/check", Some(&json!({ "domain": name }))).json();
+        assert_eq!(check["blocked"], false, "{name}");
+        assert_eq!(check.get("safe_name"), safe_name.map(Value::from).as_ref(), "{name}");
+    }
+}
+
+#[test]
 fn a_health_check_is_not_a_query() {
     let upstream = FakeUpstream::start();
     let daemon = Daemon::start(&upstream, "");

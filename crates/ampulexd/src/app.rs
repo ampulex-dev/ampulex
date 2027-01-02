@@ -1016,10 +1016,12 @@ impl Backend for App {
         let filter = self.resolver.filter();
         let who = self.resolver.identify(client);
         let verdict = self.resolver.decide_host(&filter, who, &domain);
+        let safe_name = self.resolver.safe_name(&filter, who, &domain).filter(|_| !verdict.is_blocked());
         Ok(CheckResult {
             blocked: verdict.is_blocked(),
             policy: filter.policy.policy_name(who).into(),
             reason: filter.policy.reason(&filter.rules, verdict, &domain),
+            safe_name: safe_name.map(str::to_owned),
         })
     }
 

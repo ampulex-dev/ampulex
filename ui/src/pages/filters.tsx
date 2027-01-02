@@ -365,6 +365,7 @@ function Policies() {
       block: [],
       allow: [],
       refused_certificate: 'pass',
+      safe_search: false,
     });
   };
   return (
@@ -419,9 +420,14 @@ function Policy({ index }: { index: number }) {
   const path = `policy.${index}`;
   const hasMore =
     policy.refused_certificate === 'block' ||
-    [policy.block_mode, policy.log_queries, policy.block_ipv6, policy.block_private_relay].some(
-      (value) => value !== undefined && value !== null,
-    );
+    policy.safe_search ||
+    [
+      policy.youtube,
+      policy.block_mode,
+      policy.log_queries,
+      policy.block_ipv6,
+      policy.block_private_relay,
+    ].some((value) => value !== undefined && value !== null);
   // Devices on “default” have no policy of their own, so they stay there.
   const rename = (before: string, after: string) => {
     if (before !== DEFAULT_POLICY && !sharedName(before, index) && !sharedName(after, index))
@@ -482,6 +488,20 @@ function Policy({ index }: { index: number }) {
         <Details open={hasMore}>
           <summary>More settings</summary>
           <div class="grid">
+            <Toggle
+              path={`${path}.safe_search`}
+              label="Safe search"
+              help="Google, Bing, DuckDuckGo and a few others hide adult results. Block other search engines above."
+            />
+            <Select
+              path={`${path}.youtube`}
+              label="Restricted mode of YouTube"
+              empty="Off"
+              options={[
+                ['moderate', 'Moderate'],
+                ['strict', 'Strict'],
+              ]}
+            />
             <Select
               path={`${path}.refused_certificate`}
               label="Apps that refuse the inspection certificate"

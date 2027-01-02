@@ -31,6 +31,12 @@ const EVENTS = ['proxy.refused_certificate', 'proxy.client_certificate', 'pause:
 /** The rule that decided and where it is from. */
 export function Why({ reason: { rule, lists } }: { reason: Reason }) {
   if (lists.some((id) => EVENTS.includes(id))) return <>{rule}</>;
+  if (lists.includes('policy.safe_search'))
+    return (
+      <>
+        safe search, with the address of <code>{rule}</code>
+      </>
+    );
   return (
     <>
       <code>{rule}</code> from {lists.map((id) => sourceName(id, currentLists())).join(', ')}
