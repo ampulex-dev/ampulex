@@ -1936,6 +1936,14 @@
             "default": "",
             "type": "string"
           },
+          "pool": {
+            "default": null,
+            "description": "The pool that resolves names without a route. Without this setting, the first one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "refused_certificate": {
             "$ref": "#/components/schemas/RefusedCertificate",
             "default": "pass",

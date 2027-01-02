@@ -831,12 +831,67 @@ test('the further settings of a policy are open when one is set', async () => {
       { ...policy('kids'), block_ipv6: true },
       { ...policy('teens'), safe_search: true },
       { ...policy('guests'), youtube: 'strict' },
+      { ...policy('work'), pool: 'main' },
     ],
   } as Config;
   await show(page, <Filters />);
   const inner = [...page.root.querySelectorAll<HTMLDetailsElement>('details details')];
   const further = inner.filter((details) => details.textContent?.startsWith('More settings'));
-  expect(further.map((details) => details.open)).toEqual([false, true, true, true]);
+  expect(further.map((details) => details.open)).toEqual([false, true, true, true, true]);
+});
+
+describe('the pool of a policy', () => {
+  async function open(pools: [name: string, fallback?: string][], pool?: string) {
+    const draft = config();
+    draft.dns.pool = pools.map(([name, fallback = null]) => ({
+      name,
+      strategy: 'strict',
+      upstreams: ['udp://9.9.9.9'],
+      fallback,
+    }));
+    store.draft = store.saved = { ...draft, policy: [{ ...policy('kids'), pool }] } as Config;
+    page.daemon.empty('/lists');
+    await show(page, <Filters />);
+  }
+  const field = () => page.root.querySelector<HTMLElement>('[data-path="policy.0.pool"]');
+  const options = () => [...(field()?.querySelectorAll('option') ?? [])].map((o) => o.textContent);
+
+  test('can be chosen once there are two', async () => {
+    await open([['main']]);
+    expect(field()).toBeNull();
+    await open([['main'], ['family']]);
+    expect(options()).toEqual(['As the network: main', 'main', 'family']);
+    await choose(control('Upstream pool'), 'family');
+    expect(store.value('policy.0.pool')).toBe('family');
+    await choose(control('Upstream pool'), '');
+    expect(store.value('policy.0.pool')).toBeNull();
+  });
+
+  test('comes with a warning about a fallback that does not filter', async () => {
+    const warning =
+      'When family fails, pool main answers. What only the servers of family block gets through';
+    for (const [pools, pool, isWarned] of [
+      [[['main'], ['family', 'main']], 'family', true],
+      [[['main'], ['family']], 'family', false],
+      [
+        [
+          ['main', 'family'],
+          ['family', 'main'],
+        ],
+        undefined,
+        false,
+      ],
+    ] as const) {
+      await open(pools as unknown as [string, string?][], pool);
+      expect(field()?.textContent?.includes(warning)).toBe(isWarned);
+    }
+  });
+
+  test('that does not exist is named', async () => {
+    await open([['main']], 'gone');
+    expect(options()).toEqual(['As the network: main', 'main', 'gone (no such pool)']);
+    expect(control('Upstream pool').value).toBe('gone');
+  });
 });
 
 test('a device is paused and resumed, also one that was never seen', async () => {
@@ -1094,13 +1149,21 @@ describe('pools that are used', () => {
       { domains: ['home.arpa', 'lan'], pool: 'lan', fallback: 'none' },
       { domains: ['corp.example'], pool: 'main', fallback: 'lan' },
     ];
+    draft.policy = [
+      { ...policy('kids'), pool: 'lan' },
+      { ...policy('work'), pool: null },
+    ] as unknown as Config['policy'];
     store.draft = store.saved = draft;
     page.daemon.empty('/upstreams', '/interfaces');
     await show(page, <Dns />);
   }
   const references = () => {
     const { pool, route } = store.draft?.dns ?? { pool: [], route: [] };
-    return [pool.map((p) => p.fallback), route.map((r) => [r.pool, r.fallback])];
+    return [
+      pool.map((p) => p.fallback),
+      route.map((r) => [r.pool, r.fallback]),
+      store.draft?.policy.map((p) => p.pool),
+    ];
   };
   /** The button of the pool at `index`. */
   const remove = (index: number) =>
@@ -1113,7 +1176,7 @@ describe('pools that are used', () => {
     await retype(find(second, 'input'), ...values);
   }
 
-  test('a new name reaches the routes and both kinds of fallback', async () => {
+  test('a new name reaches the routes, both kinds of fallback and the policies', async () => {
     await pools();
     // On the way it is the name of another pool.
     await rename('spar', 'spare', 'home');
@@ -1123,6 +1186,7 @@ describe('pools that are used', () => {
         ['home', 'none'],
         ['main', 'home'],
       ],
+      ['home', null],
     ]);
   });
 
@@ -1141,13 +1205,17 @@ describe('pools that are used', () => {
     expect(names()).toEqual(['main', 'lan', 'spare']);
     expect(references()).toEqual(before);
     expect(find(page.root, '.pool [role="alert"]').textContent).toBe(
-      'Not removed. Still used by: the route for home.arpa, lan; the route for corp.example; the fallback of pool main.',
+      'Not removed. Still used by: the route for home.arpa, lan; the route for corp.example; the fallback of pool main; policy kids.',
     );
     // Freed, it goes.
     await act(() => {
       store.set('dns.route', []);
       store.set('dns.pool.0.fallback', null);
     });
+    expect(find(page.root, '.pool [role="alert"]').textContent).toBe(
+      'Not removed. Still used by: policy kids.',
+    );
+    await act(() => store.set('policy.0.pool', null));
     expect(page.root.querySelector('.pool [role="alert"]')).toBeNull();
     await click(remove(1));
     expect(names()).toEqual(['main', 'spare']);
@@ -1161,7 +1229,10 @@ describe('pools that are used', () => {
 
   test('the first one is removed only after a question that names the next', async () => {
     await pools();
-    await act(() => store.set('dns.route', []));
+    await act(() => {
+      store.set('dns.route', []);
+      store.set('policy', []);
+    });
     const questions = confirms(page, false);
     await click(remove(0));
     expect(names()).toEqual(['main', 'lan', 'spare']);

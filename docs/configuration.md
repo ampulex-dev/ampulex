@@ -198,9 +198,10 @@ upstreams = [
 Ampulex tries the addresses of an upstream in the listed order and does not wait for a slow one before it starts the
 next. The default `reserve` pool has an IPv4 and an IPv6 address for each server, so that it works on either network.
 
-The `fallback` pool gets a query when no upstream of the first pool answers within half of `dns.timeout_ms`. After several
-failures, queries go to the fallback at once until the first pool works again. Ampulex tests an upstream with a question
-about the root of the DNS. Outside the first pool, any reply to it counts, because servers for single zones refuse it.
+The `fallback` pool gets a query when no upstream of a pool answers within half of `dns.timeout_ms`. After several
+failures, queries go to the fallback at once until the pool works again. Ampulex tests an upstream with a question
+about the root of the DNS. The first pool and those of [policies](#lists-policies-and-devices) have to answer it. For
+other pools any reply counts, because servers for single zones refuse the question.
 
 **`server.extra_authorities`** names PEM files with certificate authorities of your own, for encrypted upstreams and lists
 on servers at home:
@@ -448,6 +449,7 @@ allow = ["school.example"]
 refused_certificate = "block"  # default: "pass"
 safe_search = true             # default: false
 youtube = "strict"             # or "moderate"; without this line, unchanged
+pool = "reserve"               # without this line, the first pool
 block_mode = "nxdomain"        # this and the next three: without the line, as for the network
 block_ipv6 = true
 block_private_relay = false
@@ -493,6 +495,31 @@ the addresses of that name instead of the usual ones, which works without a cert
 proxy. The log gives the reason as `block_all`. Names of your own network still work: those with a `[[dns.record]]`, without
 a dot or below `dns.local_names`, and private addresses. A name that is only in a `[[dns.route]]` is blocked. `block_all` has no
 effect with `blocking = false` or during a pause.
+
+**Upstreams by policy.** `pool` names the pool that resolves names for the devices of a policy, such as one whose servers
+filter adult sites:
+
+```toml
+[[dns.pool]]
+name = "main"
+upstreams = ["https://dns.quad9.net/dns-query"]
+
+[[dns.pool]]
+name = "family"
+upstreams = ["https://family.cloudflare-dns.com/dns-query"]
+
+[[policy]]
+name = "kids"
+pool = "family"
+```
+
+- Routes come first, then the pool of the policy, then the first pool. Names that stay on this network still do.
+- The proxy uses the same pool for the device. What the server looks up for itself, such as the addresses of lists, comes
+  from the first pool.
+- With a `fallback`, its servers answer while the pool is down. If they do not filter, everything gets through then.
+  Without one, names that are not in the cache fail.
+- Each such pool has its own answers, which policies with the same pool share. Names that several pools resolved are in
+  the cache several times, within the same `limits.dns_cache`. Answers for names with a route are shared by all.
 
 `refused_certificate` says what happens to a host once an inspected device refuses Ampulex's certificate for it, see
 [proxy.md](proxy.md#set-up-a-device).

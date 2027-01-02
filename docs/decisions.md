@@ -29,6 +29,9 @@ minimal OpenWrt build, configurable limits, and an enrollment page served by Amp
   now. Names with a route, names that had no IPv4 address and records such as TXT always wait.
 - **Failures are remembered** for 5 seconds (RFC 9520), so that a name that cannot be resolved does not reach the upstreams
   with every retry. Only a name without an expired answer is affected, and not one that no upstream replied for.
+- **The pool of a policy is part of the key of an answer** in the cache, among the queries in progress and among the
+  remembered failures. An answer of the first pool, or for a name with a route, has the key and the size that it had
+  without this. One of another pool takes 4 bytes more.
 - **Paired instances** share settings in one direction. Changes on both sides would need rules for conflicts, which nobody
   wants to think about at home. The second instance fetches, so the first needs no address of it, and one that was off
   catches up. The API refuses a change of a shared setting on the second instead of passing it on, so it is always clear

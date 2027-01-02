@@ -160,7 +160,12 @@ fn access(config: &Config, acceptor: Option<TlsAcceptor>, addresses: &[Interface
 /// Whether the resolver has to take new settings, which empties its cache.
 fn changes_resolver(old: &Config, new: &Config) -> bool {
     let limits = |config: &Config| (config.limits.inflight, config.limits.dns_cache);
-    old.dns != new.dns || limits(old) != limits(new)
+    old.dns != new.dns || limits(old) != limits(new) || !policy_pools(old).eq(policy_pools(new))
+}
+
+/// The policies that name a pool, and that pool.
+fn policy_pools(config: &Config) -> impl Iterator<Item = (&str, &str)> {
+    config.policy.iter().filter_map(|policy| Some((&*policy.name, policy.pool.as_deref()?)))
 }
 
 /// Reads or replaces a value that is only ever swapped whole.
@@ -551,6 +556,7 @@ impl App {
         } = prepared;
         let config = &*new.config;
         let old_trusted = read(&self.trusted);
+        let old_filter = self.resolver.filter();
         let has_new_authorities = trusted.authorities != old_trusted.authorities;
         let is_new_resolver = has_new_authorities || changes_resolver(&old.config, config);
         if is_new_resolver {
@@ -558,6 +564,9 @@ impl App {
             self.resolver.configure(config, &resources).map_err(|e| ApiFailure::new(422, e))?;
             self.names.forget();
         }
+        // Policy and rules change together, and at once with the settings, which
+        // know the pool of a policy by its name.
+        self.resolver.set_filter(filter);
         let unbound_before = read(&self.unbound);
         let bound = self.bind(&mut services, config).await.map(|unbound| {
             // A service that did not listen before either is no reason to refuse
@@ -588,6 +597,9 @@ impl App {
             if is_new_resolver && let Err(error) = self.resolver.configure(config, &resources()) {
                 eprintln!("ampulexd: cannot restore the previous upstreams: {error}");
             }
+            // A window may have opened or closed since.
+            schedules::apply(config, &old_filter.policy, unix_seconds());
+            self.resolver.set_filter(old_filter);
             if let Err(error) = self.bind(&mut services, config).await {
                 eprintln!("ampulexd: cannot restore the previous listeners: {error}");
             }
@@ -608,8 +620,6 @@ impl App {
         }
         self.encrypted.take(encrypted);
         self.trust(trusted);
-        // Policy and rules change together.
-        self.resolver.set_filter(filter);
         self.slots.set_limit(config.limits.tcp_connections);
         self.journal.configure(config);
         let revision = new.revision();
@@ -1456,6 +1466,27 @@ mod tests {
             let mut new = old.clone();
             change(&mut new);
             assert_eq!(changes_resolver(&old, &new), expected, "change {n}");
+        }
+    }
+
+    #[test]
+    fn a_policy_reaches_the_resolver_only_with_its_pool() {
+        use ampulex_protocol::config::PolicyConfig;
+        let with = |name: &str, pool: Option<&str>, safe_search: bool| {
+            let pool = pool.map(str::to_owned);
+            let policy = PolicyConfig { name: name.into(), pool, safe_search, ..Default::default() };
+            Config { policy: vec![policy], ..Config::default() }
+        };
+        for (old, new, expected) in [
+            (with("kids", None, false), with("children", None, true), false),
+            (with("kids", Some("reserve"), false), with("kids", Some("reserve"), true), false),
+            (with("kids", None, false), with("kids", Some("reserve"), false), true),
+            (with("kids", Some("reserve"), false), with("kids", None, false), true),
+            (with("kids", Some("reserve"), false), with("kids", Some("main"), false), true),
+            (with("kids", Some("reserve"), false), with("children", Some("reserve"), false), true),
+        ] {
+            let (from, to) = (policy_pools(&old).next(), policy_pools(&new).next());
+            assert_eq!(changes_resolver(&old, &new), expected, "from {from:?} to {to:?}");
         }
     }
 

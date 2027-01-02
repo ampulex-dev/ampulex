@@ -28,18 +28,24 @@ const POPULAR: u8 = 3;
 /// hit them all, the oldest go anyway, so that no query waits for long.
 const MAX_SEARCHED: usize = 8;
 
-/// A name of 253 characters in wire form, type, class and flags.
-const MAX_KEY: usize = 255 + 4 + 1;
+/// A name of 253 characters in wire form, type, class, pool and flags.
+const MAX_KEY: usize = 255 + 4 + POOL + 1;
+/// The bytes of the number of a pool.
+const POOL: usize = size_of::<u32>();
+/// The flag of a key with the number of a pool. Without it, there is none, so
+/// that answers of the first pool take no more room.
+const HAS_POOL: u8 = 4;
 
 /// Everything that makes two queries interchangeable: the question as it stands
-/// in a message, in lowercase, then a byte of flags. Made without allocating.
+/// in a message, in lowercase, the pool if it is not the first one, then a byte
+/// of flags. Made without allocating.
 pub struct Question {
     bytes: [u8; MAX_KEY],
     length: usize,
 }
 
 impl Question {
-    pub fn new(query: &Query) -> Self {
+    pub fn new(query: &Query, pool: usize) -> Self {
         let mut bytes = [0; MAX_KEY];
         let name = query.name.as_bytes();
         let mut length = 0;
@@ -58,11 +64,18 @@ impl Question {
         }
         // The empty label at the end is already zero.
         length += 1;
-        let flags = u8::from(query.dnssec_ok()) | u8::from(query.checking_disabled) << 1;
-        for part in [&query.qtype.to_be_bytes()[..], &query.qclass.to_be_bytes(), &[flags]] {
-            bytes[length..length + part.len()].copy_from_slice(part);
+        for part in [query.qtype.to_be_bytes(), query.qclass.to_be_bytes()] {
+            bytes[length..length + part.len()].copy_from_slice(&part);
             length += part.len();
         }
+        let mut flags = u8::from(query.dnssec_ok()) | u8::from(query.checking_disabled) << 1;
+        if pool != 0 {
+            flags |= HAS_POOL;
+            bytes[length..length + POOL].copy_from_slice(&(pool as u32).to_be_bytes());
+            length += POOL;
+        }
+        bytes[length] = flags;
+        length += 1;
         Self { bytes, length }
     }
 
@@ -87,8 +100,34 @@ impl Borrow<[u8]> for Key {
     }
 }
 
-fn hash(question: &[u8], flags: u8, seed: u64) -> u64 {
-    xxh3_64_with_seed(question, seed ^ u64::from(flags))
+/// A key taken apart, which a lookup does only once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Parts<'a> {
+    question: &'a [u8],
+    /// 0 without [`HAS_POOL`].
+    pool: u32,
+    flags: u8,
+}
+
+impl<'a> Parts<'a> {
+    fn of_key(key: &'a [u8]) -> Option<Self> {
+        let (&flags, question) = key.split_last()?;
+        if flags & HAS_POOL == 0 {
+            return Some(Self { question, pool: 0, flags });
+        }
+        let (question, pool) = question.split_last_chunk::<POOL>()?;
+        Some(Self { question, pool: u32::from_be_bytes(*pool), flags })
+    }
+
+    /// The key of an entry.
+    fn of_entry(meta: Meta, stored: &'a [u8]) -> Self {
+        let (message, pool) = split_stored(meta, stored);
+        Self { question: question_of(message), pool, flags: meta.flags() }
+    }
+
+    fn hash(self, seed: u64) -> u64 {
+        xxh3_64_with_seed(self.question, seed ^ u64::from(self.flags) ^ u64::from(self.pool) << 8)
+    }
 }
 
 /// What stands before each message.
@@ -143,11 +182,22 @@ impl Meta {
     }
 }
 
-/// The entry that starts at `at`.
+/// The entry that starts at `at`: what stands before the message, and the message
+/// with the number of its pool behind it, if it has one.
 fn entry_at(segment: &[u8], at: usize) -> Option<(Meta, &[u8])> {
     let (meta, rest) = segment.get(at..)?.split_first_chunk::<META>()?;
     let meta = Meta::from_bytes(*meta);
     Some((meta, rest.get(..usize::from(meta.length))?))
+}
+
+/// The message of an entry, and its pool.
+fn split_stored(meta: Meta, stored: &[u8]) -> (&[u8], u32) {
+    if meta.flags() & HAS_POOL == 0 {
+        return (stored, 0);
+    }
+    stored
+        .split_last_chunk::<POOL>()
+        .map_or((stored, 0), |(message, pool)| (message, u32::from_be_bytes(*pool)))
 }
 
 /// The question of a stored message, which was checked when it was stored.
@@ -220,7 +270,7 @@ fn hash_places(segments: &VecDeque<Vec<u8>>, first: u16, seed: u64) -> impl Fn(&
     move |&place| {
         let (segment, at) = locate(place, first);
         let entry = segments.get(segment).and_then(|segment| entry_at(segment, at));
-        entry.map_or(0, |(meta, message)| hash(question_of(message), meta.flags(), seed))
+        entry.map_or(0, |(meta, stored)| Parts::of_entry(meta, stored).hash(seed))
     }
 }
 
@@ -259,11 +309,13 @@ impl Shard {
         }
     }
 
-    fn find(&self, hash: u64, key: &[u8]) -> Option<u32> {
-        let (flags, question) = key.split_last()?;
+    fn find(&self, hash: u64, key: Parts<'_>) -> Option<u32> {
+        let Parts { question, pool, flags } = key;
         let is_same = |&place: &u32| {
-            self.entry(place).is_some_and(|(meta, message)| {
-                meta.flags() == *flags && message.get(HEADER..HEADER + question.len()) == Some(question)
+            self.entry(place).is_some_and(|(meta, stored)| {
+                meta.flags() == flags
+                    && stored.get(HEADER..HEADER + question.len()) == Some(question)
+                    && (pool == 0 || split_stored(meta, stored).1 == pool)
             })
         };
         self.index.find(hash, is_same).copied()
@@ -316,7 +368,7 @@ impl Shard {
                 self.dead -= meta.size();
                 continue;
             }
-            let hash = hash(question_of(message), meta.flags(), self.seed);
+            let hash = Parts::of_entry(meta, message).hash(self.seed);
             let is_kept = match keep {
                 Keep::All => true,
                 Keep::Hit => meta.state & VISITED != 0,
@@ -376,7 +428,7 @@ impl Shard {
         }
     }
 
-    fn insert(&mut self, hash: u64, key: &[u8], mut meta: Meta, message: &[u8]) {
+    fn insert(&mut self, hash: u64, key: Parts<'_>, mut meta: Meta, message: &[u8]) {
         if let Some(place) = self.find(hash, key)
             && let Some((old, _)) = self.entry(place)
         {
@@ -431,10 +483,6 @@ impl Cache {
         Self { shards, cleared: AtomicU64::new(0), seed, epoch: Instant::now() }
     }
 
-    fn hash(&self, key: &[u8]) -> u64 {
-        key.split_last().map_or(0, |(flags, question)| hash(question, *flags, self.seed))
-    }
-
     fn shard(&self, hash: u64) -> MutexGuard<'_, Shard> {
         // The index uses the lowest and the highest bits.
         lock(&self.shards[(hash >> 48) as usize % SHARDS])
@@ -454,7 +502,8 @@ impl Cache {
     /// from a [`Question`]. `stale` is how long after expiry an answer may
     /// still be returned.
     pub fn get(&self, key: &[u8], stale: u32, wanted: Refresh, message: &mut Vec<u8>) -> Option<Cached> {
-        let hash = self.hash(key);
+        let key = Parts::of_key(key)?;
+        let hash = key.hash(self.seed);
         let now = self.now();
         let mut shard = self.shard(hash);
         let place = shard.find(hash, key)?;
@@ -466,7 +515,7 @@ impl Cache {
             return None;
         }
         message.clear();
-        message.extend_from_slice(stored);
+        message.extend_from_slice(split_stored(meta, stored).0);
         let hits = (meta.hits() + 1).min(MAX_HITS);
         let nearly_expired = meta.ttl >= 10 && meta.ttl - age.min(meta.ttl) <= meta.ttl / 10;
         let is_due = match expired {
@@ -486,21 +535,26 @@ impl Cache {
         if answer.ttl == 0 || answer.truncated {
             return;
         }
-        let Some((flags, question)) = key.split_last() else { return };
-        let Ok(length) = u16::try_from(answer.message.len()) else { return };
+        let Some(key) = Parts::of_key(key) else { return };
+        let Parts { question, pool, flags } = key;
         // The question in the message serves as the key, so it must look like it.
         let place = HEADER..HEADER + question.len();
         let Some(own) = answer.message.get(place.clone()) else { return };
-        let mut lowercase = Vec::new();
-        let message = if own == question {
+        let mut changed = Vec::new();
+        let stored = if own == question && pool == 0 {
             &*answer.message
         } else if own.eq_ignore_ascii_case(question) {
-            lowercase.extend_from_slice(&answer.message);
-            lowercase[place].copy_from_slice(question);
-            &lowercase
+            changed.reserve_exact(answer.message.len() + POOL);
+            changed.extend_from_slice(&answer.message);
+            changed[place].copy_from_slice(question);
+            if pool != 0 {
+                changed.extend_from_slice(&pool.to_be_bytes());
+            }
+            &changed
         } else {
             return;
         };
+        let Ok(length) = u16::try_from(stored.len()) else { return };
         let meta = Meta {
             stored: self.now(),
             ttl: answer.ttl,
@@ -508,12 +562,12 @@ impl Cache {
             state: if answer.has_cname { HAS_CNAME } else { 0 },
             code: answer.code & 0xf | flags << 4,
         };
-        let hash = self.hash(key);
+        let hash = key.hash(self.seed);
         let mut shard = self.shard(hash);
         // Checked under the lock: `clear` counts first and empties each shard
         // later, so it also removes what is stored before the count is seen.
         if self.generation() == generation {
-            shard.insert(hash, key, meta, message);
+            shard.insert(hash, key, meta, stored);
         }
     }
 
@@ -553,7 +607,11 @@ mod tests {
     use std::collections::HashMap;
 
     fn question(name: &str) -> Question {
-        Question::new(&Query::new(name.parse().unwrap(), qtype::A))
+        question_to(name, 0)
+    }
+
+    fn question_to(name: &str, pool: usize) -> Question {
+        Question::new(&Query::new(name.parse().unwrap(), qtype::A), pool)
     }
 
     /// An answer to `name` whose message has `size` bytes after the question.
@@ -613,17 +671,81 @@ mod tests {
         for name in ["", "com", "example.com", "a.b.c.d.example", &long] {
             let mut query = Query::new(name.parse::<Name>().unwrap(), qtype::HTTPS);
             let encoded = query.encode(0, false);
-            let question = Question::new(&query);
+            let question = Question::new(&query, 0);
             let (flags, wire) = question.as_key().split_last().unwrap();
             assert_eq!((*flags, wire), (0, &encoded[HEADER..HEADER + wire.len()]), "{name:?}");
             assert_eq!(question_of(&encoded), wire, "{name:?}");
             // DO and CD change the answer, the other parts of EDNS do not.
             query.edns = Some(Edns { udp_payload: 1232, dnssec_ok: false });
-            assert_eq!(Question::new(&query).as_key(), question.as_key());
+            assert_eq!(Question::new(&query, 0).as_key(), question.as_key());
             query.edns = Some(Edns { udp_payload: 1232, dnssec_ok: true });
-            assert_eq!(Question::new(&query).as_key().last(), Some(&1));
+            assert_eq!(Question::new(&query, 0).as_key().last(), Some(&1));
             query.checking_disabled = true;
-            assert_eq!(Question::new(&query).as_key().last(), Some(&3));
+            assert_eq!(Question::new(&query, 0).as_key().last(), Some(&3));
+            // The longest name has room for the pool, too.
+            let other = Question::new(&query, 0x0102_0304);
+            let parts = Parts { question: wire, pool: 0x0102_0304, flags: 7 };
+            assert_eq!(Parts::of_key(other.as_key()), Some(parts), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn answers_of_pools_are_kept_apart() {
+        // The last two differ only in the highest byte of their number.
+        const POOLS: [usize; 5] = [0, 1, 2, 256, 256 + (1 << 24)];
+        let cache = Cache::new(1 << 20, 1);
+        for (size, pool) in POOLS.into_iter().enumerate() {
+            let key = question_to("a.com", pool);
+            assert!(cache.get(key.as_key(), 0, Refresh::default(), &mut Vec::new()).is_none(), "{pool}");
+            cache.insert(key.as_key(), &answer("a.com", 60, 50 + size), cache.generation());
+        }
+        for (size, pool) in POOLS.into_iter().enumerate() {
+            let mut message = Vec::new();
+            let key = question_to("a.com", pool);
+            cache.get(key.as_key(), 0, Refresh::default(), &mut message).unwrap();
+            assert_eq!(message, *answer("a.com", 60, 50 + size).message, "pool {pool}");
+        }
+        audit(&cache);
+    }
+
+    #[test]
+    fn the_pool_counts_even_if_the_hashes_are_the_same() {
+        let mut shard = Shard::new(1 << 20, 1);
+        let (stored, other) = (question_to("a.com", 1), question_to("a.com", 2));
+        let [stored, other] = [&stored, &other].map(|question| Parts::of_key(question.as_key()).unwrap());
+        let mut message = answer("a.com", 60, 50).message.to_vec();
+        message.extend_from_slice(&1u32.to_be_bytes());
+        let meta = Meta { stored: 0, ttl: 60, length: message.len() as u16, state: 0, code: HAS_POOL << 4 };
+        shard.insert(7, stored, meta, &message);
+        assert!(shard.find(7, stored).is_some());
+        assert_eq!(shard.find(7, other), None, "the answer of another pool");
+    }
+
+    #[test]
+    fn answers_of_the_first_pool_take_no_room_for_it() {
+        let size_in = |pool: usize| {
+            let (cache, answer) = (Cache::new(1 << 20, 1), answer("a.com", 60, 50));
+            let key = question_to("a.com", pool);
+            cache.insert(key.as_key(), &answer, cache.generation());
+            let shards =
+                cache.shards.iter().map(|shard| lock(shard).segments.iter().map(Vec::len).sum::<usize>());
+            (key.as_key().len(), shards.sum::<usize>() - META - answer.message.len())
+        };
+        // One label of one letter, "com", the root, type, class and flags.
+        assert_eq!(size_in(0), (2 + 4 + 1 + 4 + 1, 0), "length of the key, bytes beside the message");
+        assert_eq!(size_in(1), (12 + POOL, POOL));
+    }
+
+    #[test]
+    fn an_answer_too_long_for_an_entry_with_its_pool_is_ignored() {
+        let cache = Cache::new(64 << 20, 1);
+        for (pool, is_stored) in [(0, true), (1, false)] {
+            let key = question_to("a.com", pool);
+            let question = key.as_key().len() - 1 - if pool == 0 { 0 } else { POOL };
+            let longest = answer("a.com", 60, usize::from(u16::MAX) - HEADER - question);
+            cache.insert(key.as_key(), &longest, cache.generation());
+            let found = cache.get(key.as_key(), 0, Refresh::default(), &mut Vec::new());
+            assert_eq!(found.is_some(), is_stored, "pool {pool}");
         }
     }
 
@@ -639,12 +761,12 @@ mod tests {
             .into();
         for (size, query) in queries.iter().enumerate() {
             let answer = Answer { code: size as u8, ..answer("a.com", 60, 50 + size) };
-            cache.insert(Question::new(query).as_key(), &answer, cache.generation());
+            cache.insert(Question::new(query, 0).as_key(), &answer, cache.generation());
         }
         for (size, query) in queries.iter().enumerate() {
             let mut message = Vec::new();
             let cached =
-                cache.get(Question::new(query).as_key(), 0, Refresh::default(), &mut message).unwrap();
+                cache.get(Question::new(query, 0).as_key(), 0, Refresh::default(), &mut message).unwrap();
             assert_eq!((message, cached.code), (answer("a.com", 60, 50 + size).message.to_vec(), size as u8));
         }
     }
@@ -767,7 +889,8 @@ mod tests {
         }
         let (mut latest, mut state, mut found) = (HashMap::new(), 1, 0);
         for round in 0..60_000u32 {
-            let name = format!("host{}.example", dice(&mut state, 3_000));
+            let name = format!("host{}.example", dice(&mut state, 1_500));
+            let pool = dice(&mut state, 2) as usize;
             if dice(&mut state, 3) == 0 {
                 let size =
                     if dice(&mut state, 200) == 0 { 9_000 } else { 1 + dice(&mut state, 300) as usize };
@@ -775,13 +898,15 @@ mod tests {
                 if let Some(last) = Arc::make_mut(&mut new.message).last_mut() {
                     *last = round as u8;
                 }
-                store(&cache, &name, &new);
-                latest.insert(name, new.message);
+                cache.insert(question_to(&name, pool).as_key(), &new, cache.generation());
+                latest.insert((name, pool), new.message);
             } else {
                 let mut message = Vec::new();
-                if cache.get(question(&name).as_key(), 0, Refresh::default(), &mut message).is_some() {
+                let key = question_to(&name, pool);
+                if cache.get(key.as_key(), 0, Refresh::default(), &mut message).is_some() {
                     found += 1;
-                    assert_eq!(message, *latest[&name], "message of {name} in round {round}");
+                    let expected = &*latest[&(name, pool)];
+                    assert_eq!(message, expected, "message from pool {pool} in round {round}");
                 }
             }
             if round % 10_000 == 9_999 {
@@ -802,11 +927,11 @@ mod tests {
         let insert = |shard: &mut Shard, n: u32, size: usize| {
             let name = format!("host{n}.example");
             let (key, answer) = (question(&name), answer(&name, 60, size));
-            let (flags, wire) = key.as_key().split_last().unwrap();
+            let key = Parts::of_key(key.as_key()).unwrap();
             let meta =
                 Meta { stored: 0, ttl: 60, length: answer.message.len() as u16, state: VISITED, code: 0 };
             let (before, index_before) = (shard.first, shard.index.allocation_size());
-            shard.insert(hash(wire, *flags, 1), key.as_key(), meta, &answer.message);
+            shard.insert(key.hash(1), key, meta, &answer.message);
             let freed = usize::from(shard.first.wrapping_sub(before));
             // A larger index takes the place of segments. How large it is
             // depends on the processor.

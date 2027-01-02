@@ -4,6 +4,7 @@ import type {
   ListConfig,
   ListStatus,
   PolicyConfig,
+  PoolConfig,
   ScheduleConfig,
   Service,
   Weekday,
@@ -650,6 +651,32 @@ function ScheduledTime({ policy, index }: { policy: number; index: number }) {
   );
 }
 
+/** Which pool resolves names for a policy. With a single pool there is no choice. */
+function PolicyPool({ path }: { path: string }) {
+  const pools = useStoreCopy((s) =>
+    s.value<PoolConfig[]>('dns.pool').map(({ name, fallback }) => ({ name, fallback })),
+  );
+  const chosen = useStore((s) => s.value<string | null | undefined>(path));
+  if (pools.length < 2 && !chosen) return null;
+  const pool = pools.find(({ name }) => name === chosen);
+  const options = pools.map(({ name }): [string, string] => [name, name]);
+  // From a file edited by hand; the daemon refuses to save it.
+  if (chosen && !pool) options.push([chosen, `${chosen} (no such pool)`]);
+  return (
+    <Select
+      path={path}
+      label="Upstream pool"
+      empty={`As the network: ${pools[0]?.name}`}
+      options={options}
+      help={
+        pool?.fallback && pool.fallback !== pool.name
+          ? `When ${pool.name} fails, pool ${pool.fallback} answers. What only the servers of ${pool.name} block gets through then.`
+          : 'Routes for single domains come first.'
+      }
+    />
+  );
+}
+
 function Policy({ index }: { index: number }) {
   const policy = useStore((s) => s.value<PolicyConfig | undefined>(`policy.${index}`));
   const lists = useStoreCopy((s) =>
@@ -665,6 +692,7 @@ function Policy({ index }: { index: number }) {
     policy.safe_search ||
     [
       policy.youtube,
+      policy.pool,
       policy.block_mode,
       policy.log_queries,
       policy.block_ipv6,
@@ -773,6 +801,7 @@ function Policy({ index }: { index: number }) {
                   : 'Only for devices with the level “Inspect HTTPS”.'
               }
             />
+            <PolicyPool path={`${path}.pool`} />
             <Own
               path={`${path}.block_mode`}
               network="dns.block.mode"

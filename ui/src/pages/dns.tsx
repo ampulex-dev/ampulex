@@ -53,7 +53,7 @@ const NO_FALLBACK = 'none';
 const sharedPool = (name: string, index: number) =>
   store.value<PoolConfig[]>('dns.pool').some((p, n) => n !== index && p.name === name);
 
-/** Points the routes and fallbacks that name the pool `before` at its new name. */
+/** Points the routes, fallbacks and policies that name the pool `before` at its new name. */
 function renamePool(index: number, before: string, after: string) {
   if ([before, after].includes(NO_FALLBACK) || sharedPool(before, index) || sharedPool(after, index)) return;
   const renamed = <T extends string | null | undefined>(name: T) => (name === before ? after : name);
@@ -67,10 +67,14 @@ function renamePool(index: number, before: string, after: string) {
       .value<RouteConfig[]>('dns.route')
       .map((r) => ({ ...r, pool: renamed(r.pool), fallback: renamed(r.fallback) })),
   );
+  store.set(
+    'policy',
+    store.value<PolicyConfig[]>('policy').map((p) => ({ ...p, pool: renamed(p.pool) })),
+  );
 }
 
 /** What would be left without a pool if the one at `index` were removed. */
-function poolUsers({ dns }: Config, index: number): string[] {
+function poolUsers({ dns, policy }: Config, index: number): string[] {
   const name = dns.pool[index]?.name;
   if (name === undefined || dns.pool.some((p, n) => n !== index && p.name === name)) return [];
   const routes = dns.route.filter((r) => r.pool === name || r.fallback === name);
@@ -78,6 +82,7 @@ function poolUsers({ dns }: Config, index: number): string[] {
   return [
     ...routes.map((r) => `the route for ${r.domains.join(', ')}`),
     ...pools.map((p) => `the fallback of pool ${p.name}`),
+    ...policy.filter((p) => p.pool === name).map((p) => `policy ${p.name}`),
   ];
 }
 
@@ -211,7 +216,7 @@ function Upstreams() {
       title="Upstream servers"
       id="dns/upstreams"
       shared="all"
-      help="The first pool answers everything that no route covers. When a pool fails, its fallback takes over."
+      help="The first pool answers everything that no route or policy sends elsewhere. When a pool fails, its fallback takes over."
       actions={
         <button
           type="button"
@@ -508,7 +513,7 @@ function Routes() {
         </button>
       }
     >
-      {count === 0 && <Empty>All domains use the first pool.</Empty>}
+      {count === 0 && <Empty>All domains use the first pool, or that of the device’s policy.</Empty>}
       <div ref={list}>
         {Array.from({ length: count }, (_, index) => (
           <div class="pool" key={index}>
