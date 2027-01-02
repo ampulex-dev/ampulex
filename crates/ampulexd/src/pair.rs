@@ -6,6 +6,7 @@ mod code;
 mod fit;
 mod identity;
 mod link;
+mod share;
 
 use crate::{
     app::App,
@@ -28,6 +29,7 @@ use code::Code;
 use hyper::Method;
 pub use identity::Identity;
 use link::{CallError, Caller, Link};
+use share::{Sharing, Side};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -130,6 +132,7 @@ pub struct Pairing {
     shared: Mutex<Option<(Arc<Document>, Arc<Shared>)>>,
     /// What the file [`DNS`] has; empty without one.
     dns: Mutex<String>,
+    sharing: Mutex<Sharing>,
 }
 
 fn is_recent(seen: Option<Instant>) -> bool {
@@ -157,6 +160,7 @@ impl Pairing {
             changed: Notify::new(),
             shared: Mutex::default(),
             dns: Mutex::new(std::fs::read_to_string(data.join(DNS)).unwrap_or_default().trim().into()),
+            sharing: Mutex::default(),
         }
     }
 
@@ -317,8 +321,15 @@ fn failed(error: impl ToString) -> ApiFailure {
 
 impl App {
     fn hello(&self) -> PairHello {
-        let own = interfaces::addresses().unwrap_or_default();
-        let listeners = self.listening();
+        // The shared ones can lead to either instance.
+        let shared = self.shared_addresses();
+        let mut own = interfaces::addresses().unwrap_or_default();
+        own.retain(|own| !shared.contains(&own.address));
+        let mut listeners = self.listening();
+        listeners.retain(|(_, listener)| !shared.contains(&listener.ip()));
+        let mut proxy = self.proxy().listening();
+        proxy.retain(|listener| !shared.contains(&listener.ip()));
+        let side = lock(&self.pairing.sharing).side(self.can_hold(), Instant::now());
         let of = |service: &str| {
             let listening: Vec<_> =
                 listeners.iter().filter(|(name, _)| name == service).map(|(_, address)| *address).collect();
@@ -329,9 +340,68 @@ impl App {
             version: env!("CARGO_PKG_VERSION").into(),
             panel: of("Panel"),
             dns: of("DNS (UDP)"),
-            proxy: reachable(&self.proxy().listening(), &own).iter().map(ToString::to_string).collect(),
+            proxy: reachable(&proxy, &own).iter().map(ToString::to_string).collect(),
             ca: self.proxy().ca().map(|(fingerprint, _)| fingerprint),
             memory: ampulex_platform::memory::total(),
+            can_hold: side.able,
+            holds: side.holds,
+        }
+    }
+
+    fn shared_addresses(&self) -> Vec<IpAddr> {
+        self.settings().pair.addresses.iter().filter_map(|address| address.parse().ok()).collect()
+    }
+
+    /// Whether devices would get answers from this instance at the shared addresses.
+    fn can_hold(&self) -> bool {
+        self.proxy().can_share() && self.listening().iter().any(|(service, _)| service == "DNS (UDP)")
+    }
+
+    /// Takes or releases the shared addresses. Runs until the process ends, and
+    /// rests while there are none.
+    pub async fn hold_shared_addresses(self: Arc<Self>) {
+        loop {
+            // Before the look, so that no change in between is missed.
+            let changed = self.configured.notified();
+            if self.shared_addresses().is_empty() && !lock(&self.pairing.sharing).is_active() {
+                // Without a problem of addresses that are no longer set.
+                *lock(&self.pairing.sharing) = Sharing::default();
+                changed.await;
+                continue;
+            }
+            self.decide_on_addresses();
+            tokio::time::sleep(share::INTERVAL).await;
+        }
+    }
+
+    fn decide_on_addresses(&self) {
+        if !self.proxy().can_share() {
+            if let Some(Err(reason)) = self.proxy().share_result() {
+                lock(&self.pairing.sharing).is_impossible(reason, Instant::now());
+            }
+            return;
+        }
+        let (is_first, is_second) = (self.is_first(), self.pairing.link().is_some());
+        let peer = if is_second {
+            lock(&self.pairing.second).as_ref().and_then(|side| Some((side.hello.clone()?, side.seen?)))
+        } else {
+            lock(&self.pairing.first).peer.clone()
+        };
+        // At the start, the other one may not have had the time to say anything.
+        if (is_first || is_second) && peer.is_none() && self.started.elapsed() < share::SILENCE {
+            return;
+        }
+        let peer = peer.filter(|(_, seen)| seen.elapsed() < share::SILENCE).map(|(hello, _)| hello);
+        let own_memory = ampulex_platform::memory::total();
+        let is_preferred = peer
+            .as_ref()
+            .is_none_or(|peer| !prefers_other(&self.settings().pair, is_first, own_memory, peer.memory));
+        let peer = peer.map(|peer| Side { able: peer.can_hold, holds: peer.holds });
+        let (addresses, answer) = (self.shared_addresses(), self.proxy().share_result());
+        let (is_ready, now) = (self.can_hold(), Instant::now());
+        let wanted = lock(&self.pairing.sharing).step(addresses, answer, is_ready, peer, is_preferred, now);
+        if let Some(wanted) = wanted {
+            self.proxy().share(wanted.addresses, wanted.announce);
         }
     }
 
@@ -359,12 +429,14 @@ impl App {
     }
 
     pub fn pairing_status(&self) -> PairStatus {
+        let holds = lock(&self.pairing.sharing).is_confirmed();
         if let Some(side) = &*lock(&self.pairing.second) {
             let named = || PairHello { name: side.link.name.clone(), ..PairHello::default() };
             let reachable = is_recent(side.seen);
             let away = side.away.clone().filter(|_| !reachable);
             return PairStatus {
                 role: PairRole::Second,
+                holds,
                 peer: Some(PairPeer {
                     hello: side.hello.clone().unwrap_or_else(named),
                     reachable,
@@ -374,7 +446,7 @@ impl App {
             };
         }
         if !self.is_first() {
-            return PairStatus::default();
+            return PairStatus { holds, ..PairStatus::default() };
         }
         let (hello, seen) = match lock(&self.pairing.first).peer.clone() {
             Some((hello, seen)) => (Some(hello), Some(seen)),
@@ -387,13 +459,16 @@ impl App {
             seen_seconds: seen.map(|seen| seen.elapsed().as_secs()),
             problem: None,
         };
-        PairStatus { role: PairRole::First, peer: Some(peer) }
+        PairStatus { role: PairRole::First, peer: Some(peer), holds }
     }
 
     pub fn pairing_warnings(&self, uptime: Duration) -> Vec<String> {
-        let PairStatus { role, peer: Some(peer) } = self.pairing_status() else { return Vec::new() };
-        let name = &peer.hello.name;
         let mut warnings = Vec::new();
+        if let Some(problem) = lock(&self.pairing.sharing).problem() {
+            warnings.push(format!("This instance cannot hold the shared addresses: {problem}"));
+        }
+        let PairStatus { role, peer: Some(peer), .. } = self.pairing_status() else { return warnings };
+        let name = &peer.hello.name;
         if let Some(problem) = &peer.problem
             && peer.reachable
         {
@@ -403,6 +478,13 @@ impl App {
             lock(&self.pairing.second).as_ref().and_then(|side| side.ca_problem.as_ref())
         {
             warnings.push(format!("The proxy cannot use the CA of {name:?}: {problem}"));
+        }
+        let shares = !self.settings().pair.addresses.is_empty();
+        if shares && peer.reachable && !peer.hello.can_hold {
+            warnings.push(format!(
+                "The paired instance {name:?} cannot take the shared addresses when this one fails. Give devices \
+                 its own address as a second DNS server"
+            ));
         }
         // The other one gets the time that a restart takes.
         if !peer.reachable && uptime > AWAY_AFTER {
@@ -564,8 +646,10 @@ impl App {
                 continue;
             }
             self.sync_with_first().await;
+            // Whoever holds the addresses has to notice soon that the other is gone.
+            let shares = !self.settings().pair.addresses.is_empty();
             tokio::select! {
-                () = tokio::time::sleep(INTERVAL) => {}
+                () = tokio::time::sleep(if shares { share::INTERVAL } else { INTERVAL }) => {}
                 () = changed => {}
             }
         }

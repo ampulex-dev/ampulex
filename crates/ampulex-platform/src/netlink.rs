@@ -99,6 +99,17 @@ fn result(body: &[u8]) -> io::Result<()> {
     }
 }
 
+/// Waits for the answer to one message that asked for a confirmation.
+pub(crate) fn confirm(socket: &Socket) -> io::Result<()> {
+    let mut answer = [0; ANSWER];
+    let mut socket = socket;
+    let length = socket.read(&mut answer)?;
+    match take_message(&mut &answer[..length])? {
+        Some(message) if message.kind == libc::NLMSG_ERROR => result(message.body),
+        other => Err(invalid(&format!("{other:?} | expected: a confirmation"))),
+    }
+}
+
 // From linux/netfilter/nfnetlink.h and nf_tables.h.
 const SUBSYSTEM: u16 = 10;
 const BATCH_BEGIN: u16 = 16;
@@ -118,7 +129,7 @@ const DATA_VALUE: u16 = 1;
 /// Length of an interface name with the zero at its end.
 const INTERFACE_NAME: usize = 16;
 
-fn attribute(kind: u16, value: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn attribute(kind: u16, value: &[u8]) -> io::Result<Vec<u8>> {
     let length = u16::try_from(4 + value.len()).map_err(|_| invalid("an attribute is too long"))?;
     let mut bytes = [&length.to_ne_bytes()[..], &kind.to_ne_bytes(), value].concat();
     bytes.resize(bytes.len().next_multiple_of(4), 0);

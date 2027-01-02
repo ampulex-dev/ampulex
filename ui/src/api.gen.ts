@@ -354,6 +354,8 @@ export interface PairCode {
 
 /** How two paired instances divide their work. */
 export interface PairConfig {
+  /** IP addresses for DNS that whichever instance works holds, so that devices need no second server. Only on Linux. */
+  addresses: string[];
   /** On OpenWrt, the DHCP server of the router names both DNS servers. */
   dhcp: boolean;
   /** Percent of the sites that go through the other proxy all the same. */
@@ -366,8 +368,12 @@ export interface PairConfig {
 export interface PairHello {
   /** Fingerprint of the root certificate that its proxy uses. */
   ca?: string | null;
+  /** Whether it can hold the addresses in `pair.addresses`. */
+  can_hold?: boolean;
   /** The same for DNS. */
   dns: string[];
+  /** Whether it holds them, or tries to. */
+  holds?: boolean;
   /** Bytes of memory in the machine; 0 if unknown. */
   memory?: number;
   name: string;
@@ -415,6 +421,8 @@ export type PairRole = "alone" | "first" | "second";
 
 /** Whether this instance works together with another one. */
 export interface PairStatus {
+  /** Whether this instance holds the shared addresses. */
+  holds: boolean;
   peer?: PairPeer | null;
   role: PairRole;
 }

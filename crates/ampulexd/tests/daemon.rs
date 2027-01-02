@@ -1391,6 +1391,23 @@ fn an_instance_alone_names_no_other_dns_server() {
 }
 
 #[test]
+fn an_instance_that_cannot_share_addresses_says_so_and_so_does_the_other() {
+    let upstream = FakeUpstream::start();
+    let (mut first, second) = (named(&upstream, "router", ""), named(&upstream, "mini", ""));
+    assert_eq!(pair(&first, &second).status, 200);
+    let warnings = |d: &Daemon| d.api("GET", "/status", None).json()["warnings"].to_string();
+    assert!(!warnings(&first).contains("shared addresses"), "{}", warnings(&first));
+    // Without a supervisor, nobody has the right to.
+    let changed = change_config(&first, |c| c["pair"]["addresses"] = json!(["10.255.255.53"]));
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    first.wait("both warnings", |d| {
+        let warnings = warnings(d);
+        warnings.contains("This instance cannot hold the shared addresses")
+            && warnings.contains("\\\"mini\\\" cannot take the shared addresses")
+    });
+}
+
+#[test]
 fn a_code_pairs_two_instances_once() {
     let upstream = FakeUpstream::start();
     let first = named(&upstream, "router", "");

@@ -35,6 +35,8 @@ pub const MAX_LISTS: usize = 64;
 
 /// Files in `server.extra_authorities`.
 pub const MAX_AUTHORITY_FILES: usize = 16;
+/// Enough for one of IPv4 and one of IPv6 in each of several networks.
+pub const MAX_SHARED_ADDRESSES: usize = 8;
 
 pub const MIN_DNS_CACHE: ByteSize = ByteSize::kib(256);
 pub const MIN_LISTS: ByteSize = ByteSize::mib(1);
@@ -73,6 +75,9 @@ config_types! {
         pub other_share: u8,
         /// On OpenWrt, the DHCP server of the router names both DNS servers.
         pub dhcp: bool,
+        /// IP addresses for DNS that whichever instance works holds, so that
+        /// devices need no second server. Only on Linux.
+        pub addresses: Vec<String>,
     }
 
     #[serde(default)]
@@ -519,7 +524,7 @@ fn strings<const N: usize>(items: [&str; N]) -> Vec<String> {
 
 impl Default for PairConfig {
     fn default() -> Self {
-        Self { prefer: Preferred::Auto, other_share: 0, dhcp: true }
+        Self { prefer: Preferred::Auto, other_share: 0, dhcp: true, addresses: Vec::new() }
     }
 }
 
@@ -993,6 +998,17 @@ impl Config {
         if share > 50 {
             i.add("pair.other_share", format!("invalid value: {share} | expected: 0 to 50"));
         }
+        let addresses = &self.pair.addresses;
+        if addresses.len() > MAX_SHARED_ADDRESSES {
+            i.add(
+                "pair.addresses",
+                format!("invalid count: {} | expected: at most {MAX_SHARED_ADDRESSES}", addresses.len()),
+            );
+        }
+        i.check_each("pair.addresses", addresses, |address| match address.parse::<IpAddr>() {
+            Ok(ip) if crate::net::is_private(ip) && !ip.is_loopback() => Ok(()),
+            _ => Err(format!("invalid address: {address:?} | expected: a free IP address of your network")),
+        });
 
         let authorities = &self.server.extra_authorities;
         if authorities.len() > MAX_AUTHORITY_FILES {
@@ -1390,6 +1406,23 @@ mod tests {
             let config = Config { pair, ..Config::default() };
             assert_eq!(issue_paths(&config), vec!["pair.other_share"; expected], "{other_share} %");
         }
+    }
+
+    #[test]
+    fn shared_addresses_are_private_and_few() {
+        let issues = |addresses: &[&str]| {
+            let addresses = addresses.iter().map(ToString::to_string).collect();
+            let pair = PairConfig { addresses, ..PairConfig::default() };
+            issue_paths(&Config { pair, ..Config::default() })
+        };
+        assert_eq!(issues(&["192.168.1.53", "fd00::53"]), [""; 0]);
+        for bad in ["8.8.8.8", "127.0.0.1", "0.0.0.0", "192.168.1.0/24", "router"] {
+            assert_eq!(issues(&["192.168.1.53", bad]), ["pair.addresses.1"], "{bad}");
+        }
+        let many: Vec<_> = (0..=MAX_SHARED_ADDRESSES).map(|n| format!("10.0.0.{}", n + 1)).collect();
+        let many: Vec<_> = many.iter().map(String::as_str).collect();
+        assert_eq!(issues(&many), ["pair.addresses"]);
+        assert_eq!(issues(&many[1..]), [""; 0]);
     }
 
     #[test]

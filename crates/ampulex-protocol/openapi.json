@@ -455,6 +455,7 @@
           "pair": {
             "$ref": "#/components/schemas/PairConfig",
             "default": {
+              "addresses": [],
               "dhcp": true,
               "other_share": 0,
               "prefer": "auto"
@@ -1443,6 +1444,14 @@
         "additionalProperties": false,
         "description": "How two paired instances divide their work.",
         "properties": {
+          "addresses": {
+            "default": [],
+            "description": "IP addresses for DNS that whichever instance works holds, so that\ndevices need no second server. Only on Linux.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "dhcp": {
             "default": true,
             "description": "On OpenWrt, the DHCP server of the router names both DNS servers.",
@@ -1473,12 +1482,20 @@
               "null"
             ]
           },
+          "can_hold": {
+            "description": "Whether it can hold the addresses in `pair.addresses`.",
+            "type": "boolean"
+          },
           "dns": {
             "description": "The same for DNS.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "holds": {
+            "description": "Whether it holds them, or tries to.",
+            "type": "boolean"
           },
           "memory": {
             "description": "Bytes of memory in the machine; 0 if unknown.",
@@ -1612,6 +1629,10 @@
       "PairStatus": {
         "description": "Whether this instance works together with another one.",
         "properties": {
+          "holds": {
+            "description": "Whether this instance holds the shared addresses.",
+            "type": "boolean"
+          },
           "peer": {
             "oneOf": [
               {
@@ -1627,7 +1648,8 @@
           }
         },
         "required": [
-          "role"
+          "role",
+          "holds"
         ],
         "type": "object"
       },

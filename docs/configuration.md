@@ -718,10 +718,13 @@ one on the router and one on a small server, keeps it working. Pair them, so tha
 3. In the DHCP settings of your router, give devices the addresses of both as DNS servers. If one of the two is the
    [OpenWrt package](#openwrt) on the router, it does this itself.
 
+With both on Linux, one [address that they share](#a-shared-address) can take the place of two servers.
+
 Devices use either server as they like, and go to the other one when it does not answer. So do not enter a public server as
 the second one: devices would use it at any time, and nothing would be filtered then.
 
-The first instance has the settings for both. The second asks it every three seconds and keeps what it gets in its own
+The first instance has the settings for both. The second asks it every three seconds, or every second with a shared address,
+and keeps what it gets in its own
 configuration file, so it also starts and works while the first is away. The file is written only when a setting changed.
 
 | Same on both | Of each instance |
@@ -747,6 +750,31 @@ configuration file, so it also starts and works while the first is away. The fil
 A code works once, for 10 minutes. It contains the fingerprint of the first instance's certificate for pairing, so the
 second sends nothing to another machine. What the second gets for it is a token that can read the shared settings, let the
 first certify its proxy and end the pairing, and nothing else. Lists with a password in their address are among the settings.
+
+### A shared address
+
+Some devices wait for seconds before they try the second server, and some routers can only name one. Two instances can
+share an address instead. The one that works has it:
+
+```toml
+[pair]
+addresses = ["192.168.1.53"]      # and one of IPv6, if devices use that for DNS
+```
+
+Choose a free address in the network of both machines, outside the range of the DHCP server, and give devices only this
+one. While both work, the instance that `prefer` names has it, see below. When its machine fails, the other one takes the address
+within about five seconds, and gives it back later. It can take 15 seconds when only the service was killed or hangs,
+because the address stays with the machine for that long. Ampulex listens there for DNS whatever `dns.bind` says.
+
+Both have to be the full build on Linux, started as root, as its systemd service does. In a container, that takes the network of the
+host and the capabilities `NET_ADMIN` and `NET_RAW`. An instance that cannot take the address says why in its panel, and the
+other one has it. If only one of the two can take the address, because the other is the package for OpenWrt, give
+devices that one as a second server. Without the pairing, each instance tries to have the address, and only one gets it: remove the
+setting on the other.
+
+Before an instance takes an address, it asks the network whether another machine has it. If so, it leaves the address alone
+and tries again later. Some clouds and Wi-Fi bridges do not let an address move between
+machines.
 
 ### Both proxies
 

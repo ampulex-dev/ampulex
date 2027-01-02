@@ -75,10 +75,16 @@ jobs:
           tests=$(cargo test --workspace --locked --no-run --message-format=json |
             jq -r 'select(.profile.test and .target.name == "ampulex_platform") | .executable')
           sudo "${tests:?expected: the tests of ampulex-platform}"
-          sudo unshare -n "$tests" --ignored
+          # Each of these changes the addresses of its own network.
+          for test in $("$tests" --ignored --list | sed -n 's/: test$//p'); do
+            sudo unshare -n "$tests" --ignored --exact "$test"
+          done
       - name: Transparent mode and privilege separation
         if: matrix.os == 'ubuntu-latest'
         run: sudo crates/ampulexd/tests/gateway.sh target/debug/ampulexd
+      - name: Two instances that share an address
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo crates/ampulexd/tests/shared-address.sh target/debug/ampulexd
       # Users may have either of the two PowerShells.
       - name: The service of Windows, with Windows PowerShell 5.1
         if: matrix.os == 'windows-latest'

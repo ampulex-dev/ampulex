@@ -2525,6 +2525,24 @@ describe('pairing', () => {
     }
   });
 
+  test('the card says who has the shared address', async () => {
+    for (const [holds, over, expected] of [
+      [true, {}, 'This instance answers there now'],
+      [false, { hello: { ...peer().hello, holds: true, can_hold: true } }, '“router” answers there now'],
+      [false, { hello: { ...peer().hello, holds: true, can_hold: false } }, 'No instance answers there now.'],
+      [false, { hello: { ...peer().hello, holds: true }, reachable: false }, 'No instance answers there now'],
+    ] as const) {
+      page.daemon.on('GET /pair', () => ({ role: 'first', holds, peer: peer(over) }));
+      await show(page, <Pairing key={expected} />);
+      await settle();
+      expect(page.root.textContent).toContain('Devices need both DNS servers');
+      await act(() => store.set('pair.addresses', ['10.0.0.53', 'fd00::53']));
+      expect(page.root.textContent).toContain(`10.0.0.53, fd00::53. ${expected}`);
+      expect(page.root.textContent).not.toContain('both DNS servers');
+      await act(() => store.set('pair.addresses', []));
+    }
+  });
+
   test('the second instance shows shared settings without letting anyone change them', async () => {
     emptySettings();
     page.daemon.empty('/lists', '/devices', '/pause', '/upstreams', '/pair');

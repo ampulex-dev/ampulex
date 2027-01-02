@@ -18,6 +18,8 @@ pub mod privileges;
 pub mod redirect;
 #[cfg(windows)]
 pub mod service;
+#[cfg(target_os = "linux")]
+pub mod shared_address;
 pub mod shares;
 pub mod udp;
 

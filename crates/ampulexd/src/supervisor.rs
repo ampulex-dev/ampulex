@@ -2,12 +2,13 @@
 //!
 //! When started as root, `ampulexd` stays behind as a small supervisor. It
 //! starts the core as user `ampulex` and the proxy as `ampulex-proxy`, and it is
-//! the only process that touches the firewall. So the core, which parses
-//! packets from the whole network, can neither read the CA key nor change
-//! rules other than the redirection to the proxy.
+//! the only process that touches the firewall and the addresses of this
+//! machine. So the core, which parses packets from the whole network, can neither
+//! read the CA key nor change rules other than the redirection to the proxy.
 
 use ampulex_platform::firewall::Plan;
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 /// What the core may ask for. The supervisor treats it as untrusted.
 #[derive(Debug, Serialize, Deserialize)]
@@ -22,6 +23,13 @@ pub enum Request {
     /// Has to be repeated every few seconds, or the redirection expires.
     Redirect(Plan),
     StopRedirect,
+    /// The addresses that this machine should have for the pair. Has to be
+    /// repeated every second, or they are released.
+    Share {
+        addresses: Vec<IpAddr>,
+        /// Whether to tell the network again where they are.
+        announce: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -39,6 +47,8 @@ pub enum Event {
     ProxyExited(String),
     /// `None` when the redirection works.
     Redirect(Option<String>),
+    /// `None` when this machine has all of the shared addresses.
+    Share(Option<String>),
 }
 
 /// Largest message in either direction.
@@ -57,7 +67,9 @@ mod linux {
         privileges::{
             User, become_user, die_with_parent, give_config, give_directory, is_root, own_program, user,
         },
+        shared_address::AddressHolder,
     };
+    use ampulex_protocol::config::MAX_SHARED_ADDRESSES;
     use ampulex_proxy::ipc;
     use std::{
         os::{fd::OwnedFd, unix::net::UnixStream as StdStream},
@@ -81,6 +93,7 @@ mod linux {
         proxy_directory: PathBuf,
         firewall: Option<Firewall>,
         proxy: Option<Child>,
+        shared: AddressHolder,
     }
 
     /// Prepares a child: another user, and no life without the supervisor.
@@ -121,6 +134,7 @@ mod linux {
             proxy_directory: paths.proxy(proxy_user.is_some()),
             firewall: Firewall::open(),
             proxy: None,
+            shared: AddressHolder::default(),
         };
         // Children die with the thread that started them, so there is only one.
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
@@ -177,6 +191,8 @@ mod linux {
             };
             use ampulex_platform::privileges::Signal;
             let mut is_stopping = false;
+            let mut second = tokio::time::interval(std::time::Duration::from_secs(1));
+            second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let event = tokio::select! {
                     status = core.wait() => {
@@ -192,6 +208,8 @@ mod linux {
                     _ = terminate.recv() => { is_stopping = true; forward(&core, Signal::Terminate); continue }
                     _ = interrupt.recv() => { is_stopping = true; forward(&core, Signal::Terminate); continue }
                     _ = hangup.recv() => { forward(&core, Signal::Reload); continue }
+                    // A core that hangs must not keep the addresses from the other instance.
+                    _ = second.tick(), if !self.shared.is_idle() => { self.shared.expire(); continue }
                     status = async { match &mut self.proxy {
                         Some(proxy) => proxy.wait().await,
                         None => std::future::pending().await,
@@ -231,6 +249,19 @@ mod linux {
                 Request::StopRedirect => {
                     self.firewall.as_mut()?.clear();
                     None
+                }
+                // The core does not get to fill an interface with addresses.
+                Request::Share { addresses, .. } if addresses.len() > MAX_SHARED_ADDRESSES => {
+                    let count = addresses.len();
+                    Some(Event::Share(Some(format!(
+                        "invalid count: {count} | expected: at most {MAX_SHARED_ADDRESSES}"
+                    ))))
+                }
+                Request::Share { addresses, announce } => {
+                    if announce {
+                        self.shared.announce();
+                    }
+                    Some(Event::Share(self.shared.hold(&addresses).err()))
                 }
             }
         }
