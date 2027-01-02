@@ -14,7 +14,7 @@ use ampulex_policy::{Action as PolicyAction, Verdict};
 use ampulex_protocol::{
     api::{Outcome, PairCertified, PassthroughPair, PassthroughReason, ProxyStatus, Reason},
     config::{Config, Level},
-    net::{Cidr, InterfaceAddress, canonical, format_mac, is_internal, is_private},
+    net::{Cidr, InterfaceAddress, canonical, format_mac, is_internal, is_private, parse_mac},
 };
 use ampulex_proxy::ipc::{
     self, Action, Bootstrap, Decision, Report, RuleSet, Selection, Settings, ToCore, ToProxy,
@@ -39,7 +39,13 @@ use tokio::{
 
 pub use ampulex_proxy::ipc::OtherProxy;
 
+/// Addresses, each with the reason why it could not be taken.
+pub type Failures = Vec<(IpAddr, String)>;
+
 pub const IS_BUILT: bool = true;
+/// How often to look whether the machine of the other proxy has the same MAC
+/// address.
+const MACHINE_LOOKUP: Duration = Duration::from_secs(60);
 const CANNOT_SHARE: &str = "this instance cannot change its addresses | expected: a start as root, on Linux";
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -111,8 +117,8 @@ pub enum Launcher {
         exit: Arc<Mutex<Option<String>>>,
         /// The supervisor's last answer to a redirection, if there was one.
         redirect: Arc<Mutex<Option<Result<(), String>>>>,
-        /// The same for the shared addresses.
-        shared: Arc<Mutex<Option<Result<(), String>>>>,
+        /// Which shared addresses it could not take the last time, and why.
+        shared: Arc<Mutex<Option<Failures>>>,
     },
 }
 
@@ -157,7 +163,7 @@ impl Launcher {
                 match event {
                     Event::ProxyExited(status) => *lock(&exit) = Some(status),
                     Event::Redirect(error) => *lock(&redirect) = Some(error.map_or(Ok(()), Err)),
-                    Event::Share(error) => *lock(&shared) = Some(error.map_or(Ok(()), Err)),
+                    Event::Share(failures) => *lock(&shared) = Some(failures),
                     Event::Ready(_) => {}
                 }
             }
@@ -250,9 +256,9 @@ impl Launcher {
     }
 
     /// `None` until the supervisor has answered the last [`Self::share`].
-    fn share_result(&self) -> Option<Result<(), String>> {
+    fn share_result(&self) -> Option<Result<Failures, String>> {
         match self {
-            Self::Supervised { shared, .. } => lock(shared).clone(),
+            Self::Supervised { shared, .. } => lock(shared).clone().map(Ok),
             Self::Direct { .. } => Some(Err(CANNOT_SHARE.into())),
         }
     }
@@ -321,8 +327,8 @@ pub struct ProxyModule {
     wanted: watch::Sender<Option<Wanted>>,
     /// The proxy of the paired instance.
     other: Mutex<Option<OtherProxy>>,
-    /// Its machine, for the firewall.
-    other_machine: Mutex<Option<String>>,
+    /// Its machine, for the firewall, and when that was looked up.
+    other_machine: Mutex<Option<(String, Instant)>>,
     state: Mutex<State>,
     /// Held by the one question that waits for its answer.
     turn: tokio::sync::Mutex<()>,
@@ -522,10 +528,14 @@ fn is_special(ip: IpAddr, own: &HashSet<IpAddr>) -> bool {
     is_special || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || own.contains(&ip)
 }
 
-/// The machine at an address, for the firewall. Its MAC address also covers
-/// connections from its other addresses, such as those of IPv6.
-fn machine(address: IpAddr, neighbors: &neighbors::Table) -> String {
-    neighbors.get(&canonical(address)).map_or_else(|| canonical(address).to_string(), |mac| format_mac(*mac))
+/// The machine with these addresses, for the firewall. Its MAC address also
+/// covers connections from other addresses, such as temporary ones of IPv6. The
+/// table has only addresses that were in use lately. Without any of them, it
+/// stays with `known`, or the first address.
+fn machine(addresses: &[IpAddr], neighbors: &neighbors::Table, known: Option<String>) -> Option<String> {
+    let mac = addresses.iter().find_map(|address| neighbors.get(&canonical(*address)));
+    let first = || addresses.first().map(|address| canonical(*address).to_string());
+    mac.map(|mac| format_mac(*mac)).or(known).or_else(first)
 }
 
 /// The devices to redirect, in the order in which devices are identified.
@@ -651,8 +661,9 @@ impl ProxyModule {
         self.launcher.share(addresses, announce);
     }
 
-    /// What came of the last [`Self::share`], once that is known.
-    pub fn share_result(&self) -> Option<Result<(), String>> {
+    /// What could not be taken with the last [`Self::share`], once that is known.
+    /// An error if this instance has no way to hold addresses.
+    pub fn share_result(&self) -> Option<Result<Failures, String>> {
         self.launcher.share_result()
     }
 
@@ -662,7 +673,7 @@ impl ProxyModule {
         let other = lock(&self.other).clone();
         let mut new = wanted(config, addresses, self.launcher.abilities().firewall, other);
         if let Some(plan) = new.as_mut().and_then(|new| new.redirect.as_mut()) {
-            plan.other_proxy.clone_from(&lock(&self.other_machine));
+            plan.other_proxy = self.other_machine();
         }
         self.wanted.send_if_modified(|current| {
             let is_changed = *current != new;
@@ -685,27 +696,39 @@ impl ProxyModule {
             current.settings.own_addresses = new.settings.own_addresses;
             current.redirect = new.redirect;
             if let Some(plan) = &mut current.redirect {
-                plan.other_proxy.clone_from(&lock(&self.other_machine));
+                plan.other_proxy = self.other_machine();
             }
             current.redirected = new.redirected;
             *current != before
         });
     }
 
+    fn other_machine(&self) -> Option<String> {
+        lock(&self.other_machine).as_ref().map(|(machine, _)| machine.clone())
+    }
+
     /// Names another proxy beside this one in the automatic proxy configuration.
-    pub fn set_other(&self, other: Option<OtherProxy>) {
+    /// `addresses` are those at which its machine answers.
+    pub fn set_other(&self, other: Option<OtherProxy>, addresses: &[IpAddr]) {
         let address = |other: &Option<OtherProxy>| other.as_ref().map(|other| other.address.ip());
         let before = std::mem::replace(&mut *lock(&self.other), other.clone());
-        if address(&before) != address(&other) {
-            // It has just spoken with this machine, so the table has it.
-            *lock(&self.other_machine) = address(&other).map(|ip| machine(ip, &neighbors::table()));
+        let known = lock(&self.other_machine).clone().filter(|_| address(&before) == address(&other));
+        let is_current = |(machine, since): &(String, Instant)| {
+            parse_mac(machine).is_some() && since.elapsed() < MACHINE_LOOKUP
+        };
+        if other.is_none() {
+            *lock(&self.other_machine) = None;
+        } else if !known.as_ref().is_some_and(is_current) {
+            let known = known.map(|(machine, _)| machine).filter(|machine| parse_mac(machine).is_some());
+            let found = machine(addresses, &neighbors::table(), known);
+            *lock(&self.other_machine) = found.map(|machine| (machine, Instant::now()));
         }
         self.wanted.send_if_modified(|current| {
             let Some(current) = current else { return false };
             let before = current.clone();
             current.settings.other = other;
             if let Some(plan) = &mut current.redirect {
-                plan.other_proxy.clone_from(&lock(&self.other_machine));
+                plan.other_proxy = self.other_machine();
             }
             *current != before
         });
@@ -1560,7 +1583,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     async fn an_answer_about_addresses_belongs_to_the_last_question() {
         let (requests, mut received) = mpsc::channel(4);
-        let shared = Arc::new(Mutex::new(Some(Ok(()))));
+        let shared = Arc::new(Mutex::new(Some(Vec::new())));
         let launcher = Launcher::Supervised {
             abilities: Abilities::default(),
             requests,
@@ -1574,8 +1597,8 @@ mod tests {
             matches!(received.recv().await, Some(Request::Share { addresses, announce: true }) if addresses == [address])
         );
         assert_eq!(launcher.share_result(), None, "the answer was to an earlier question");
-        *lock(&shared) = Some(Err("in use".into()));
-        assert_eq!(launcher.share_result(), Some(Err("in use".into())));
+        *lock(&shared) = Some(vec![(address, "in use".into())]);
+        assert_eq!(launcher.share_result(), Some(Ok(vec![(address, "in use".into())])));
     }
 
     /// The next request to the supervisor, and when it came.
@@ -2546,7 +2569,7 @@ mod tests {
         let other = OtherProxy { address: "10.0.0.2:8080".parse().unwrap(), is_preferred: true, share: 5 };
         let known = || module.wanted.borrow().as_ref().and_then(|wanted| wanted.settings.other.clone());
         let mut config = Config::default();
-        module.set_other(Some(other.clone()));
+        module.set_other(Some(other.clone()), &[]);
         module.configure(&config, &[]);
         assert_eq!(known(), None, "the proxy here is off");
         config.proxy.enabled = true;
@@ -2554,7 +2577,7 @@ mod tests {
         assert_eq!(known(), Some(other.clone()));
         module.configure_networks(&config, &[]);
         assert_eq!(known(), Some(other));
-        module.set_other(None);
+        module.set_other(None, &[]);
         assert_eq!(known(), None);
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -2562,13 +2585,18 @@ mod tests {
     #[test]
     fn a_machine_is_known_by_its_mac_address() {
         let table = [("10.0.0.2".parse().unwrap(), [2, 0, 0, 0, 0, 9])].into();
-        for (address, expected) in [
-            ("10.0.0.2", "02:00:00:00:00:09"),
-            ("::ffff:10.0.0.2", "02:00:00:00:00:09"),
-            ("10.0.0.3", "10.0.0.3"),
-            ("fd00::3", "fd00::3"),
+        for (addresses, known, expected) in [
+            (&["10.0.0.2"][..], None, Some("02:00:00:00:00:09")),
+            (&["::ffff:10.0.0.2"], None, Some("02:00:00:00:00:09")),
+            (&["192.168.9.1", "10.0.0.2"], None, Some("02:00:00:00:00:09")),
+            (&["10.0.0.2"], Some("02:00:00:00:00:01"), Some("02:00:00:00:00:09")),
+            (&["10.0.0.3"], Some("02:00:00:00:00:01"), Some("02:00:00:00:00:01")),
+            (&["10.0.0.3", "fd00::3"], None, Some("10.0.0.3")),
+            (&[], None, None),
         ] {
-            assert_eq!(machine(address.parse().unwrap(), &table), expected, "{address}");
+            let parsed: Vec<_> = addresses.iter().map(|address| address.parse().unwrap()).collect();
+            let found = machine(&parsed, &table, known.map(Into::into));
+            assert_eq!(found.as_deref(), expected, "{addresses:?}, before: {known:?}");
         }
     }
 
@@ -2594,13 +2622,14 @@ mod tests {
         let exempt = || module.wanted.borrow().clone().unwrap().redirect.unwrap().other_proxy;
         module.configure(&config, &[]);
         assert_eq!(exempt(), None, "without another one");
-        module.set_other(Some(other));
+        let addresses = [other.address.ip()];
+        module.set_other(Some(other), &addresses);
         assert_eq!(exempt().as_deref(), Some("192.0.2.2"), "as soon as it is known");
         module.configure(&config, &[]);
         assert_eq!(exempt().as_deref(), Some("192.0.2.2"), "after new settings");
         module.configure_networks(&config, &[]);
         assert_eq!(exempt().as_deref(), Some("192.0.2.2"), "after new addresses");
-        module.set_other(None);
+        module.set_other(None, &[]);
         assert_eq!(exempt(), None, "after it went away");
         let _ = std::fs::remove_dir_all(directory);
     }

@@ -1449,7 +1449,7 @@ fn an_instance_that_cannot_share_addresses_says_so_and_so_does_the_other() {
     first.wait("both warnings", |d| {
         let warnings = warnings(d);
         warnings.contains("This instance cannot hold the shared addresses")
-            && warnings.contains("\\\"mini\\\" cannot take the shared addresses")
+            && warnings.contains("\\\"mini\\\" cannot take 10.255.255.53")
     });
 }
 

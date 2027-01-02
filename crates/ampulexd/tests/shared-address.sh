@@ -103,10 +103,11 @@ bind = ["lan", "localhost"]
 tls = "off"
 TOML
 done
+# Nobody can take the last one, which must not cost the pair the others.
 cat >> "$work/one/etc/ampulex.toml" <<TOML
 [pair]
 prefer = "first"
-addresses = ["$V4", "$V6"]
+addresses = ["$V4", "$V6", "fd0a::53"]
 [[dns.record]]
 name = "test.example"
 value = "10.0.0.1"

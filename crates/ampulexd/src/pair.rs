@@ -29,7 +29,7 @@ use code::Code;
 use hyper::Method;
 pub use identity::Identity;
 use link::{CallError, Caller, Link};
-use share::{Sharing, Side};
+use share::{Peer, Sharing};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -99,6 +99,8 @@ struct SecondSide {
     link: Link,
     hello: Option<PairHello>,
     seen: Option<Instant>,
+    /// When `hello` came. A refusal is an answer, but says nothing new.
+    heard: Option<Instant>,
     /// Why the first instance does not answer.
     away: Option<String>,
     /// Why its settings are not in use.
@@ -111,7 +113,26 @@ struct SecondSide {
 
 impl SecondSide {
     fn new(link: Link) -> Self {
-        Self { link, hello: None, seen: None, away: None, problem: None, taken: None, ca_problem: None }
+        Self {
+            link,
+            hello: None,
+            seen: None,
+            heard: None,
+            away: None,
+            problem: None,
+            taken: None,
+            ca_problem: None,
+        }
+    }
+
+    /// What the first instance last said of itself, and when.
+    fn last_hello(&self) -> Option<(PairHello, Instant)> {
+        Some((self.hello.clone()?, self.heard?))
+    }
+
+    /// It answered, but did not accept the question.
+    fn is_refused(&mut self, problem: String) {
+        (self.seen, self.problem) = (Some(Instant::now()), Some(problem));
     }
 }
 
@@ -133,6 +154,8 @@ pub struct Pairing {
     /// What the file [`DNS`] has; empty without one.
     dns: Mutex<String>,
     sharing: Mutex<Sharing>,
+    /// Asks for a look at the listeners after this machine took an address.
+    pub needs_listener: Notify,
 }
 
 fn is_recent(seen: Option<Instant>) -> bool {
@@ -161,6 +184,7 @@ impl Pairing {
             shared: Mutex::default(),
             dns: Mutex::new(std::fs::read_to_string(data.join(DNS)).unwrap_or_default().trim().into()),
             sharing: Mutex::default(),
+            needs_listener: Notify::new(),
         }
     }
 
@@ -284,6 +308,12 @@ fn prefers_other(pair: &PairConfig, is_first: bool, own_memory: u64, other_memor
     }
 }
 
+/// Whether this instance has the shared addresses while both could. The first
+/// instance decides, because the second may not have its current settings.
+fn leads(peer: &PairHello, by_own_settings: impl FnOnce() -> bool) -> bool {
+    peer.is_preferred.map_or_else(by_own_settings, |is_preferred| !is_preferred)
+}
+
 /// Whether the proxy here, with the root `own`, needs a certificate of the other one.
 fn is_certificate_due(own: &str, theirs: &str, needs_certifying: bool) -> bool {
     own != theirs || needs_certifying
@@ -329,7 +359,11 @@ impl App {
         listeners.retain(|(_, listener)| !shared.contains(&listener.ip()));
         let mut proxy = self.proxy().listening();
         proxy.retain(|listener| !shared.contains(&listener.ip()));
-        let side = lock(&self.pairing.sharing).side(self.can_hold(), Instant::now());
+        let [can_hold, holds] = lock(&self.pairing.sharing).says(Instant::now());
+        let memory = ampulex_platform::memory::total();
+        let is_preferred = self.is_first().then(|| lock(&self.pairing.first).peer.clone()).flatten();
+        let is_preferred =
+            is_preferred.map(|(peer, _)| !prefers_other(&self.settings().pair, true, memory, peer.memory));
         let of = |service: &str| {
             let listening: Vec<_> =
                 listeners.iter().filter(|(name, _)| name == service).map(|(_, address)| *address).collect();
@@ -342,19 +376,15 @@ impl App {
             dns: of("DNS (UDP)"),
             proxy: reachable(&proxy, &own).iter().map(ToString::to_string).collect(),
             ca: self.proxy().ca().map(|(fingerprint, _)| fingerprint),
-            memory: ampulex_platform::memory::total(),
-            can_hold: side.able,
-            holds: side.holds,
+            memory,
+            can_hold,
+            holds,
+            is_preferred,
         }
     }
 
     fn shared_addresses(&self) -> Vec<IpAddr> {
         self.settings().pair.addresses.iter().filter_map(|address| address.parse().ok()).collect()
-    }
-
-    /// Whether devices would get answers from this instance at the shared addresses.
-    fn can_hold(&self) -> bool {
-        self.proxy().can_share() && self.listening().iter().any(|(service, _)| service == "DNS (UDP)")
     }
 
     /// Takes or releases the shared addresses. Runs until the process ends, and
@@ -377,13 +407,13 @@ impl App {
     fn decide_on_addresses(&self) {
         if !self.proxy().can_share() {
             if let Some(Err(reason)) = self.proxy().share_result() {
-                lock(&self.pairing.sharing).is_impossible(reason, Instant::now());
+                lock(&self.pairing.sharing).is_impossible(reason);
             }
             return;
         }
         let (is_first, is_second) = (self.is_first(), self.pairing.link().is_some());
         let peer = if is_second {
-            lock(&self.pairing.second).as_ref().and_then(|side| Some((side.hello.clone()?, side.seen?)))
+            lock(&self.pairing.second).as_ref().and_then(SecondSide::last_hello)
         } else {
             lock(&self.pairing.first).peer.clone()
         };
@@ -393,14 +423,25 @@ impl App {
         }
         let peer = peer.filter(|(_, seen)| seen.elapsed() < share::SILENCE).map(|(hello, _)| hello);
         let own_memory = ampulex_platform::memory::total();
-        let is_preferred = peer
-            .as_ref()
-            .is_none_or(|peer| !prefers_other(&self.settings().pair, is_first, own_memory, peer.memory));
-        let peer = peer.map(|peer| Side { able: peer.can_hold, holds: peer.holds });
-        let (addresses, answer) = (self.shared_addresses(), self.proxy().share_result());
-        let (is_ready, now) = (self.can_hold(), Instant::now());
-        let wanted = lock(&self.pairing.sharing).step(addresses, answer, is_ready, peer, is_preferred, now);
+        let peer = peer.as_ref().map(|hello| Peer {
+            hello,
+            is_preferred: leads(hello, || {
+                !prefers_other(&self.settings().pair, is_first, own_memory, hello.memory)
+            }),
+        });
+        let failed = match self.proxy().share_result() {
+            Some(Ok(failed)) => Some(failed),
+            _ => None,
+        };
+        let (addresses, listening) =
+            (self.shared_addresses(), share::listeners_of("DNS (UDP)", &self.listening()));
+        let mut sharing = lock(&self.pairing.sharing);
+        let wanted = sharing.step(&addresses, failed.as_deref(), &listening, peer.as_ref(), Instant::now());
+        drop(sharing);
         if let Some(wanted) = wanted {
+            if wanted.needs_listener {
+                self.pairing.needs_listener.notify_one();
+            }
             self.proxy().share(wanted.addresses, wanted.announce);
         }
     }
@@ -429,7 +470,7 @@ impl App {
     }
 
     pub fn pairing_status(&self) -> PairStatus {
-        let holds = lock(&self.pairing.sharing).is_confirmed();
+        let holds = lock(&self.pairing.sharing).confirmed();
         if let Some(side) = &*lock(&self.pairing.second) {
             let named = || PairHello { name: side.link.name.clone(), ..PairHello::default() };
             let reachable = is_recent(side.seen);
@@ -464,7 +505,7 @@ impl App {
 
     pub fn pairing_warnings(&self, uptime: Duration) -> Vec<String> {
         let mut warnings = Vec::new();
-        if let Some(problem) = lock(&self.pairing.sharing).problem() {
+        if let Some(problem) = lock(&self.pairing.sharing).problem(Instant::now()) {
             warnings.push(format!("This instance cannot hold the shared addresses: {problem}"));
         }
         let PairStatus { role, peer: Some(peer), .. } = self.pairing_status() else { return warnings };
@@ -479,11 +520,14 @@ impl App {
         {
             warnings.push(format!("The proxy cannot use the CA of {name:?}: {problem}"));
         }
-        let shares = !self.settings().pair.addresses.is_empty();
-        if shares && peer.reachable && !peer.hello.can_hold {
+        let mut missing = self.shared_addresses();
+        missing.retain(|address| !peer.hello.can_hold.contains(&address.to_string()));
+        if !missing.is_empty() && peer.reachable {
+            let missing: Vec<_> = missing.iter().map(ToString::to_string).collect();
             warnings.push(format!(
-                "The paired instance {name:?} cannot take the shared addresses when this one fails. Give devices \
-                 its own address as a second DNS server"
+                "The paired instance {name:?} cannot take {} when this one fails. Give devices its own address \
+                 as a second DNS server",
+                missing.join(" and ")
             ));
         }
         // The other one gets the time that a restart takes.
@@ -614,7 +658,7 @@ impl App {
                 _ => {}
             }
             *lock(&self.pairing.second) = None;
-            self.proxy().set_other(None);
+            self.proxy().set_other(None, &[]);
             self.pairing.name_dns("");
             self.pairing.changed.notify_waiters();
             let app = self.clone();
@@ -631,7 +675,7 @@ impl App {
         let auth = self.auth.clone();
         off_thread(move || auth.delete_scope(TokenScope::Pair)).await?.map_err(failed)?;
         *lock(&self.pairing.first) = FirstSide::default();
-        self.proxy().set_other(None);
+        self.proxy().set_other(None, &[]);
         self.pairing.name_dns("");
         Ok(())
     }
@@ -671,18 +715,14 @@ impl App {
                 self.pairing.note(&link.token, |side| match error {
                     CallError::Away(error) => side.away = Some(error),
                     CallError::Refused(401, _) => {
-                        side.seen = Some(Instant::now());
-                        side.problem = Some(
+                        side.is_refused(
                             "it does not know this instance any more. Pair both again, or end the pairing \
                              here"
                                 .into(),
                         );
                         side.taken = None;
                     }
-                    CallError::Refused(_, error) => {
-                        side.seen = Some(Instant::now());
-                        side.problem = Some(error);
-                    }
+                    CallError::Refused(_, error) => side.is_refused(error),
                 });
                 return;
             }
@@ -705,6 +745,7 @@ impl App {
             }
             let is_changed = side.link.update(&hello.name, &addresses);
             (side.hello, side.seen, side.away) = (Some(hello), Some(Instant::now()), None);
+            side.heard = side.seen;
             is_changed.then(|| side.link.clone())
         });
         let Some(changed) = changed else { return };
@@ -725,7 +766,7 @@ impl App {
     pub fn tidy_pairing(&self) {
         let is_paired = self.is_first() || self.pairing.link().is_some();
         if !is_paired {
-            self.proxy().set_other(None);
+            self.proxy().set_other(None, &[]);
         }
         if !is_paired || !self.settings().pair.dhcp {
             self.pairing.name_dns("");
@@ -742,11 +783,17 @@ impl App {
         let address = other.proxy.first().and_then(|address| address.parse().ok());
         let pair = &self.settings().pair;
         let own_memory = ampulex_platform::memory::total();
-        self.proxy().set_other(address.map(|address| OtherProxy {
+        let other_proxy = address.map(|address| OtherProxy {
             address,
             is_preferred: prefers_other(pair, is_first, own_memory, other.memory),
             share: pair.other_share,
-        }));
+        });
+        let addresses: Vec<SocketAddr> = [&other.proxy, &other.panel, &other.dns]
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.parse().ok())
+            .collect();
+        self.proxy().set_other(other_proxy, &addresses.iter().map(SocketAddr::ip).collect::<Vec<_>>());
     }
 
     /// On the second instance, has the first certify the proxy here, unless it
@@ -961,6 +1008,32 @@ mod tests {
         assert!(!file.exists(), "expected: no file without a pairing");
         pairing.name_dns("");
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// Or the shared addresses would stay with an instance that released them.
+    #[test]
+    fn a_refusal_does_not_renew_what_the_first_instance_said() {
+        let mut side = SecondSide::new(Link {
+            name: "router".into(),
+            addresses: Vec::new(),
+            fingerprint: [1; 32],
+            token: "t".into(),
+            shares_ca: false,
+        });
+        let before = Instant::now();
+        (side.hello, side.seen, side.heard) = (Some(PairHello::default()), Some(before), Some(before));
+        std::thread::sleep(Duration::from_millis(1));
+        side.is_refused("it does not know this instance".into());
+        assert!(side.seen > Some(before), "it is there");
+        assert_eq!(side.last_hello().map(|(_, heard)| heard), Some(before));
+    }
+
+    #[test]
+    fn the_first_instance_decides_who_has_the_shared_addresses() {
+        let says = |is_preferred| PairHello { is_preferred, ..PairHello::default() };
+        assert!(leads(&says(Some(false)), || false), "expected: what it says, not older settings here");
+        assert!(!leads(&says(Some(true)), || true), "expected: what it says, not older settings here");
+        assert!(leads(&says(None), || true), "the second one leaves it to the settings");
     }
 
     #[test]

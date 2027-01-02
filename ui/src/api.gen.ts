@@ -368,12 +368,14 @@ export interface PairConfig {
 export interface PairHello {
   /** Fingerprint of the root certificate that its proxy uses. */
   ca?: string | null;
-  /** Whether it can hold the addresses in `pair.addresses`. */
-  can_hold?: boolean;
+  /** The addresses in `pair.addresses` that it could hold. */
+  can_hold?: string[];
   /** The same for DNS. */
   dns: string[];
-  /** Whether it holds them, or tries to. */
-  holds?: boolean;
+  /** Those that it holds, or tries to. */
+  holds?: string[];
+  /** Whether it has the addresses while both could hold them. Only the first instance says so, as the second may have older settings. */
+  is_preferred?: boolean | null;
   /** Bytes of memory in the machine; 0 if unknown. */
   memory?: number;
   name: string;
@@ -421,8 +423,8 @@ export type PairRole = "alone" | "first" | "second";
 
 /** Whether this instance works together with another one. */
 export interface PairStatus {
-  /** Whether this instance holds the shared addresses. */
-  holds: boolean;
+  /** The shared addresses at which this instance answers. */
+  holds?: string[];
   peer?: PairPeer | null;
   role: PairRole;
 }

@@ -455,12 +455,16 @@ api_types! {
         /// Bytes of memory in the machine; 0 if unknown.
         #[serde(default)]
         pub memory: u64,
-        /// Whether it can hold the addresses in `pair.addresses`.
+        /// The addresses in `pair.addresses` that it could hold.
         #[serde(default)]
-        pub can_hold: bool,
-        /// Whether it holds them, or tries to.
+        pub can_hold: Vec<String>,
+        /// Those that it holds, or tries to.
         #[serde(default)]
-        pub holds: bool,
+        pub holds: Vec<String>,
+        /// Whether it has the addresses while both could hold them. Only the first
+        /// instance says so, as the second may have older settings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub is_preferred: Option<bool>,
     }
 
     pub struct PairKey {
@@ -511,8 +515,9 @@ api_types! {
         pub role: PairRole,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub peer: Option<PairPeer>,
-        /// Whether this instance holds the shared addresses.
-        pub holds: bool,
+        /// The shared addresses at which this instance answers.
+        #[serde(default)]
+        pub holds: Vec<String>,
     }
 
     /// The other instance.

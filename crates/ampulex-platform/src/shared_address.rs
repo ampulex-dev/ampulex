@@ -8,7 +8,7 @@ use crate::{
     interfaces,
     netlink::{attribute, confirm, message, open, send},
 };
-use ampulex_protocol::net::{Cidr, InterfaceAddress, format_mac, is_private};
+use ampulex_protocol::net::{Cidr, InterfaceAddress, format_mac, is_private, parse_mac};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::{
     io::{self, Read},
@@ -33,11 +33,15 @@ const PROBE_WAIT: Duration = Duration::from_millis(200);
 /// How long an address that could not be taken is left alone. Each try keeps
 /// the caller waiting and asks the whole network.
 const RETRY_AFTER: Duration = Duration::from_secs(3);
+/// How often to ask whether another machine has a held address as well, such as
+/// one that took it while the network was in two parts.
+const CHECK_AFTER: Duration = Duration::from_secs(60);
 
 struct Held {
     address: IpAddr,
     interface: Interface,
     renewed: Instant,
+    checked: Instant,
     announcements: u8,
 }
 
@@ -58,7 +62,13 @@ struct Interface {
 
 /// The interface whose network has this address.
 fn interface_for(address: IpAddr, own: &[InterfaceAddress]) -> Result<Interface, String> {
-    if !is_private(address) || address.is_loopback() || address.is_multicast() || is_link_local(address) {
+    let is_mapped = address.to_canonical() != address;
+    if is_mapped
+        || !is_private(address)
+        || address.is_loopback()
+        || address.is_multicast()
+        || is_link_local(address)
+    {
         return Err(format!("invalid address: {address} | expected: a private one of your network"));
     }
     // It may be one of its own, for example of a tunnel. What a daemon left that
@@ -72,8 +82,21 @@ fn interface_for(address: IpAddr, own: &[InterfaceAddress]) -> Result<Interface,
             && Cidr { address: a.address, prefix: a.prefix }.network().contains(address)
     };
     let near = own.iter().find(is_near);
-    near.map(|a| Interface { name: a.interface.clone(), index: a.index })
-        .ok_or_else(|| format!("no interface of this machine is in the network of {address}"))
+    let near = near.ok_or_else(|| format!("no interface of this machine is in the network of {address}"))?;
+    if is_for_all(address, near.prefix) {
+        return Err(format!(
+            "invalid address: {address} stands for a whole network | expected: that of a host"
+        ));
+    }
+    Ok(Interface { name: near.interface.clone(), index: near.index })
+}
+
+/// Whether it is the first or the last address of its network, which IPv4 uses
+/// for the network itself and for broadcasts.
+fn is_for_all(address: IpAddr, prefix: u8) -> bool {
+    let IpAddr::V4(v4) = address else { return false };
+    let host = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
+    prefix < 31 && [0, host].contains(&(v4.to_bits() & host))
 }
 
 fn is_link_local(address: IpAddr) -> bool {
@@ -86,7 +109,8 @@ fn is_link_local(address: IpAddr) -> bool {
 impl AddressHolder {
     /// Takes the addresses that are not held yet, renews the others and releases
     /// those that are no longer wanted. Each new one can take half a second.
-    pub fn hold(&mut self, wanted: &[IpAddr]) -> Result<(), String> {
+    /// Returns those that this machine does not have, with the reason.
+    pub fn hold(&mut self, wanted: &[IpAddr]) -> Vec<(IpAddr, String)> {
         let now = Instant::now();
         self.asked = Some(now);
         self.release_unless(|held| wanted.contains(&held.address));
@@ -96,12 +120,13 @@ impl AddressHolder {
         let mut problems = Vec::new();
         for &address in wanted {
             if let Some((_, _, reason)) = self.refused.iter().find(|(refused, ..)| *refused == address) {
-                problems.push(reason.clone());
+                problems.push((address, reason.clone()));
                 continue;
             }
             if let Some(at) = self.held.iter().position(|held| held.address == address) {
                 let Err(reason) = self.held[at].keep(now) else { continue };
-                // Its interface is another one now, or has left the network.
+                // Its interface is another one now, or has left the network, or
+                // another machine has it.
                 eprintln!("ampulexd: {reason}");
                 let lost = self.held.swap_remove(at);
                 let _ = change(DELETE_ADDRESS, 0, address, lost.interface.index);
@@ -109,12 +134,12 @@ impl AddressHolder {
             match Held::take(address, now) {
                 Ok(held) => self.held.push(held),
                 Err(reason) => {
-                    problems.push(reason.clone());
+                    problems.push((address, reason.clone()));
                     self.refused.push((address, Instant::now(), reason));
                 }
             }
         }
-        if problems.is_empty() { Ok(()) } else { Err(problems.join("; ")) }
+        problems
     }
 
     /// Tells the network again that the addresses are here, with the next calls
@@ -169,17 +194,12 @@ impl Held {
         // The other instance has released it or is gone. Whoever still answers
         // is a device that got the same address, or the other instance after
         // all, when only the way between the two is broken.
-        let owner = match address {
-            IpAddr::V4(v4) => owner_of_v4(v4, &interface),
-            IpAddr::V6(v6) => owner_of_v6(v6, &interface),
-        };
-        if let Some(mac) = owner.map_err(|e| format!("cannot look for {address}: {e}"))? {
-            let mac = format_mac(mac);
-            return Err(format!("{address} is in use by {mac} | expected: an address that is free"));
+        if let Some((mac, _)) = owner_of(address, &interface, true)? {
+            return Err(in_use(address, mac));
         }
         change(NEW_ADDRESS, ADD, address, interface.index)
             .map_err(|e| format!("cannot take {address}: {e}"))?;
-        let mut held = Self { address, interface, renewed: now, announcements: ANNOUNCEMENTS };
+        let mut held = Self { address, interface, renewed: now, checked: now, announcements: ANNOUNCEMENTS };
         held.announce();
         Ok(held)
     }
@@ -196,6 +216,15 @@ impl Held {
         own.retain(|a| a.address != self.address);
         if interface_for(self.address, &own)? != self.interface {
             return Err(format!("the network of {} is at another interface now", self.address));
+        }
+        if now.duration_since(self.checked) >= CHECK_AFTER {
+            self.checked = now;
+            // One of the two has to keep it.
+            if let Some((mac, own)) = owner_of(self.address, &self.interface, false)?
+                && mac < own
+            {
+                return Err(in_use(self.address, mac));
+            }
         }
         change(NEW_ADDRESS, RENEW, self.address, self.interface.index)
             .map_err(|e| format!("cannot renew {}: {e}", self.address))
@@ -332,24 +361,57 @@ fn link_address(interface: &Interface, mac: [u8; 6]) -> SockAddr {
     address
 }
 
-/// Asks the network who has an address. `None` when nobody answers.
-fn owner_of_v4(address: Ipv4Addr, interface: &Interface) -> io::Result<Option<[u8; 6]>> {
-    let (socket, own) = arp_socket(interface)?;
+fn in_use(address: IpAddr, mac: [u8; 6]) -> String {
+    format!("{address} is in use by {} | expected: an address that is free", format_mac(mac))
+}
+
+/// The MAC address of another machine that has an address, and the one here.
+type Conflict = ([u8; 6], [u8; 6]);
+
+/// The MAC addresses of all interfaces here. Linux also answers for an address at
+/// other interfaces than the one that has it.
+fn own_macs() -> Vec<[u8; 6]> {
+    let interfaces = std::fs::read_dir("/sys/class/net").into_iter().flatten().flatten();
+    let texts = interfaces.filter_map(|entry| std::fs::read_to_string(entry.path().join("address")).ok());
+    texts.filter_map(|text| parse_mac(text.trim())).collect()
+}
+
+/// Asks the network which other machine has an address. `None` when nobody answers.
+/// With `or_wants`, a machine that is about to take it counts too.
+fn owner_of(address: IpAddr, interface: &Interface, or_wants: bool) -> Result<Option<Conflict>, String> {
+    let owner = match address {
+        IpAddr::V4(v4) => owner_of_v4(v4, interface, or_wants),
+        IpAddr::V6(v6) => owner_of_v6(v6, interface, or_wants),
+    };
+    owner.map_err(|e| format!("cannot look for {address}: {e}"))
+}
+
+fn owner_of_v4(address: Ipv4Addr, interface: &Interface, or_wants: bool) -> io::Result<Option<Conflict>> {
+    let ((socket, own), here) = (arp_socket(interface)?, own_macs());
     // Without a sender address, so that nobody learns a wrong one (RFC 5227).
     let probe = arp_packet(ARP_REQUEST, own, Ipv4Addr::UNSPECIFIED, address);
     ask(&socket, &probe, &link_address(interface, BROADCAST), |packet| {
-        arp_owner(packet, address).filter(|mac| *mac != own).or_else(|| arp_rival(packet, address, own))
+        let rival = || arp_rival(packet, address, own).filter(|_| or_wants);
+        arp_owner(packet, address).or_else(rival).filter(|mac| *mac != own && !here.contains(mac))
     })
+    .map(|owner| owner.map(|mac| (mac, own)))
 }
 
 /// The same for IPv6, where the kernel looks too late: see [`WITHOUT_DETECTION`].
-fn owner_of_v6(address: Ipv6Addr, interface: &Interface) -> io::Result<Option<[u8; 6]>> {
-    let (_, own) = arp_socket(interface)?;
+fn owner_of_v6(address: Ipv6Addr, interface: &Interface, or_wants: bool) -> io::Result<Option<Conflict>> {
+    let ((_, own), here) = (arp_socket(interface)?, own_macs());
     let [.., a, b, c] = address.octets();
     let listeners = Ipv6Addr::from([0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, a, b, c]);
     let to = SocketAddrV6::new(listeners, 0, 0, interface.index).into();
-    let question = neighbor_message(SOLICITATION, address, own);
-    ask(&icmp_socket(interface)?, &question, &to, |packet| advertiser(packet, address))
+    let question = [neighbor_message(SOLICITATION, address, own), nonce(own)].concat();
+    let socket = icmp_socket(interface)?;
+    // To hear whoever asks the same.
+    socket.join_multicast_v6(&listeners, interface.index)?;
+    ask(&socket, &question, &to, |packet| {
+        let rival = || solicitor(packet, address, own).filter(|_| or_wants);
+        advertiser(packet, address).or_else(rival).filter(|mac| *mac != own && !here.contains(mac))
+    })
+    .map(|owner| owner.map(|mac| (mac, own)))
 }
 
 /// Sends `question` a few times, until `find` has the MAC address in an answer.
@@ -393,14 +455,15 @@ const ADVERTISEMENT: u8 = 136;
 /// The option of an advertisement with the MAC address of the one that has the
 /// address, in units of 8 bytes.
 const TARGET_LINK_ADDRESS: [u8; 2] = [2, 1];
+/// The same of a question, for the one that asks.
+const SOURCE_LINK_ADDRESS: [u8; 2] = [1, 1];
 
 /// A question for an address, or an advertisement that nobody asked for
 /// (RFC 4861). The kernel adds the checksum.
 fn neighbor_message(kind: u8, address: Ipv6Addr, mac: [u8; 6]) -> Vec<u8> {
-    let source_link_address = [1, 1];
     let (flags, option) = match kind {
         ADVERTISEMENT => (0x20, TARGET_LINK_ADDRESS), // override what others know
-        _ => (0, source_link_address),
+        _ => (0, SOURCE_LINK_ADDRESS),
     };
     [&[kind, 0, 0, 0, flags, 0, 0, 0][..], &address.octets(), &option, &mac].concat()
 }
@@ -411,6 +474,25 @@ fn advertiser(packet: &[u8], address: Ipv6Addr) -> Option<[u8; 6]> {
     let is_answer = *packet.first()? == ADVERTISEMENT && packet.get(8..24)? == address.octets();
     let option = packet.get(24..32).filter(|option| option[..2] == TARGET_LINK_ADDRESS);
     is_answer.then(|| option.and_then(|option| option[2..].try_into().ok()).unwrap_or_default())
+}
+
+/// Marks a question of somebody who wants the address and not of a device that
+/// looks for its owner. Linux does the same when it looks for duplicates (RFC 7527).
+const NONCE: [u8; 2] = [14, 1];
+
+fn nonce(mac: [u8; 6]) -> Vec<u8> {
+    [&NONCE[..], &mac].concat()
+}
+
+/// As [`arp_rival`]. The MAC address is zeros for a device that leaves it out, as
+/// those do that have no address yet.
+fn solicitor(packet: &[u8], address: Ipv6Addr, own: [u8; 6]) -> Option<[u8; 6]> {
+    let is_question = *packet.first()? == SOLICITATION && packet.get(8..24)? == address.octets();
+    let (options, _) = packet.get(24..)?.as_chunks::<8>();
+    let has_nonce = options.iter().any(|option| option[..2] == NONCE);
+    let mac = options.iter().find(|option| option[..2] == SOURCE_LINK_ADDRESS);
+    let mac = mac.and_then(|option| option[2..].try_into().ok()).unwrap_or_default();
+    (is_question && has_nonce && mac < own).then_some(mac)
 }
 
 fn icmp_socket(interface: &Interface) -> io::Result<Socket> {
@@ -457,6 +539,9 @@ mod tests {
             // Even one that looks like a shared address.
             ("10.0.0.54", Err("belongs to this machine already")),
             ("10.0.0.1", Err("belongs to this machine already")),
+            ("10.0.0.0", Err("stands for a whole network")),
+            ("10.0.0.255", Err("stands for a whole network")),
+            ("::ffff:10.0.0.53", Err("expected: a private one")),
             ("10.0.1.53", Err("no interface of this machine")),
             ("198.51.100.53", Err("expected: a private one")),
             ("127.0.0.53", Err("expected: a private one")),
@@ -501,6 +586,14 @@ mod tests {
         assert_eq!(solicitation[..8], [135, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(solicitation[24..], [1, 1, 2, 0, 0, 0, 0, 9]);
         assert_eq!(advertiser(&solicitation, ip_v6("fd00::53")), None, "a question");
+        let rival = [solicitation.clone(), nonce(mac)].concat();
+        assert_eq!(solicitor(&rival, ip_v6("fd00::53"), higher), Some(mac));
+        assert_eq!(solicitor(&rival, ip_v6("fd00::53"), lower), None, "the other one gives way");
+        assert_eq!(solicitor(&rival, ip_v6("fd00::53"), mac), None, "its own question");
+        assert_eq!(solicitor(&rival, ip_v6("fd00::54"), higher), None, "another address");
+        assert_eq!(solicitor(&solicitation, ip_v6("fd00::53"), higher), None, "a device that looks for it");
+        let without_mac = [&solicitation[..24], &nonce(mac)].concat();
+        assert_eq!(solicitor(&without_mac, ip_v6("fd00::53"), higher), Some([0; 6]));
     }
 
     fn ip_v6(text: &str) -> Ipv6Addr {
@@ -531,23 +624,31 @@ mod tests {
             shared.map(|address| all.iter().any(|a| a.address == address && a.interface == "shared0"))
         };
         let mut holder = AddressHolder::default();
-        holder.hold(&shared).unwrap();
+        assert_eq!(holder.hold(&shared), []);
         assert_eq!(held(), [true, true], "after the first time");
         for address in shared {
             std::net::UdpSocket::bind((address, 0)).expect("the address works at once");
         }
+        // Another interface of this machine answers for them as well.
+        run("address add 10.9.0.2/24 dev shared1");
+        run("link set shared1 address 02:00:00:00:00:00");
+        for held in &mut holder.held {
+            (held.renewed, held.checked) = (held.renewed - CHECK_AFTER, held.checked - CHECK_AFTER);
+        }
+        assert_eq!(holder.hold(&shared), [], "expected: its own answer does not count");
+        run("address delete 10.9.0.2/24 dev shared1");
         let shown = run("address show dev shared0");
         assert!(shown.contains("valid_lft 10sec") || shown.contains("valid_lft 9sec"), "{shown}");
         let to_send =
             |holder: &AddressHolder| holder.held.iter().map(|h| h.announcements).collect::<Vec<_>>();
         while to_send(&holder) != [0, 0] {
-            holder.hold(&shared).unwrap();
+            assert_eq!(holder.hold(&shared), []);
         }
         holder.announce();
         assert_eq!(to_send(&holder), [ANNOUNCEMENTS; 2], "after another machine had them, too");
         holder.held.iter_mut().for_each(|held| held.renewed -= RENEW_AFTER);
-        holder.hold(&shared).unwrap();
-        holder.hold(&shared[..1]).unwrap();
+        assert_eq!(holder.hold(&shared), []);
+        assert_eq!(holder.hold(&shared[..1]), []);
         assert_eq!(held(), [true, false], "after one is no longer wanted");
         holder.expire();
         assert_eq!(held(), [true, false], "asked for a moment ago");
@@ -557,12 +658,12 @@ mod tests {
 
         // One of this machine, or of a daemon that was killed: it is left alone.
         change(NEW_ADDRESS, ADD, shared[0], holder_index()).unwrap();
-        let error = holder.hold(&shared[..1]).unwrap_err();
+        let error = holder.hold(&shared[..1]).remove(0).1;
         assert!(error.contains("belongs to this machine already"), "{error}");
-        holder.hold(&[]).unwrap();
+        assert_eq!(holder.hold(&[]), []);
         assert_eq!(held(), [true, false], "an address that the holder did not add");
         change(DELETE_ADDRESS, 0, shared[0], holder_index()).unwrap();
-        holder.hold(&shared[..1]).unwrap();
+        assert_eq!(holder.hold(&shared[..1]), []);
 
         // The interface is made anew, as when a bridge is reconfigured.
         run("link delete shared0");
@@ -573,17 +674,17 @@ mod tests {
         run("address add 10.9.0.1/24 dev shared0");
         run("address add fd09::1/64 dev shared0 nodad");
         holder.held[0].renewed -= RENEW_AFTER;
-        holder.hold(&shared[..1]).unwrap();
+        assert_eq!(holder.hold(&shared[..1]), []);
         assert_eq!(held(), [true, false], "on the new interface");
         // It leaves the network.
         run("address delete 10.9.0.1/24 dev shared0");
         holder.held[0].renewed -= RENEW_AFTER;
-        let error = holder.hold(&shared[..1]).unwrap_err();
+        let error = holder.hold(&shared[..1]).remove(0).1;
         assert!(error.contains("no interface of this machine"), "{error}");
         assert_eq!(held(), [false, false], "without the network");
         run("address add 10.9.0.1/24 dev shared0");
         holder.refused.clear();
-        holder.hold(&shared[..1]).unwrap();
+        assert_eq!(holder.hold(&shared[..1]), []);
         drop(holder);
         assert_eq!(held(), [false, false], "after the end");
 
@@ -605,19 +706,36 @@ mod tests {
         inside("link set shared1 up");
         inside("address add fd09::53/64 dev shared1 nodad");
         std::thread::sleep(Duration::from_millis(100));
-        let error = holder.hold(&shared[1..]).unwrap_err();
+        let error = holder.hold(&shared[1..]).remove(0).1;
         assert!(error.contains("fd09::53 is in use by") && !error.contains("00:00:00:00"), "{error}");
         inside("address delete fd09::53/64 dev shared1");
         holder.refused.clear();
-        assert_eq!(holder.hold(&shared[1..]), Ok(()), "after the other machine released it");
-        let error = holder.hold(&shared[..1]).unwrap_err();
+        assert_eq!(holder.hold(&shared[1..]), [], "after the other machine released it");
+        let error = holder.hold(&shared[..1]).remove(0).1;
         assert!(error.contains("10.9.0.53 is in use by"), "{error}");
         inside("address delete 10.9.0.53/24 dev shared1");
         let started = Instant::now();
-        assert_eq!(holder.hold(&shared[..1]), Err(error), "the network was asked a moment ago");
+        assert_eq!(holder.hold(&shared[..1]), [(shared[0], error)], "the network was asked a moment ago");
         assert!(started.elapsed() < PROBE_WAIT, "{:?}", started.elapsed());
         holder.refused[0].1 -= RETRY_AFTER;
-        assert_eq!(holder.hold(&shared[..1]), Ok(()), "after the other machine released it");
+        assert_eq!(holder.hold(&shared[..1]), [], "after the other machine released it");
+
+        // The other one takes them as well, as after the network was in two parts.
+        assert_eq!(holder.hold(&shared), []);
+        for (address, device) in [("10.9.0.53/24", "shared1"), ("fd09::53/64", "shared1 nodad")] {
+            inside(&format!("address add {address} dev {device}"));
+        }
+        let mut look = |mac: &str| {
+            inside(&format!("link set shared1 address {mac}"));
+            std::thread::sleep(Duration::from_millis(100));
+            holder.refused.clear();
+            for held in &mut holder.held {
+                (held.renewed, held.checked) = (held.renewed - CHECK_AFTER, held.checked - CHECK_AFTER);
+            }
+            holder.hold(&shared).len()
+        };
+        assert_eq!(look("fe:ff:ff:ff:ff:ff"), 0, "expected: the lower MAC address keeps them");
+        assert_eq!(look("02:00:00:00:00:00"), 2, "expected: the higher MAC address gives way");
         drop(holder);
         other.kill().unwrap();
         other.wait().unwrap();

@@ -1010,7 +1010,7 @@ impl Config {
             );
         }
         i.check_each("pair.addresses", addresses, |address| match address.parse::<IpAddr>() {
-            Ok(ip) if crate::net::is_private(ip) && !ip.is_loopback() => Ok(()),
+            Ok(ip) if crate::net::is_private(ip) && !ip.is_loopback() && ip.to_canonical() == ip => Ok(()),
             _ => Err(format!("invalid address: {address:?} | expected: a free IP address of your network")),
         });
 
@@ -1428,7 +1428,7 @@ mod tests {
             issue_paths(&Config { pair, ..Config::default() })
         };
         assert_eq!(issues(&["192.168.1.53", "fd00::53"]), [""; 0]);
-        for bad in ["8.8.8.8", "127.0.0.1", "0.0.0.0", "192.168.1.0/24", "router"] {
+        for bad in ["8.8.8.8", "127.0.0.1", "0.0.0.0", "192.168.1.0/24", "::ffff:10.0.0.1", "router"] {
             assert_eq!(issues(&["192.168.1.53", bad]), ["pair.addresses.1"], "{bad}");
         }
         let many: Vec<_> = (0..=MAX_SHARED_ADDRESSES).map(|n| format!("10.0.0.{}", n + 1)).collect();

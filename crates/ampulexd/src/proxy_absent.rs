@@ -54,7 +54,7 @@ impl ProxyModule {
         false
     }
     pub fn share(&self, _: Vec<IpAddr>, _: bool) {}
-    pub fn share_result(&self) -> Option<Result<(), String>> {
+    pub fn share_result(&self) -> Option<Result<Vec<(IpAddr, String)>, String>> {
         Some(Err("this build cannot hold them | expected: the full build, started as root on Linux".into()))
     }
     pub fn configure(&self, _: &Config, _: &[InterfaceAddress]) {}
@@ -76,7 +76,7 @@ impl ProxyModule {
         Err(MISSING.into())
     }
     pub fn clear_passthrough(&self) {}
-    pub fn set_other(&self, _: Option<OtherProxy>) {}
+    pub fn set_other(&self, _: Option<OtherProxy>, _: &[IpAddr]) {}
     pub fn listening(&self) -> Vec<SocketAddr> {
         Vec::new()
     }
