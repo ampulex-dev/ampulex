@@ -7,7 +7,6 @@ const TIME = new Intl.DateTimeFormat(undefined, {
   hour12: false,
 });
 const CLOCK = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
-const WEEKDAY = new Intl.DateTimeFormat('en', { weekday: 'short' });
 const DAY = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' });
 
 export const number = (value: number) => value.toLocaleString('en');
@@ -82,10 +81,27 @@ export const isLoopback = (address: string) =>
 /** Hours and minutes. */
 export const clock = (unixSeconds: number) => CLOCK.format(unixSeconds * 1000);
 
-/** Hours and minutes of a time within the next week, with its weekday when it is more than a day away. */
-export function upcoming(unixSeconds: number, now = Date.now() / 1000): string {
-  const time = clock(unixSeconds);
-  return unixSeconds - now < 86_400 ? time : `${WEEKDAY.format(unixSeconds * 1000)} ${time}`;
+/**
+ * Hours and minutes of a time within the next week, with its weekday when it is more than a day away.
+ * In the time zone of this browser if `timeZone` is none, as while somebody types it.
+ */
+export function upcoming(unixSeconds: number, timeZone?: string, now = Date.now() / 1000): string {
+  const format = (zone?: string) => {
+    const time = new Intl.DateTimeFormat(undefined, {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: zone,
+    }).format(unixSeconds * 1000);
+    if (unixSeconds - now < 86_400) return time;
+    const day = new Intl.DateTimeFormat('en', { weekday: 'short', timeZone: zone });
+    return `${day.format(unixSeconds * 1000)} ${time}`;
+  };
+  try {
+    return format(timeZone || undefined);
+  } catch {
+    return format();
+  }
 }
 
 /** The time of day, with the date when that is not today. */
