@@ -59,6 +59,20 @@ impl AuthorityInUse {
         }
     }
 
+    /// The public key that the paired instance is to certify.
+    pub fn joining_key(&self) -> Result<String, String> {
+        let _changing = lock(&self.changing);
+        Authority::joining_key(&self.directory)
+    }
+
+    /// Takes the root of the paired instance and what it made for that key.
+    pub fn join(&self, root: &str, intermediate: &str) -> Result<(), String> {
+        let _changing = lock(&self.changing);
+        self.current.store(Arc::new(Authority::join(&self.directory, root, intermediate)?));
+        self.renewal_error.store(None);
+        Ok(())
+    }
+
     /// A new root and all that hangs from it.
     pub fn replace(&self, name: &str) -> Result<(), String> {
         let _changing = lock(&self.changing);

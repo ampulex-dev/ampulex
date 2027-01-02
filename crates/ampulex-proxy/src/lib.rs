@@ -20,6 +20,7 @@ mod state;
 mod upkeep;
 
 use ampulex_platform::listen::{BindFailure, Listeners, ReadyListener, release_claimed};
+use ampulex_protocol::api::PairCertified;
 use in_use::AuthorityInUse;
 use ipc::{Bootstrap, Report, Settings, ToCore, ToProxy};
 use link::Link;
@@ -229,6 +230,20 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
                 if let Err(error) = shared.authority.replace(&name) {
                     let _ = link.send(ToCore::CaNotReplaced(error)).await;
                 }
+            }
+            ToProxy::AskJoiningKey => {
+                let _ = link.send(ToCore::JoiningKey(shared.authority.joining_key())).await;
+            }
+            ToProxy::Certify { public_key, name } => {
+                let authority = shared.authority.load().clone();
+                let certified = authority
+                    .certify(&public_key, &name)
+                    .map(|intermediate| PairCertified { root: authority.root_pem(), intermediate });
+                let _ = link.send(ToCore::Certified(certified)).await;
+            }
+            ToProxy::JoinCa(PairCertified { root, intermediate }) => {
+                let joined = shared.authority.join(&root, &intermediate);
+                let _ = link.send(ToCore::CaJoined(joined)).await;
             }
         }
     }

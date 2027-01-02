@@ -10,15 +10,17 @@ mod link;
 use crate::{
     app::App,
     config_file::{ConfigError, Document},
+    proxy::OtherProxy,
 };
 use ampulex_api::{ApiFailure, ApiResult, auth};
 use ampulex_platform::{files, interfaces, lock};
 use ampulex_protocol::{
     Config,
     api::{
-        DevicePause, Empty, PairCode, PairHello, PairJoin, PairJoined, PairPeer, PairRequest, PairRole,
-        PairStatus, PairSync, PairUpdate, Pauses, TokenScope,
+        DevicePause, Empty, PairCertified, PairCode, PairHello, PairJoin, PairJoined, PairKey, PairPeer,
+        PairRequest, PairRole, PairStatus, PairSync, PairUpdate, Pauses, TokenScope,
     },
+    config::{PairConfig, Preferred},
     net::{InterfaceAddress, is_private},
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -97,11 +99,14 @@ struct SecondSide {
     /// Why its settings are not in use.
     problem: Option<String>,
     taken: Option<Taken>,
+    /// Why the proxy here cannot use the CA of the first instance, and when to
+    /// try again.
+    ca_problem: Option<(String, Instant)>,
 }
 
 impl SecondSide {
     fn new(link: Link) -> Self {
-        Self { link, hello: None, seen: None, away: None, problem: None, taken: None }
+        Self { link, hello: None, seen: None, away: None, problem: None, taken: None, ca_problem: None }
     }
 }
 
@@ -225,6 +230,22 @@ fn reachable(listening: &[SocketAddr], own: &[InterfaceAddress]) -> Vec<SocketAd
     found
 }
 
+/// Whether devices should use the proxy of the other instance while both work.
+fn prefers_other(pair: &PairConfig, is_first: bool, own_memory: u64, other_memory: u64) -> bool {
+    match pair.prefer {
+        Preferred::First => !is_first,
+        Preferred::Second => is_first,
+        // Both have to come to the same answer.
+        Preferred::Auto if own_memory == other_memory => !is_first,
+        Preferred::Auto => other_memory > own_memory,
+    }
+}
+
+/// Whether the proxy here, with the root `own`, needs a certificate of the other one.
+fn is_certificate_due(own: &str, theirs: &str, needs_certifying: bool) -> bool {
+    own != theirs || needs_certifying
+}
+
 /// Whether a pause with so many seconds left is not the same one. The answer
 /// with them was on its way for a moment.
 fn differs(here: u64, there: u64) -> bool {
@@ -269,6 +290,9 @@ impl App {
             version: env!("CARGO_PKG_VERSION").into(),
             panel: of("Panel"),
             dns: of("DNS (UDP)"),
+            proxy: reachable(&self.proxy().listening(), &own).iter().map(ToString::to_string).collect(),
+            ca: self.proxy().ca().map(|(fingerprint, _)| fingerprint),
+            memory: ampulex_platform::memory::total(),
         }
     }
 
@@ -336,6 +360,11 @@ impl App {
         {
             warnings.push(format!("This instance does not have the current settings of {name:?}: {problem}"));
         }
+        if let Some((problem, _)) =
+            lock(&self.pairing.second).as_ref().and_then(|side| side.ca_problem.as_ref())
+        {
+            warnings.push(format!("The proxy cannot use the CA of {name:?}: {problem}"));
+        }
         // The other one gets the time that a restart takes.
         if !peer.reachable && uptime > AWAY_AFTER {
             let meaning = match role {
@@ -393,6 +422,7 @@ impl App {
     /// On the first instance, every few seconds.
     pub fn update_second(&self, sync: PairSync, pauses: Pauses) -> PairUpdate {
         let shared = self.pairing.shared(&self.document());
+        self.divide(&sync.hello, true);
         lock(&self.pairing.first).peer = Some((sync.hello, Instant::now()));
         let (revision, settings) = match shared {
             Ok(shared) if sync.revision.as_ref() == Some(&shared.revision) => (shared.revision.clone(), None),
@@ -435,6 +465,8 @@ impl App {
             addresses: code.addresses,
             fingerprint: code.fingerprint,
             token: joined.token,
+            // Devices that trust the CA of this one may use it already.
+            shares_ca: !self.settings().proxy.enabled,
         };
         let (app, saved) = (self.clone(), link.clone());
         let text = self.document().text.clone();
@@ -461,6 +493,7 @@ impl App {
                 _ => {}
             }
             *lock(&self.pairing.second) = None;
+            self.proxy().set_other(None);
             self.pairing.changed.notify_waiters();
             let app = self.clone();
             // It may be away, which is a good reason to end the pairing.
@@ -476,6 +509,7 @@ impl App {
         let auth = self.auth.clone();
         off_thread(move || auth.delete_scope(TokenScope::Pair)).await?.map_err(failed)?;
         *lock(&self.pairing.first) = FirstSide::default();
+        self.proxy().set_other(None);
         Ok(())
     }
 
@@ -537,6 +571,7 @@ impl App {
             None => None,
         };
         let own = self.pairing.shared(&self.document()).map(|shared| shared.revision.clone());
+        let theirs = hello.clone();
         let changed = self.pairing.note(&link.token, |side| {
             if let Some(result) = result {
                 let retry = result.is_err().then(|| Instant::now() + RETRY);
@@ -549,12 +584,95 @@ impl App {
         });
         let Some(changed) = changed else { return };
         self.mirror(&pauses);
+        self.divide(&theirs, false);
+        self.share_ca(theirs.ca.as_deref()).await;
         if let Some(link) = changed {
             let app = self.clone();
             let saved = tokio::task::spawn_blocking(move || app.pairing.save(&link)).await;
             if let Ok(Err(error)) = saved {
                 eprintln!("ampulexd: {error}");
             }
+        }
+    }
+
+    /// Names the proxy of the other instance beside the one here.
+    fn divide(&self, other: &PairHello, is_first: bool) {
+        let address = other.proxy.first().and_then(|address| address.parse().ok());
+        let pair = &self.settings().pair;
+        let own_memory = ampulex_platform::memory::total();
+        self.proxy().set_other(address.map(|address| OtherProxy {
+            address,
+            is_preferred: prefers_other(pair, is_first, own_memory, other.memory),
+            share: pair.other_share,
+        }));
+    }
+
+    /// On the second instance, has the first certify the proxy here, unless it
+    /// did so for the root with the fingerprint `theirs`.
+    async fn share_ca(&self, theirs: Option<&str>) {
+        let (Some(theirs), Some((own, needs_certifying))) = (theirs, self.proxy().ca()) else { return };
+        let Some(link) = self.pairing.link().filter(|link| link.shares_ca) else { return };
+        let is_waiting = |side: &mut SecondSide| {
+            side.ca_problem.as_ref().is_some_and(|(_, retry)| *retry > Instant::now())
+        };
+        if !is_certificate_due(&own, theirs, needs_certifying)
+            || self.pairing.note(&link.token, is_waiting) != Some(false)
+        {
+            return;
+        }
+        let problem = self.certify_proxy(&link).await.err();
+        if problem.is_none() {
+            eprintln!("ampulexd: the proxy now uses the CA of {:?}", link.name);
+        }
+        let problem = problem.map(|problem| (problem, Instant::now() + RETRY));
+        self.pairing.note(&link.token, |side| side.ca_problem = problem);
+    }
+
+    async fn certify_proxy(&self, link: &Link) -> Result<(), String> {
+        let key = PairKey { public_key: self.proxy().joining_key().await? };
+        let server = (&link.addresses[..], link.fingerprint);
+        let call = (Method::POST, "/pair/certify");
+        let mut caller = self.pairing.caller.lock().await;
+        let certified = caller.call::<PairCertified>(server, Some(&link.token), call, &key).await;
+        drop(caller);
+        self.proxy().join_ca(certified.map_err(|e| e.to_string())?).await
+    }
+
+    /// On the first instance: lets the proxy of the second inspect for devices
+    /// that trust the root certificate of this one.
+    pub async fn certify_second(&self, key: PairKey) -> ApiResult<PairCertified> {
+        let certified = self.proxy().certify(key.public_key, self.second_name()).await;
+        certified.map_err(|error| ApiFailure::new(503, error))
+    }
+
+    /// On the second instance, which had a CA of its own in use when it was paired.
+    pub async fn use_ca_of_first(self: &Arc<Self>) -> ApiResult<()> {
+        let link = {
+            let mut second = lock(&self.pairing.second);
+            let Some(side) = &mut *second else {
+                let error = "this is not the second of two paired instances";
+                return Err(ApiFailure::new(409, error));
+            };
+            side.link.shares_ca = true;
+            side.ca_problem = None;
+            side.link.clone()
+        };
+        let app = self.clone();
+        off_thread(move || app.pairing.save(&link)).await?.map_err(failed)?;
+        self.sync_with_first().await;
+        let problem = lock(&self.pairing.second).as_ref().and_then(|side| side.ca_problem.clone());
+        problem.map_or(Ok(()), |(problem, _)| Err(ApiFailure::new(503, problem)))
+    }
+
+    /// Refuses a new CA on the second instance, which would take that of the
+    /// first again.
+    pub fn check_rotation(&self) -> ApiResult<()> {
+        match self.pairing.link().filter(|link| link.shares_ca) {
+            Some(link) => {
+                let error = format!("replace the CA on {:?}, which this instance uses too", link.name);
+                Err(ApiFailure::new(403, error))
+            }
+            None => Ok(()),
         }
     }
 
@@ -646,6 +764,30 @@ mod tests {
         assert_eq!(found(&["127.0.0.1:53", "192.168.1.5:53", "192.168.1.5:53"]), ["192.168.1.5:53"]);
         assert_eq!(found(&["[fe80::5]:53", "203.0.113.5:53"]), [""; 0]);
         assert_eq!(found(&["127.0.0.1:53"]), ["127.0.0.1:53"], "two instances on one machine");
+    }
+
+    #[test]
+    fn both_instances_prefer_the_same_proxy() {
+        let (small, large) = (256 << 20, 8 << 30);
+        for (prefer, first, second, expected) in [
+            (Preferred::Auto, small, large, "second"),
+            (Preferred::Auto, large, small, "first"),
+            (Preferred::Auto, large, large, "first"),
+            (Preferred::First, small, large, "first"),
+            (Preferred::Second, large, small, "second"),
+        ] {
+            let pair = PairConfig { prefer, other_share: 0 };
+            let on_first = if prefers_other(&pair, true, first, second) { "second" } else { "first" };
+            let on_second = if prefers_other(&pair, false, second, first) { "first" } else { "second" };
+            assert_eq!((on_first, on_second), (expected, expected), "{prefer:?}, {first} and {second} bytes");
+        }
+    }
+
+    #[test]
+    fn a_certificate_is_due_for_another_root_or_before_it_ends() {
+        assert!(!is_certificate_due("AA", "AA", false), "every few seconds");
+        assert!(is_certificate_due("AA", "AA", true));
+        assert!(is_certificate_due("AA", "BB", false));
     }
 
     #[test]

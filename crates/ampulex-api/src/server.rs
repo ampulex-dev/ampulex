@@ -696,6 +696,11 @@ async fn api<B: Backend>(
         }
         RouteId::AcceptPair => ok(backend.accept_pair(read(request, body).await?).await?),
         RouteId::SyncPair => ok(backend.sync_pair(read(request, body).await?)),
+        RouteId::CertifyPair => ok(backend.certify_pair(read(request, body).await?).await?),
+        RouteId::SharePairCa => {
+            backend.share_pair_ca().await?;
+            empty()
+        }
         RouteId::Proxy => ok(backend.proxy()),
         RouteId::ProxyCa => {
             let mut response = Response::new(self::body(backend.proxy_ca()?));
@@ -949,6 +954,12 @@ mod tests {
             unimplemented!()
         }
         fn sync_pair(&self, _: PairSync) -> PairUpdate {
+            unimplemented!()
+        }
+        async fn certify_pair(&self, _: PairKey) -> ApiResult<PairCertified> {
+            unimplemented!()
+        }
+        async fn share_pair_ca(&self) -> ApiResult<()> {
             unimplemented!()
         }
         fn proxy(&self) -> ProxyStatus {

@@ -135,6 +135,10 @@ test_port = 8082
 enabled = false
 interfaces = []
 port = 8443
+
+[pair]
+prefer = "auto"
+other_share = 0
 ```
 
 ## Where to listen
@@ -656,9 +660,9 @@ configuration file, so it also starts and works while the first is away. The fil
 
 | Same on both | Of each instance |
 |---|---|
-| `filter`, `policy`, `device`, `log` | `server`, `limits`, `panel`, `enroll`, `transparent` |
+| `filter`, `policy`, `device`, `log`, `pair` | `server`, `limits`, `panel`, `enroll`, `transparent` |
 | `dns`: pools, routes, records, blocking, cache times and everything that is not on the right | `dns`: `bind`, `port`, `allow`, `rate_limit`, `rate_limit_exempt`, `encrypted` |
-| `proxy`: `default_level`, `exclude`, `default_exclusions`, `cosmetics`, `scriptlets` | `proxy`: everything else, and the CA |
+| `proxy`: `default_level`, `exclude`, `default_exclusions`, `cosmetics`, `scriptlets` | `proxy`: everything else |
 | A pause of blocking | Query log, counters, password, API tokens |
 
 - On the second instance, the panel shows shared settings without letting you change them, and the API answers such a change
@@ -675,8 +679,31 @@ configuration file, so it also starts and works while the first is away. The fil
   is always encrypted.
 
 A code works once, for 10 minutes. It contains the fingerprint of the first instance's certificate for pairing, so the
-second sends nothing to another machine. What the second gets for it is a token that can read the shared settings and end
-the pairing, and nothing else. Lists with a password in their address are among these settings.
+second sends nothing to another machine. What the second gets for it is a token that can read the shared settings, let the
+first certify its proxy and end the pairing, and nothing else. Lists with a password in their address are among the settings.
+
+### Both proxies
+
+`proxy.enabled` is set on each instance. With the proxy on both, the automatic proxy configuration of either one names both,
+and a browser goes to the other when one does not answer.
+
+```toml
+[pair]
+prefer = "auto"      # the machine with more memory; or "first", "second"
+other_share = 0      # percent of the sites that go over the other proxy, up to 50
+```
+
+"First" is the instance with the settings. A site always goes over the same proxy while both work. Transparent mode is not
+divided: it is for connections that pass through the machine itself.
+
+Devices that have the certificate of the first instance can also use the proxy of the second. That one makes a key, and
+the first signs a certificate for it, so no private key leaves its machine. Both use the same CA from then on, the second
+renews its part by itself, and a new CA is made on the first. This begins as soon as the proxy runs on both. If the second
+already had its proxy on when it was paired, it keeps its own CA until you choose **Use the same CA** under **Proxy**,
+because devices may trust that one; its files move to `before-pairing` in the directory of the proxy.
+
+Whoever takes over the second machine can then also read connections of inspected devices. Without the proxy on the first
+one, or with its [root key kept offline](proxy.md), nothing is signed.
 
 **End the pairing** in either panel, or `ampulex unpair`, leaves both with the settings that they have. If the other one is
 gone for good, end the pairing on the one that is left.

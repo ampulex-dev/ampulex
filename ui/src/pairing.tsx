@@ -1,11 +1,12 @@
 // The card about the other instance. Two of them keep DNS working while one
 // restarts or fails.
+import type { ComponentChildren } from 'preact';
 import { useState } from 'preact/hooks';
 import type { PairCode, PairPeer, PairStatus } from './api.gen.ts';
 import { call, post } from './api.ts';
 import { duration } from './format.ts';
 import { store, usePolling, useStore } from './store.ts';
-import { Action, Badge, Card, Copy } from './ui.tsx';
+import { Action, Badge, Card, Copy, Shared } from './ui.tsx';
 
 const REPLACED =
   'Filters, policies, devices and DNS settings here are replaced by those of the other instance. Continue?';
@@ -13,7 +14,8 @@ const REPLACED =
 /** The address of a list without its port, as people enter it in a router. */
 export const hostOf = (address: string) => address.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
 
-export function Pairing() {
+/** `children` are the settings that only count for two instances. */
+export function Pairing({ children }: { children?: ComponentChildren }) {
   const { data, reload } = usePolling<PairStatus>('/pair', 5);
   return (
     <Card
@@ -22,7 +24,12 @@ export function Pairing() {
       help="Two instances keep the network working while one restarts or fails. The second one takes its filters, policies, devices, DNS settings and pauses from the first."
     >
       {data?.role === 'alone' && <Alone reload={reload} />}
-      {data?.peer && <Peer peer={data.peer} isSecond={data.role === 'second'} reload={reload} />}
+      {data?.peer && (
+        <>
+          <Peer peer={data.peer} isSecond={data.role === 'second'} reload={reload} />
+          <Shared>{children}</Shared>
+        </>
+      )}
     </Card>
   );
 }
@@ -115,5 +122,26 @@ function Peer({ peer, isSecond, reload }: { peer: PairPeer; isSecond: boolean; r
         End the pairing
       </Action>
     </>
+  );
+}
+
+/** On the second instance, offers the CA of the first in place of its `own`. */
+export function SameCa(props: { first: string; own: string; reload: () => void }) {
+  const { data } = usePolling<PairStatus>('/pair', 5);
+  const other = data?.peer?.hello.ca;
+  if (!other || other === props.own) return null;
+  return (
+    <p>
+      “{props.first}” has another CA. With the same one on both, devices can use either proxy.{' '}
+      <Action
+        confirm={`Use the CA of “${props.first}”? Devices that only have the certificate of this instance need the other one.`}
+        run={async () => {
+          await post('/pair/ca');
+          props.reload();
+        }}
+      >
+        Use the same CA
+      </Action>
+    </p>
   );
 }

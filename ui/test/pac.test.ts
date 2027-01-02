@@ -5,7 +5,7 @@ import { createContext, runInContext } from 'node:vm';
 const script = await Bun.file(new URL('../../crates/ampulex-proxy/src/pac.js', import.meta.url)).text();
 
 /** The script behind the names that the proxy puts ahead of it. */
-function findProxy(host: string): string {
+function findProxy(host: string, share = 0): string {
   // The two functions of the PAC environment that the script uses.
   const browser = createContext({
     isPlainHostName: (name: string) => !name.includes('.'),
@@ -14,7 +14,7 @@ function findProxy(host: string): string {
   });
   const set = (...names: string[]) => JSON.stringify(Object.fromEntries(names.map((name) => [name, 1])));
   runInContext(
-    `var proxy = "PROXY", domains = ${set('home.arpa', 'test')},
+    `var proxy = "PROXY", other = "OTHER", share = ${share}, domains = ${set('home.arpa', 'test')},
      names = ${set('nas.example.com')}, parents = ${set('apps.example.org')};\n${script}`,
     browser,
   );
@@ -58,4 +58,14 @@ describe('the automatic proxy configuration', () => {
       expect(findProxy(host)).toBe(expected);
     });
   }
+
+  test('gives the other proxy its share of the sites, and each site always the same one', () => {
+    const sites = Array.from({ length: 1000 }, (_, n) => `site${n}.example`);
+    const others = (share: number) => sites.filter((site) => findProxy(site, share) === 'OTHER');
+    expect(others(0)).toEqual([]);
+    expect(others(20).length).toBeWithin(150, 250);
+    expect(others(20)).toEqual(others(20));
+    expect(findProxy(others(20)[0]?.toUpperCase() ?? '', 20)).toBe('OTHER');
+    expect(findProxy('192.168.1.2', 50)).toBe('DIRECT');
+  });
 });

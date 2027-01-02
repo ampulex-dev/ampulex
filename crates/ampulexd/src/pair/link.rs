@@ -32,6 +32,9 @@ pub struct Link {
     #[serde(serialize_with = "to_base64", deserialize_with = "from_base64")]
     pub fingerprint: Fingerprint,
     pub token: String,
+    /// The proxy here uses the CA of the first instance.
+    #[serde(default)]
+    pub shares_ca: bool,
 }
 
 fn to_base64<S: Serializer>(fingerprint: &Fingerprint, serializer: S) -> Result<S::Ok, S::Error> {
@@ -256,8 +259,13 @@ mod tests {
     #[test]
     fn new_addresses_come_first_and_the_old_ones_stay_while_there_is_room() {
         let old = addresses(&["192.168.1.1:8053", "[fd00::1]:8053"]);
-        let mut link =
-            Link { name: "Home".into(), addresses: old.clone(), fingerprint: [1; 32], token: "t".into() };
+        let mut link = Link {
+            name: "Home".into(),
+            addresses: old.clone(),
+            fingerprint: [1; 32],
+            token: "t".into(),
+            shares_ca: true,
+        };
         assert!(!link.update("Home", &old[..1]), "nothing new");
         assert_eq!(link.addresses, old);
         let new = addresses(&["192.168.2.1:8053", "192.168.2.1:443", "[fd02::1]:8053"]);

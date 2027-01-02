@@ -80,6 +80,8 @@ pub trait Backend: Send + Sync + 'static {
     fn leave_pair(&self) -> impl Future<Output = ApiResult<()>> + Send;
     fn accept_pair(&self, join: PairJoin) -> impl Future<Output = ApiResult<PairJoined>> + Send;
     fn sync_pair(&self, sync: PairSync) -> PairUpdate;
+    fn certify_pair(&self, key: PairKey) -> impl Future<Output = ApiResult<PairCertified>> + Send;
+    fn share_pair_ca(&self) -> impl Future<Output = ApiResult<()>> + Send;
 
     fn proxy(&self) -> ProxyStatus;
     /// Root certificate in PEM format.

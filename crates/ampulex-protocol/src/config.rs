@@ -58,8 +58,19 @@ config_types! {
         pub proxy: ProxyConfig,
         pub enroll: EnrollConfig,
         pub transparent: TransparentConfig,
+        pub pair: PairConfig,
         pub policy: Vec<PolicyConfig>,
         pub device: Vec<DeviceConfig>,
+    }
+
+    /// How two paired instances divide their work.
+    #[serde(default)]
+    #[derive(Default)]
+    pub struct PairConfig {
+        /// Which proxy devices use while both work.
+        pub prefer: Preferred,
+        /// Percent of the sites that go through the other proxy all the same.
+        pub other_share: u8,
     }
 
     #[serde(default)]
@@ -392,6 +403,15 @@ config_enums! {
         All,
         Blocked,
         Off,
+    }
+
+    pub enum Preferred {
+        /// The one on the machine with more memory.
+        #[default]
+        Auto,
+        /// The one where settings are made.
+        First,
+        Second,
     }
 
     pub enum TlsMode {
@@ -910,6 +930,11 @@ impl Config {
         self.validate_limits(i);
         self.validate_devices(i);
 
+        let share = self.pair.other_share;
+        if share > 50 {
+            i.add("pair.other_share", format!("invalid value: {share} | expected: 0 to 50"));
+        }
+
         let authorities = &self.server.extra_authorities;
         if authorities.len() > MAX_AUTHORITY_FILES {
             i.add(
@@ -1265,6 +1290,15 @@ mod tests {
 
     fn issue_paths(config: &Config) -> Vec<String> {
         config.validate().into_iter().map(|i| i.path).collect()
+    }
+
+    #[test]
+    fn the_other_proxy_gets_at_most_half_of_the_sites() {
+        for (other_share, expected) in [(0, 0), (50, 0), (51, 1)] {
+            let pair = PairConfig { other_share, ..PairConfig::default() };
+            let config = Config { pair, ..Config::default() };
+            assert_eq!(issue_paths(&config), vec!["pair.other_share"; expected], "{other_share} %");
+        }
     }
 
     #[test]

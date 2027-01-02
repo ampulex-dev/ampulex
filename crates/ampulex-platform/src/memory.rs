@@ -11,6 +11,11 @@ pub fn available() -> u64 {
     imp::available().unwrap_or(0)
 }
 
+/// All memory of this machine.
+pub fn total() -> u64 {
+    imp::total().unwrap_or(0)
+}
+
 /// Buffers of at least this size always go back to the system when freed. Lists
 /// need several megabytes. At 256 KiB, the tables behind the statistics page
 /// would be mapped anew for every request, which doubles its cost.
@@ -57,10 +62,18 @@ mod imp {
         Some(pages * u64::try_from(page).ok()?)
     }
 
-    pub fn available() -> Option<u64> {
+    fn of_machine(field: &str) -> Option<u64> {
         let text = fs::read_to_string("/proc/meminfo").ok()?;
-        let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
-        let machine = line.split_whitespace().next()?.parse::<u64>().ok()? * 1024;
+        let line = text.lines().find_map(|l| l.strip_prefix(field))?;
+        Some(line.split_whitespace().next()?.parse::<u64>().ok()? * 1024)
+    }
+
+    pub fn total() -> Option<u64> {
+        of_machine("MemTotal:")
+    }
+
+    pub fn available() -> Option<u64> {
+        let machine = of_machine("MemAvailable:")?;
         let groups = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         Some(left_by_limits(Path::new("/sys/fs/cgroup"), &groups).map_or(machine, |left| left.min(machine)))
     }
@@ -151,18 +164,29 @@ mod imp {
         }
     }
 
-    pub fn available() -> Option<u64> {
+    fn of_machine() -> Option<MEMORYSTATUSEX> {
         let mut status =
             MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         // SAFETY: `dwLength` holds the size of the structure, as required.
         let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
-        (ok != 0).then_some(status.ullAvailPhys)
+        (ok != 0).then_some(status)
+    }
+
+    pub fn total() -> Option<u64> {
+        of_machine().map(|status| status.ullTotalPhys)
+    }
+
+    pub fn available() -> Option<u64> {
+        of_machine().map(|status| status.ullAvailPhys)
     }
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
 mod imp {
     pub fn resident(_: Option<u32>) -> Option<u64> {
+        None
+    }
+    pub fn total() -> Option<u64> {
         None
     }
     pub fn available() -> Option<u64> {
@@ -178,6 +202,7 @@ mod tests {
         assert!(resident > 100 << 10, "{resident}");
         assert_eq!(super::resident(Some(u32::MAX - 1)), 0);
         assert!(super::available() > resident);
+        assert!(super::total() > super::available());
     }
 
     #[test]

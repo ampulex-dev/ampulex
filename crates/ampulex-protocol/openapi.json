@@ -157,6 +157,10 @@
             "description": "SHA-256 of the root certificate.",
             "type": "string"
           },
+          "joined": {
+            "description": "The CA is that of the paired instance, which holds the root key.",
+            "type": "boolean"
+          },
           "root_offline": {
             "description": "The root key was exported and removed from this machine.",
             "type": "boolean"
@@ -446,6 +450,13 @@
               "full_urls": false,
               "keep_days": 0,
               "queries": "all"
+            }
+          },
+          "pair": {
+            "$ref": "#/components/schemas/PairConfig",
+            "default": {
+              "other_share": 0,
+              "prefer": "auto"
             }
           },
           "panel": {
@@ -1391,6 +1402,22 @@
         ],
         "type": "string"
       },
+      "PairCertified": {
+        "description": "Lets the second instance inspect for devices that trust the root\ncertificate of the first. Both in PEM format.",
+        "properties": {
+          "intermediate": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "root",
+          "intermediate"
+        ],
+        "type": "object"
+      },
       "PairCode": {
         "description": "What the first instance shows and the second one gets.",
         "properties": {
@@ -1410,9 +1437,35 @@
         ],
         "type": "object"
       },
+      "PairConfig": {
+        "additionalProperties": false,
+        "description": "How two paired instances divide their work.",
+        "properties": {
+          "other_share": {
+            "default": 0,
+            "description": "Percent of the sites that go through the other proxy all the same.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "prefer": {
+            "$ref": "#/components/schemas/Preferred",
+            "default": "auto",
+            "description": "Which proxy devices use while both work."
+          }
+        },
+        "type": "object"
+      },
       "PairHello": {
         "description": "What paired instances tell each other about themselves.",
         "properties": {
+          "ca": {
+            "description": "Fingerprint of the root certificate that its proxy uses.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "dns": {
             "description": "The same for DNS.",
             "items": {
@@ -1420,11 +1473,24 @@
             },
             "type": "array"
           },
+          "memory": {
+            "description": "Bytes of memory in the machine; 0 if unknown.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "name": {
             "type": "string"
           },
           "panel": {
             "description": "Where its panel listens, as address and port.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "proxy": {
+            "description": "The same for the proxy, while it runs.",
             "items": {
               "type": "string"
             },
@@ -1467,6 +1533,18 @@
         },
         "required": [
           "token"
+        ],
+        "type": "object"
+      },
+      "PairKey": {
+        "properties": {
+          "public_key": {
+            "description": "In PEM format.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "public_key"
         ],
         "type": "object"
       },
@@ -1885,6 +1963,14 @@
           "upstreams"
         ],
         "type": "object"
+      },
+      "Preferred": {
+        "enum": [
+          "auto",
+          "first",
+          "second"
+        ],
+        "type": "string"
       },
       "Profile": {
         "description": "Starting points offered at first setup. They only choose initial values.",
@@ -3448,6 +3534,89 @@
           }
         ],
         "summary": "Take the settings of the instance that made the code"
+      }
+    },
+    "/api/v1/pair/ca": {
+      "post": {
+        "operationId": "SharePairCa",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "On the second instance: use the CA of the first"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "On the second instance: use the CA of the first"
+      }
+    },
+    "/api/v1/pair/certify": {
+      "post": {
+        "description": "Also for API tokens with the scope `pair`.",
+        "operationId": "CertifyPair",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairKey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairCertified"
+                }
+              }
+            },
+            "description": "For the second instance: a certificate for its proxy"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "For the second instance: a certificate for its proxy"
       }
     },
     "/api/v1/pair/code": {
